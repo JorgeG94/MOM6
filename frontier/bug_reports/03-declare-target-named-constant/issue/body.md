@@ -9,7 +9,12 @@ Download: https://repo.radeon.com/rocm/misc/flang/therock-afar-24.4.0-multiarch-
 
 ```
 $ amdflang --version
-<PASTE FULL OUTPUT>
+AMD flang version 24.0.0git (https://github.com/ROCm/llvm-project.git af5d6a9790939cc301486abeec5a51ee48f59c18)
+Target: x86_64-unknown-linux-gnu
+Thread model: posix
+InstalledDir: <AFAR>/lib/llvm/bin
+Configuration file: <AFAR>/lib/llvm/bin/flang.cfg
+Distribution: AMD AFAR drop #24.4.0 11/11/26
 ```
 
 ## Reproducer

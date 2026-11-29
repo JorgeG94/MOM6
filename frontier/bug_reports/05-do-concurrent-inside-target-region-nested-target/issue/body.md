@@ -9,7 +9,12 @@ Download: https://repo.radeon.com/rocm/misc/flang/therock-afar-24.4.0-multiarch-
 
 ```
 $ amdflang --version
-<PASTE FULL OUTPUT>
+AMD flang version 24.0.0git (https://github.com/ROCm/llvm-project.git af5d6a9790939cc301486abeec5a51ee48f59c18)
+Target: x86_64-unknown-linux-gnu
+Thread model: posix
+InstalledDir: <AFAR>/lib/llvm/bin
+Configuration file: <AFAR>/lib/llvm/bin/flang.cfg
+Distribution: AMD AFAR drop #24.4.0 11/11/26
 ```
 
 Target: AMD Instinct MI250X (`gfx90a`), Frontier.
@@ -96,7 +101,7 @@ IR after `omp-do-concurrent-conversion`:
 
 ```
 omp.target kernel_type(generic) map_entries(%16 -> %arg0
-    omp.target kernel_type(spmd) host_eval(%63 -> %arg3,
+    omp.target kernel_type(spmd) host_eval(%53 -> %arg3,
 ```
 
 Stack of the host-fallback assertion: `__kmpc_fork_teams` -> `__kmp_join_call` -> `__kmpc_end_serialized_parallel` -> assert.
