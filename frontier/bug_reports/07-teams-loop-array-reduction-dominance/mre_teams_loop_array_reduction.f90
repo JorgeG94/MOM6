@@ -8,5 +8,4 @@ program p
   do i = 1, n
     bs(:) = bs(:) + i
   enddo
-  print '(a,4i12,a,i10)', 'omp_loop_i8 ', int(bs), '  expected', n*(n+1)/2
 end program

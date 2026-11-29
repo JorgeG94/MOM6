@@ -11,5 +11,11 @@ program v
     enddo
   enddo
   !$omp end target
-  print *, 'mre_target_region', sum(a), merge('OK   ','WRONG', abs(sum(a)-67200.)<1.)
+  print *, 'mre_target_region sum =', sum(a), '  expected 67200.'
+  if (abs(sum(a)-67200.) < 1.) then
+    print '(a)', 'PASS'
+  else
+    print '(a)', 'FAIL'
+    error stop 1
+  end if
 end program

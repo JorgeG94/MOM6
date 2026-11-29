@@ -1,0 +1,1 @@
+[Flang][OpenMP] do concurrent inside an omp target region is converted to a nested omp.target with -fdo-concurrent=device: inner loop silently skipped on GPU

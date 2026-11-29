@@ -1,0 +1,1 @@
+[Flang][OpenMP] do concurrent reduce(+: array) with -fdo-concurrent=device gives HSA_STATUS_ERROR_MEMORY_FAULT or garbage

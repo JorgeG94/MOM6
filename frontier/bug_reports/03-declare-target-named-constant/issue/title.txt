@@ -1,0 +1,1 @@
+[Flang][OpenMP] "declare target to(<named constant>)" is an error but "declare target(<named constant>)" only warns
