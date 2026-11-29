@@ -105,7 +105,8 @@ $ amdflang -c -fopenmp -fdo-concurrent=host mre_redefinition.f90
 flang-24: error: unable to execute command: Segmentation fault (core dumped)
 
 $ amdflang -c -fopenmp -fdo-concurrent=none mre_lookup_failure.f90
-error: failed to lookup privatizer op with symbol: '@_QMmFsEi_private_i32'
+error: loc("mre_lookup_failure.f90":6:9): failed to lookup privatizer op with symbol: '@_QFsEi_private_i32'
+error: verification of lowering to FIR failed
 
 $ amdflang -c -fopenmp mre_implicit_loop_index.f90
 error: failed to lookup privatizer op with symbol: '@_QFsEj_private_i32'

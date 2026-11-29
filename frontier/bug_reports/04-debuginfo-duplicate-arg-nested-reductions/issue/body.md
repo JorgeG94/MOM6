@@ -22,7 +22,7 @@ subroutine s(n, mu, mv, dk)
   logical, intent(in) :: mu(n,n), mv(n,n)
   integer, intent(out) :: dk(n)
   integer :: j, k, t
-  do concurrent (k=1:n) local(t)
+  do concurrent (k=1:n)
     t = 0
     do concurrent (j=1:n, mu(j,k)) reduce(max:t)
       t = 1
@@ -41,8 +41,10 @@ end subroutine
 $ amdflang -g -c -O2 -fopenmp --offload-arch=gfx90a -fdo-concurrent=device mre_nested_reduction_debuginfo.f90
 conflicting debug info for argument
 #dbg_declare(ptr %5, !122, !DIExpression(), !110)
-!117 = !DILocalVariable(name: "t", arg: 6, scope: !71, file: !2, line: 8, type: !3)
-!122 = !DILocalVariable(name: "t", arg: 6, scope: !71, file: !2, line: 14, type: !3)
+#dbg_declare(ptr %5, !123, !DIExpression(), !113)
+!117 = !DILocalVariable(name: "t", arg: 6, scope: !71, file: !2, line: 5, type: !3)
+!122 = !DILocalVariable(name: "t", arg: 6, scope: !71, file: !2, line: 11, type: !3)
+!123 = !DILocalVariable(name: "t", arg: 6, scope: !71, file: !2, line: 8, type: !3)
 ...
 error: failed to create the LLVM module
 

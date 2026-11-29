@@ -14,7 +14,7 @@ $ amdflang --version
 
 ## Reproducer
 
-`gen_mre.py` writes `mre_parallel_warning_print.f90` (64 subroutines, 40 derived types `t0 -> t1 -> ... -> t0` with pointer components; about 1000 lines):
+`gen_mre.py` writes `mre_parallel_warning_print.f90` (64 subroutines, 40 derived types `t0 -> t1 -> ... -> t0` with pointer components; about 1060 lines):
 
 ```python
 import sys
@@ -67,7 +67,7 @@ done
 
 ## Output
 
-Crashes in some runs and not in others. Typical result of the eight runs:
+Crashes in some runs and not in others: between 1 and 6 of the 8 in our runs. One set of runs:
 
 ```
 run 1: double free or corruption

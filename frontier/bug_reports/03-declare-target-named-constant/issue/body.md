@@ -1,6 +1,6 @@
 ## Summary
 
-`!$omp declare target to(x)` and `enter(x)` on a named constant (`PARAMETER`) is an error, but `!$omp declare target(x)` for the same entity only gives a warning. The two forms should agree.
+`!$omp declare target enter(x)` and `to(x)` on a named constant (`PARAMETER`) is an error, but `!$omp declare target(x)` for the same entity only gives a warning. The two forms should agree.
 
 ## Compiler
 
@@ -20,7 +20,7 @@ $ amdflang --version
 module m
   implicit none
   real, parameter :: tab(0:3) = [1.0, 2.0, 3.0, 4.0]
-  !$omp declare target to(tab)
+  !$omp declare target enter(tab)
 end module
 ```
 
@@ -34,8 +34,8 @@ warning: The entity with PARAMETER attribute is used in a DECLARE TARGET directi
 
 | directive | result |
 |-----------|--------|
-| `declare target to(tab)` | the error above, plus the PARAMETER warning |
-| `declare target enter(tab)` | same error |
+| `declare target enter(tab)` | the error above, plus the PARAMETER warning |
+| `declare target to(tab)` | same error (plus the `to` deprecation warnings) |
 | `declare target(tab)` | only `warning: The entity with PARAMETER attribute is used in a DECLARE TARGET directive` |
 
 ## Expected
