@@ -81,6 +81,9 @@ type, public :: hybgen_regrid_CS ; private
   real :: onem       !< Nominally one m in thickness units [H ~> m or kg m-2], used only in
                      !! certain debugging tests.
 
+  logical :: p_int_bug = .true. !< If true, recover a bug that leaves the interface positions inconsistent
+                     !! with their changes when layers are inflated to HYBGEN_MIN_THICKNESS.
+
 end type hybgen_regrid_CS
 
 
@@ -101,6 +104,8 @@ subroutine init_hybgen_regrid(CS, GV, US, param_file)
   character(len=40)  :: dp0_coord_var, ds0_coord_var, rho_coord_var
   character(len=200) :: filename, coord_file, inputdir ! Strings for file/path
   logical :: use_coord_file
+  logical :: enable_bugs  ! If true, the defaults for recently added bug-fix flags are set to
+                          ! recreate the bugs, or if false bugs are only used if actively selected.
   integer :: k
 
   if (associated(CS)) call MOM_error(FATAL, "init_hybgen_regrid: CS already associated!")
@@ -218,6 +223,14 @@ subroutine init_hybgen_regrid(CS, GV, US, param_file)
                  "The maximum amount of dilation that is permitted when converting target "//&
                  "coordinates from z to z* [nondim].  This limit applies when drying occurs.", &
                  units="nondim", default=2.0)
+  call get_param(param_file, mdl, "ENABLE_BUGS_BY_DEFAULT", enable_bugs, &
+                 default=.true., do_not_log=.true.)  ! This is logged from MOM.F90.
+  call get_param(param_file, mdl, "HYBGEN_REGRID_P_INT_BUG", CS%p_int_bug, &
+                 "If true, recover a bug in Hybgen regridding that leaves the tracked interface "//&
+                 "positions inconsistent with their changes when layers are inflated to "//&
+                 "HYBGEN_MIN_THICKNESS, which can cause a FATAL error about mismatched interface "//&
+                 "height changes.  This only matters if HYBGEN_MIN_THICKNESS is positive.", &
+                 default=enable_bugs)
 
   CS%onem = 1.0 * GV%m_to_H
 
@@ -780,7 +793,11 @@ subroutine hybgen_column_regrid(CS, nk, thkbot, Rcv_tgt, &
     h_col(k)    = h_col(k)    + dh_cor
     h_col(k+1)  = h_col(k+1)  - dh_cor
     dp_int(K+1) = dp_int(K+1) + dh_cor
-    p_int(K+1) = p_new
+    if (CS%p_int_bug) then
+      p_int(K+1) = p_new
+    else
+      p_int(K+1) = p_int(K+1) + dh_cor  ! This differs from p_new if dh_cor was limited above.
+    endif
   enddo
 
   ! Eliminate negative thicknesses below the fixed layers, entraining from below as necessary.
@@ -790,7 +807,11 @@ subroutine hybgen_column_regrid(CS, nk, thkbot, Rcv_tgt, &
     h_col(k)    = h_min ! = h_col(k) + dh_cor
     h_col(k+1)  = h_col(k+1)  - dh_cor
     dp_int(k+1) = dp_int(k+1) + dh_cor
-    p_int(k+1) = p_int(fixlay+1)
+    if (CS%p_int_bug) then
+      p_int(k+1) = p_int(fixlay+1)
+    else
+      p_int(k+1) = p_int(k+1) + dh_cor
+    endif
   enddo
   if (h_col(nk) < h_min) then  ! This should be uncommon, and should only arise at the level of roundoff.
     do k=nk,2,-1
