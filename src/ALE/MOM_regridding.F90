@@ -29,6 +29,7 @@ use regrid_consts, only : REGRIDDING_ARBITRARY, REGRIDDING_SIGMA_SHELF_ZSTAR
 use regrid_consts, only : REGRIDDING_HYCOM1, REGRIDDING_HYBGEN, REGRIDDING_ADAPTIVE
 use regrid_interp, only : interp_CS_type
 use regrid_interp, only : set_interp_scheme, set_interp_extrap, set_interp_answer_date
+use regrid_interp, only : set_interp_ih6_edge_bug
 
 use coord_zlike,  only : zlike_CS
 use coord_zlike,  only : init_coord_zlike, set_zlike_params, build_zstar_column, end_coord_zlike
@@ -255,6 +256,8 @@ subroutine initialize_regridding(CS, G, GV, US, max_depth, param_file, mdl, &
   real :: adaptZoom  ! The thickness of the near-surface zooming region with the adaptive coordinate [H ~> m or kg m-2]
   real :: adaptDrho0 ! Reference density difference for stratification-dependent diffusion. [R ~> kg m-3]
   logical :: enable_bugs ! If true, keep answer-changing bugs enabled by default.
+  logical :: ih6_edge_bug ! If true, recover a bug in the bottom boundary minimum thickness in
+                          ! the sixth-order implicit edge value estimates.
   integer :: i, j, k, nzf(4)
   real, dimension(:), allocatable :: dz     ! Resolution (thickness) in units of coordinate, which may be [m]
                                             ! or [Z ~> m] or [H ~> m or kg m-2] or [R ~> kg m-3] or other units.
@@ -365,6 +368,14 @@ subroutine initialize_regridding(CS, G, GV, US, max_depth, param_file, mdl, &
                 default=default_answer_date, do_not_log=.not.GV%Boussinesq)
     if (.not.GV%Boussinesq) regrid_answer_date = max(regrid_answer_date, 20230701)
     call set_regrid_params(CS, regrid_answer_date=regrid_answer_date)
+    call get_param(param_file, mdl, "ENABLE_BUGS_BY_DEFAULT", enable_bugs, &
+                 default=.true., do_not_log=.true.)  ! This is logged from MOM.F90.
+    call get_param(param_file, mdl, "IH6_EDGE_VALUES_BUG", ih6_edge_bug, &
+                 "If true, recover a bug in the sixth-order implicit edge value estimates used by the "//&
+                 "P3M_IH6IH5 and PQM_IH6IH5 schemes, where the minimum thickness used near the bottom "//&
+                 "of the column is miscalculated, making the bottom edge values inaccurate on "//&
+                 "non-uniform grids.", default=enable_bugs)
+    call set_regrid_params(CS, ih6_edge_bug=ih6_edge_bug)
   endif
 
   if (main_parameters .and. coord_is_state_dependent) then
@@ -2874,7 +2885,7 @@ subroutine set_regrid_params( CS, boundary_extrapolation, min_thickness, old_gri
              interp_scheme, use_adjust_interface_motion, compress_fraction, ref_pressure, &
              integrate_downward_for_e, remap_answers_2018, remap_answer_date, regrid_answer_date, &
              adaptTimeRatio, adaptZoom, adaptZoomCoeff, adaptBuoyCoeff, &
-             adaptAlpha, adaptDoMin, adaptDrho0)
+             adaptAlpha, adaptDoMin, adaptDrho0, ih6_edge_bug)
   type(regridding_CS), intent(inout) :: CS !< Regridding control structure
   logical, optional, intent(in) :: boundary_extrapolation !< Extrapolate in boundary cells
   real,    optional, intent(in) :: min_thickness    !< Minimum thickness allowed when building the
@@ -2905,10 +2916,13 @@ subroutine set_regrid_params( CS, boundary_extrapolation, min_thickness, old_gri
                                                     !! the depths specified by the regridding coordinate.
   real,    optional, intent(in) :: adaptDrho0       !< Reference density difference for stratification-dependent
                                                     !! diffusion. [R ~> kg m-3]
+  logical, optional, intent(in) :: ih6_edge_bug     !< If true, recover a bug in the bottom boundary minimum
+                                                    !! thickness in edge_values_implicit_h6
 
   if (present(interp_scheme)) call set_interp_scheme(CS%interp_CS, interp_scheme)
   if (present(boundary_extrapolation)) call set_interp_extrap(CS%interp_CS, boundary_extrapolation)
   if (present(regrid_answer_date)) call set_interp_answer_date(CS%interp_CS, regrid_answer_date)
+  if (present(ih6_edge_bug)) call set_interp_ih6_edge_bug(CS%interp_CS, ih6_edge_bug)
 
   if (present(old_grid_weight)) then
     if (old_grid_weight<0. .or. old_grid_weight>1.) &

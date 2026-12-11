@@ -1223,7 +1223,7 @@ end subroutine edge_slopes_implicit_h5
 !!          become computationally expensive if regridding is carried out
 !!          often. Figuring out closed-form expressions for these coefficients
 !!          on nonuniform meshes turned out to be intractable.
-subroutine edge_values_implicit_h6( N, h, u, edge_val, h_neglect, answer_date )
+subroutine edge_values_implicit_h6( N, h, u, edge_val, h_neglect, answer_date, hmin_bug )
   integer,              intent(in)    :: N !< Number of cells
   real, dimension(N),   intent(in)    :: h !< cell widths [H]
   real, dimension(N),   intent(in)    :: u !< cell average properties (size N) in arbitrary units [A]
@@ -1231,10 +1231,14 @@ subroutine edge_values_implicit_h6( N, h, u, edge_val, h_neglect, answer_date )
                                            !! is for the two edges of each cell.
   real,                 intent(in)    :: h_neglect !< A negligibly small width [H]
   integer,    optional, intent(in)    :: answer_date  !< The vintage of the expressions to use
+  logical,    optional, intent(in)    :: hmin_bug !< If true or absent, recover a bug in the minimum thickness
+                                           !! used at the bottom boundary, which makes the bottom edge values
+                                           !! inaccurate on non-uniform grids.
 
   ! Local variables
   real :: h0, h1, h2, h3       ! cell widths [H]
   real :: hMin                 ! The minimum thickness used in these calculations [H]
+  logical :: bug               ! If true, recover a bug in the bottom boundary minimum thickness
   real :: h01, h01_2, h01_3  ! Summed thicknesses to various powers [H^n ~> m^n or kg^n m-2n]
   real :: h23, h23_2, h23_3  ! Summed thicknesses to various powers [H^n ~> m^n or kg^n m-2n]
   real :: h1_2, h2_2, h1_3, h2_3 ! Cell widths raised to the 2nd and 3rd powers [H2] or [H3]
@@ -1392,7 +1396,12 @@ subroutine edge_values_implicit_h6( N, h, u, edge_val, h_neglect, answer_date )
   tri_b(N) = Csys(3) * u(N-3) + Csys(4) * u(N-2) + Csys(5) * u(N-1) + Csys(6) * u(N)
 
   ! Boundary conditions: right boundary
-  hMin = max( h_neglect, hMinFrac*(h(N-3) + h(N-2)) + ((h(N-1) + h(N)) + (h(N-5) + h(N-4))) )
+  bug = .true. ; if (present(hmin_bug)) bug = hmin_bug
+  if (bug) then  ! Only 2 of the 6 thicknesses are multiplied by hMinFrac here.
+    hMin = max( h_neglect, hMinFrac*(h(N-3) + h(N-2)) + ((h(N-1) + h(N)) + (h(N-5) + h(N-4))) )
+  else
+    hMin = max( h_neglect, hMinFrac*((h(N-3) + h(N-2)) + ((h(N-1) + h(N)) + (h(N-5) + h(N-4)))) )
+  endif
   x(1) = 0.0
   do i = 1,6
     dx = max( hMin, h(N+1-i) )

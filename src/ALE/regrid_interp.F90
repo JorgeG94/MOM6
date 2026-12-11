@@ -37,10 +37,13 @@ type, public :: interp_CS_type ; private
 
   !> The vintage of the expressions to use for regridding
   integer :: answer_date = 99991231
+
+  !> If true, recover a bug in the bottom boundary minimum thickness in edge_values_implicit_h6
+  logical :: ih6_edge_bug = .true.
 end type interp_CS_type
 
 public regridding_set_ppolys, build_and_interpolate_grid
-public set_interp_scheme, set_interp_extrap, set_interp_answer_date
+public set_interp_scheme, set_interp_extrap, set_interp_answer_date, set_interp_ih6_edge_bug
 
 ! List of interpolation schemes
 integer, parameter :: INTERPOLATION_P1M_H2     = 0 !< O(h^2)
@@ -229,7 +232,8 @@ subroutine regridding_set_ppolys(CS, densities, n0, h0, ppoly0_E, ppoly0_S, &
     case ( INTERPOLATION_P3M_IH6IH5 )
       if ( n0 >= 6 ) then
         degree = DEGREE_3
-        call edge_values_implicit_h6( n0, h0, densities, ppoly0_E, h_neg_edge, answer_date=CS%answer_date )
+        call edge_values_implicit_h6( n0, h0, densities, ppoly0_E, h_neg_edge, answer_date=CS%answer_date, &
+                                      hmin_bug=CS%ih6_edge_bug )
         call edge_slopes_implicit_h5( n0, h0, densities, ppoly0_S, h_neglect, answer_date=CS%answer_date )
         call P3M_interpolation( n0, h0, densities, ppoly0_E, ppoly0_S, &
                                 ppoly0_coefs, h_neglect, answer_date=CS%answer_date )
@@ -269,7 +273,8 @@ subroutine regridding_set_ppolys(CS, densities, n0, h0, ppoly0_E, ppoly0_S, &
     case ( INTERPOLATION_PQM_IH6IH5 )
       if ( n0 >= 6 ) then
         degree = DEGREE_4
-        call edge_values_implicit_h6( n0, h0, densities, ppoly0_E, h_neg_edge, answer_date=CS%answer_date )
+        call edge_values_implicit_h6( n0, h0, densities, ppoly0_E, h_neg_edge, answer_date=CS%answer_date, &
+                                      hmin_bug=CS%ih6_edge_bug )
         call edge_slopes_implicit_h5( n0, h0, densities, ppoly0_S, h_neglect, answer_date=CS%answer_date )
         call PQM_reconstruction( n0, h0, densities, ppoly0_E, ppoly0_S, &
                                  ppoly0_coefs, h_neglect, answer_date=CS%answer_date )
@@ -559,5 +564,14 @@ subroutine set_interp_answer_date(CS, answer_date)
 
   CS%answer_date = answer_date
 end subroutine set_interp_answer_date
+
+!> Store the value of the flag that recovers a bug in edge_values_implicit_h6
+subroutine set_interp_ih6_edge_bug(CS, ih6_edge_bug)
+  type(interp_CS_type), intent(inout) :: CS  !< A control structure for regrid_interp
+  logical,              intent(in)    :: ih6_edge_bug !< If true, recover a bug in the bottom boundary
+                                             !! minimum thickness in edge_values_implicit_h6
+
+  CS%ih6_edge_bug = ih6_edge_bug
+end subroutine set_interp_ih6_edge_bug
 
 end module regrid_interp

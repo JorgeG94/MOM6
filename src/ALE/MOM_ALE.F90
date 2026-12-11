@@ -189,6 +189,9 @@ subroutine ALE_init( param_file, G, GV, US, max_depth, CS)
   logical           :: remap_boundary_extrap
   logical           :: init_boundary_extrap
   logical           :: om4_remap_via_sub_cells
+  logical           :: enable_bugs  ! If true, keep answer-changing bugs enabled by default.
+  logical           :: ih6_edge_bug ! If true, recover a bug in the bottom boundary minimum thickness in
+                                    ! the sixth-order implicit edge value estimates.
   type(hybgen_regrid_CS), pointer :: hybgen_regridCS => NULL() ! Control structure for hybgen regridding
                                                          ! for sharing parameters.
   real :: h_neglect, h_neglect_edge ! small thicknesses [H ~> m or kg m-2]
@@ -259,6 +262,13 @@ subroutine ALE_init( param_file, G, GV, US, max_depth, CS)
                  "robust and accurate forms of mathematically equivalent expressions.", &
                  default=default_answer_date, do_not_log=.not.GV%Boussinesq)
   if (.not.GV%Boussinesq) CS%answer_date = max(CS%answer_date, 20230701)
+  call get_param(param_file, mdl, "ENABLE_BUGS_BY_DEFAULT", enable_bugs, &
+                 default=.true., do_not_log=.true.)  ! This is logged from MOM.F90.
+  call get_param(param_file, mdl, "IH6_EDGE_VALUES_BUG", ih6_edge_bug, &
+                 "If true, recover a bug in the sixth-order implicit edge value estimates used by the "//&
+                 "P3M_IH6IH5 and PQM_IH6IH5 schemes, where the minimum thickness used near the bottom "//&
+                 "of the column is miscalculated, making the bottom edge values inaccurate on "//&
+                 "non-uniform grids.", default=enable_bugs)
 
   if (CS%answer_date >= 20190101) then
     h_neglect = GV%H_subroundoff ; h_neglect_edge = GV%H_subroundoff
@@ -274,7 +284,7 @@ subroutine ALE_init( param_file, G, GV, US, max_depth, CS)
                              check_remapping=check_remapping, &
                              force_bounds_in_subcell=force_bounds_in_subcell, &
                              om4_remap_via_sub_cells=om4_remap_via_sub_cells, &
-                             answer_date=CS%answer_date, &
+                             answer_date=CS%answer_date, ih6_edge_bug=ih6_edge_bug, &
                              h_neglect=h_neglect, h_neglect_edge=h_neglect_edge)
   call initialize_remapping( CS%vel_remapCS, vel_string, nk=GV%ke, &
                              boundary_extrapolation=init_boundary_extrap, &
@@ -282,7 +292,7 @@ subroutine ALE_init( param_file, G, GV, US, max_depth, CS)
                              check_remapping=check_remapping, &
                              force_bounds_in_subcell=force_bounds_in_subcell, &
                              om4_remap_via_sub_cells=om4_remap_via_sub_cells, &
-                             answer_date=CS%answer_date, &
+                             answer_date=CS%answer_date, ih6_edge_bug=ih6_edge_bug, &
                              h_neglect=h_neglect, h_neglect_edge=h_neglect_edge)
 
   call get_param(param_file, mdl, "PARTIAL_CELL_VELOCITY_REMAP", CS%partial_cell_vel_remap, &

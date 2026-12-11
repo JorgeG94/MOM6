@@ -69,6 +69,8 @@ type, public :: remapping_CS ; private
   !> If true, use the OM4 version of the remapping algorithm that makes poor assumptions
   !! about the reconstructions in top and bottom layers of the source grid
   logical :: om4_remap_via_sub_cells = .false.
+  !> If true, recover a bug in the bottom boundary minimum thickness in edge_values_implicit_h6
+  logical :: ih6_edge_bug = .true.
 
   !> A negligibly small width for the purpose of cell reconstructions in the same units
   !! as the h0 argument to remapping_core_h [H]
@@ -128,7 +130,7 @@ subroutine remapping_set_param(CS, remapping_scheme, boundary_extrapolation,  &
                check_reconstruction, check_remapping, force_bounds_in_subcell, &
                force_bounds_in_target, better_force_bounds_in_target, offset_tgt_summation, &
                om4_remap_via_sub_cells, answers_2018, answer_date, nk, &
-               h_neglect, h_neglect_edge)
+               h_neglect, h_neglect_edge, ih6_edge_bug)
   type(remapping_CS),         intent(inout) :: CS !< Remapping control structure
   character(len=*), optional, intent(in)    :: remapping_scheme !< Remapping scheme to use
   logical, optional,          intent(in)    :: boundary_extrapolation !< Indicate to extrapolate in boundary cells
@@ -148,6 +150,8 @@ subroutine remapping_set_param(CS, remapping_scheme, boundary_extrapolation,  &
                                                          !! value calculations in the same units as as the h0
                                                          !! argument to remapping_core_h [H]
   integer, optional,          intent(in)    :: nk !< Number of levels to initialize reconstruction class with
+  logical, optional,          intent(in)    :: ih6_edge_bug !< If true, recover a bug in the bottom boundary
+                                                         !! minimum thickness in edge_values_implicit_h6
 
   if (present(remapping_scheme)) then
     call setReconstructionType( remapping_scheme, CS )
@@ -199,6 +203,9 @@ subroutine remapping_set_param(CS, remapping_scheme, boundary_extrapolation,  &
   endif
   if (present(h_neglect_edge)) then
     CS%h_neglect_edge = h_neglect_edge
+  endif
+  if (present(ih6_edge_bug)) then
+    CS%ih6_edge_bug = ih6_edge_bug
   endif
 
 end subroutine remapping_set_param
@@ -526,7 +533,8 @@ subroutine build_reconstructions_1d( CS, n0, h0, u0, ppoly_r_coefs, &
       endif
       iMethod = INTEGRATION_PQM
     case ( REMAPPING_PQM_IH6IH5 )
-      call edge_values_implicit_h6( n0, h0, u0, ppoly_r_E, h_neg_edge, answer_date=CS%answer_date )
+      call edge_values_implicit_h6( n0, h0, u0, ppoly_r_E, h_neg_edge, answer_date=CS%answer_date, &
+                                    hmin_bug=CS%ih6_edge_bug )
       call edge_slopes_implicit_h5( n0, h0, u0, ppoly_r_S, h_neglect, answer_date=CS%answer_date )
       call PQM_reconstruction( n0, h0, u0, ppoly_r_E, ppoly_r_S, ppoly_r_coefs, h_neglect, &
                                answer_date=CS%answer_date )
@@ -1661,7 +1669,7 @@ subroutine initialize_remapping( CS, remapping_scheme, boundary_extrapolation, &
                 check_reconstruction, check_remapping, force_bounds_in_subcell, &
                 force_bounds_in_target, better_force_bounds_in_target, offset_tgt_summation, &
                 om4_remap_via_sub_cells, answers_2018, answer_date, nk, &
-                h_neglect, h_neglect_edge)
+                h_neglect, h_neglect_edge, ih6_edge_bug)
   ! Arguments
   type(remapping_CS), intent(inout) :: CS !< Remapping control structure
   character(len=*),   intent(in)    :: remapping_scheme !< Remapping scheme to use
@@ -1680,6 +1688,8 @@ subroutine initialize_remapping( CS, remapping_scheme, boundary_extrapolation, &
   real,    optional,  intent(in)    :: h_neglect_edge !< A negligibly small width for the purpose of edge
                                                       !! value calculations in the same units as h0 [H].
   integer, optional,  intent(in)    :: nk !< Number of levels to initialize reconstruction class with
+  logical, optional,  intent(in)    :: ih6_edge_bug !< If true, recover a bug in the bottom boundary
+                                                 !! minimum thickness in edge_values_implicit_h6
 
   ! Note that remapping_scheme is mandatory for initialize_remapping()
   call remapping_set_param(CS, &
@@ -1696,7 +1706,8 @@ subroutine initialize_remapping( CS, remapping_scheme, boundary_extrapolation, &
                answer_date=answer_date, &
                nk=nk, &
                h_neglect=h_neglect, &
-               h_neglect_edge=h_neglect_edge)
+               h_neglect_edge=h_neglect_edge, &
+               ih6_edge_bug=ih6_edge_bug)
 
 end subroutine initialize_remapping
 
