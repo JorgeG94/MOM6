@@ -249,6 +249,7 @@ OPT_FCFLAGS := FCFLAGS="$(FCFLAGS_OPT) $(FCFLAGS_DEPS)"
 OPENMP_FCFLAGS := FCFLAGS="$(FCFLAGS_DEBUG) $(FCFLAGS_INIT) $(FCFLAGS_DEPS)"
 TARGET_FCFLAGS := FCFLAGS="$(FCFLAGS_DEBUG) $(FCFLAGS_INIT) $(FCFLAGS_DEPS)"
 COV_FCFLAGS := FCFLAGS="$(FCFLAGS_COVERAGE) $(FCFLAGS_DEPS)"
+UNIT_FCFLAGS := FCFLAGS="$(FCFLAGS_COVERAGE) $(FCFLAGS_DEPS) -DMOM6_UNIT_TEST"
 
 # Linker flags
 MOM_LDFLAGS := LDFLAGS="$(LDFLAGS_DEPS) $(LDFLAGS_USER)"
@@ -268,7 +269,7 @@ $(BUILD)/opt_target/Makefile: MOM_ENV += $(OPT_FCFLAGS) $(MOM_LDFLAGS)
 $(BUILD)/coupled/Makefile: MOM_ENV += $(SYMMETRIC_FCFLAGS) $(MOM_LDFLAGS)
 $(BUILD)/nuopc/Makefile: MOM_ENV += $(SYMMETRIC_FCFLAGS) $(MOM_LDFLAGS)
 $(BUILD)/cov/Makefile: MOM_ENV += $(COV_FCFLAGS) $(COV_LDFLAGS)
-$(BUILD)/unit/Makefile: MOM_ENV += $(COV_FCFLAGS) $(COV_LDFLAGS)
+$(BUILD)/unit/Makefile: MOM_ENV += $(UNIT_FCFLAGS) $(COV_LDFLAGS)
 $(BUILD)/timing/Makefile: MOM_ENV += $(OPT_FCFLAGS) $(OPT_LDFLAGS)
 
 # Configure script flags
@@ -281,9 +282,20 @@ $(BUILD)/timing/Makefile: MOM_ACFLAGS += --with-driver=timing_tests
 
 
 # Build executables
+# All unit test executables may use test-drive
+TESTDRIVE_EXECS = $(UNIT_EXECS)
+$(addprefix $(BUILD)/unit/,$(TESTDRIVE_EXECS)): TESTDRIVE_BUILD = $(abspath $(BUILD)/unit/test-drive)
+$(addprefix $(BUILD)/unit/,$(TESTDRIVE_EXECS)): $(BUILD)/unit/test-drive/libtest-drive.a
+
+$(BUILD)/unit/test-drive/libtest-drive.a: $(BUILD)/unit/Makefile FORCE
+	$(MAKE) -C $(BUILD)/unit build-testdrive \
+	  TESTDRIVE_SOURCE=$(abspath $(CODEBASE)/pkg/test-drive) \
+	  TESTDRIVE_BUILD=$(abspath $(BUILD)/unit/test-drive)
+
 .NOTPARALLEL:$(foreach e,$(UNIT_EXECS),$(BUILD)/unit/$(e))
 $(foreach e,$(UNIT_EXECS),$(BUILD)/unit/$(e)): $(BUILD)/unit/Makefile FORCE
-	cd $(@D) && $(TIME) $(MAKE) $(@F)
+	cd $(@D) && $(TIME) $(MAKE) $(@F) \
+	  $(if $(TESTDRIVE_BUILD),TESTDRIVE_BUILD=$(TESTDRIVE_BUILD))
 
 $(BUILD)/unit/Makefile: \
   $(foreach e,$(UNIT_EXECS),../config_src/drivers/unit_tests/$(e).F90)
