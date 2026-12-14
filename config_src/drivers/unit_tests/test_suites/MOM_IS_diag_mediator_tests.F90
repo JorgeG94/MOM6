@@ -433,11 +433,11 @@ contains
     call check_file("isdm_scalar_xc", reshape([4.0], [1, 1]))
 
     ! The cell methods that were attached to the fields: the method of each axis (point or mean or sum) and of the area
-    call check_attr("isdm_T", "cell_methods", ["xT:mean ", "yT:mean ", "area:mean"])
+    call check_attr("isdm_T", "cell_methods", ["xT:mean  ", "yT:mean  ", "area:mean"])
     call check_attr("isdm_B", "cell_methods", ["xB:point", "yB:point"])
     call check_attr("isdm_Cu", "cell_methods", ["xB:point", "yT:mean "])
     call check_attr("isdm_cm", "cell_methods", ["area: mean ", "time: point"])
-    call check_attr("isdm_sum", "cell_methods", ["xT:sum ", "yB:sum ", "area:sum"])
+    call check_attr("isdm_sum", "cell_methods", ["xT:sum  ", "yB:sum  ", "area:sum"])
     call check_attr("isdm_static", "cell_methods", ["xT:mean"])
     call check_attr("isdm_T", "units", ["m"], whole=.true.)
     call check_attr("isdm_T", "standard_name", ["isdm_standard_T"], whole=.true.)
