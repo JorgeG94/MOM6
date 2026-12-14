@@ -354,7 +354,7 @@ subroutine dyn_setup(fx, st, name, lines, scheme)
   all_lines = [ character(len=100) :: lines ]
   do n=1,size(default_lines)
     if (.not.sets_key(lines, default_lines(n)(1:index(default_lines(n), ' ')-1))) &
-      all_lines = [ all_lines, [ character(len=100) :: default_lines(n) ] ]
+      all_lines = [ character(len=100) :: all_lines, default_lines(n) ]
   enddo
   call test_fixture_init(fx, name, all_lines)
   ! The layers of the vertical grid all have the same density, so give them a reduced gravity at each interface.
@@ -578,7 +578,7 @@ subroutine wind_scenario(name, lines, visc_on, err_top, err_below, err_mom, v_er
   real :: dz_tot ! The total thickness of a column [m]
   integer :: i, j, k
 
-  call dyn_setup(fx, st, name, [ character(len=100) :: lines, merge('KV = 1.0e-3', 'KV = 0.0   ', visc_on) ])
+  call dyn_setup(fx, st, name, ([ character(len=100) :: lines, merge('KV = 1.0e-3', 'KV = 0.0   ', visc_on) ]))
   call dyn_start(fx, st)
   call set_wind(fx, st, tau_pa)
   call dyn_run(fx, st, 1)
@@ -903,7 +903,7 @@ subroutine test_options(error)
   do n=1,5
     lines(:) = opts(:,n)
     if (all(len_trim(lines) == 0)) cycle
-    call wind_scenario("dyn_options", [ character(len=100) :: pack(lines, len_trim(lines) > 0) ], .false., &
+    call wind_scenario("dyn_options", ([ character(len=100) :: pack(lines, len_trim(lines) > 0) ]), .false., &
                        err_top, err_below, err_mom, v_err, h_err, err_bc)
     call check_real(error, err_bc, 0.0, thr=1.0e-6, more="baroclinic velocities, options set "//char(ichar('0') + n))
     if (cur_scheme /= 4) &

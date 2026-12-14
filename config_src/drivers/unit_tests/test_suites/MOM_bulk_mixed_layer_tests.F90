@@ -350,7 +350,7 @@ subroutine test_init_defaults(error)
   type(bml_case), target :: bc ! The case
   real :: ustar_min_expect ! The default minimum friction velocity [m s-1]
 
-  call test_fixture_init(fx, "bml_defaults", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_defaults", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 2, 2)
   call check(error, bc%CS%initialized, .true., more="the control structure is marked as initialized")
   call check(error, associated(bc%CS%diag), .true., more="the diagnostic handle is stored")
@@ -400,7 +400,7 @@ subroutine test_init_defaults(error)
   call test_fixture_end(fx)
 
   ! One buffer layer has a different default for the detrainment time and the minimum thickness.
-  call test_fixture_init(fx, "bml_defaults1", [ character(len=60) :: base_lines, 'HMIX_MIN = 8.0' ])
+  call test_fixture_init(fx, "bml_defaults1", ([ character(len=60) :: base_lines, 'HMIX_MIN = 8.0' ]))
   call set_up_case(fx, bc, 1, 1)
   call check_real(error, bc%CS%BL_detrain_time * fx%US%T_to_s, 30.0*86400.0, rel=.true., thr=1.0e-12, &
                   more="default BUFFER_LAY_DETRAIN_TIME with one buffer layer [s]")
@@ -417,7 +417,7 @@ subroutine test_init_params(error)
   type(test_fixture_type), target :: fx ! The model setup
   type(bml_case), target :: bc ! The case
 
-  call test_fixture_init(fx, "bml_params", [ character(len=60) :: base_lines, 'MSTAR = 1.5', 'NSTAR = 0.2', &
+  call test_fixture_init(fx, "bml_params", ([ character(len=60) :: base_lines, 'MSTAR = 1.5', 'NSTAR = 0.2', &
       'NSTAR2 = 0.3', 'TKE_DECAY = 3.0', 'VON_KARMAN_CONST = 0.4', 'HMIX_MIN = 5.0', 'LIMIT_BUFFER_DETRAIN = True', &
       'ALLOWED_DETRAIN_TEMP_CHG = 0.3', 'ALLOWED_DETRAIN_SALT_CHG = 0.05', 'ML_DT_DS_WEIGHT = 4.0', &
       'BUFFER_LAYER_EXTRAP_LIMIT = 0.5', 'BUFFER_LAYER_HMIN_THICK = 3.0', 'BUFFER_LAYER_HMIN_REL = 0.07', &
@@ -427,7 +427,7 @@ subroutine test_init_params(error)
       'CORRECT_ABSORPTION_DEPTH = True', 'DO_RIVERMIX = True', 'RIVERMIX_DEPTH = 10.0', &
       'BULKML_CONV_MOMENTUM_BUG = True', 'ABSORB_ALL_SW = True', 'BULK_RI_CONVECTIVE = 0.2', &
       'LIMIT_BUFFER_DET_DH_SFC = 0.4', 'LIMIT_BUFFER_DET_DH_BATHY = 0.1', 'USE_RIVER_HEAT_CONTENT = True', &
-      'USE_CALVING_HEAT_CONTENT = True' ])
+      'USE_CALVING_HEAT_CONTENT = True' ]))
   call set_up_case(fx, bc, 1, 2)
   call check(error, bc%CS%nkml, 1, more="one mixed layer")
   call check(error, bc%CS%nkbl, 2, more="two buffer layers")
@@ -486,7 +486,7 @@ subroutine test_inactive(error)
   type(bulkmixedlayer_CS) :: CS_off ! The control structure of an inactive mixed layer
   integer :: is, js
 
-  call test_fixture_init(fx, "bml_inactive", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_inactive", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 1)
   is = fx%G%isc ; js = fx%G%jsc
   call bulkmixedlayer_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS_off)
@@ -526,7 +526,7 @@ subroutine test_no_forcing(error)
 
   do nkml=1,2 ; do nkbl=1,2
     write(lab, '("nkml=",i1,", nkbl=",i1)') nkml, nkbl
-    call test_fixture_init(fx, "bml_noforce_"//to_string(nkml)//to_string(nkbl), [ character(len=60) :: base_lines ])
+    call test_fixture_init(fx, "bml_noforce_"//to_string(nkml)//to_string(nkbl), ([ character(len=60) :: base_lines ]))
     call set_up_case(fx, bc, nkml, nkbl)
     is = fx%G%isc ; js = fx%G%jsc
     call run_bml(fx, bc)
@@ -574,7 +574,7 @@ subroutine test_wind_entrainment(error)
                    ! entrainment [m2 s-2], the expected salinity [ppt], the densities and the PE gain [kg m-3], [J m-2]
   integer :: i, is, js
 
-  call test_fixture_init(fx, "bml_wind", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_wind", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 1)
   is = fx%G%isc ; js = fx%G%jsc
   ustar = [0.01, 0.02, 0.03, 0.04]
@@ -639,7 +639,7 @@ subroutine test_convection(error)
                    ! salinity integral and mixed layer temperature and salinity [kg m-2], [m], [ppt m], [degC], [ppt]
   integer :: i, k, is, js, nfull
 
-  call test_fixture_init(fx, "bml_convection", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_convection", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 1)
   is = fx%G%isc ; js = fx%G%jsc
   X = [0.0, 40.0, 100.0, 300.0]
@@ -692,7 +692,7 @@ subroutine test_heating(error)
   real :: h_mo, h_bl, S_bl ! The Monin-Obukhov depth [m], the buffer layer thickness [m] and salinity [ppt]
   integer :: i, is, js
 
-  call test_fixture_init(fx, "bml_heating", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_heating", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 1)
   is = fx%G%isc ; js = fx%G%jsc
   ustar = [0.005, 0.005, 0.005, 0.0025]
@@ -736,7 +736,7 @@ subroutine test_hmix_min(error)
   real :: X ! The heat gain [degC m]
   integer :: is, js
 
-  call test_fixture_init(fx, "bml_hmixmin", [ character(len=60) :: base_lines, 'HMIX_MIN = 8.0' ])
+  call test_fixture_init(fx, "bml_hmixmin", ([ character(len=60) :: base_lines, 'HMIX_MIN = 8.0' ]))
   call set_up_case(fx, bc, 1, 1)
   is = fx%G%isc ; js = fx%G%jsc
   X = 100.0 * dt_s / (Rho0_mks * Cp_mks)
@@ -783,7 +783,7 @@ subroutine test_buffer_layers(error)
       hmin_thick = 5.0 ; cap_line(1) = 'BUFFER_LAYER_HMIN_THICK = 5.0'
       if (pass == 2) then ; hmin_thick = 2.0 ; cap_line(1) = 'BUFFER_LAYER_HMIN_THICK = 2.0' ; endif
       call test_fixture_init(fx, "bml_buffer_"//to_string(nkml)//to_string(nkbl)//to_string(pass), &
-                             [ character(len=60) :: base_lines, cap_line ])
+                             ([ character(len=60) :: base_lines, cap_line ]))
       call set_up_case(fx, bc, nkml, nkbl)
       is = fx%G%isc ; js = fx%G%jsc
       call set_heating(fx, bc, 1, -100.0)
@@ -845,7 +845,7 @@ subroutine test_budgets(error)
     do nkml=1,2 ; do nkbl=1,2
       write(lab, '("nkml=",i1,", nkbl=",i1,", aggregate ",i1)') nkml, nkbl, agg
       call test_fixture_init(fx, "bml_budget_"//to_string(nkml)//to_string(nkbl)//to_string(agg), &
-                             [ character(len=60) :: base_lines ])
+                             ([ character(len=60) :: base_lines ]))
       call set_up_case(fx, bc, nkml, nkbl)
       do i=1,4
         call set_heating(fx, bc, i, X(i))
@@ -885,7 +885,7 @@ subroutine test_pen_sw(error)
     lines(1) = 'ABSORB_ALL_SW = True' ; if (mod(pass,2) == 0) lines(1) = 'ABSORB_ALL_SW = False'
     lines(2) = 'CORRECT_ABSORPTION_DEPTH = False'
     write(lab, '("shortwave pass ",i1)') pass
-    call test_fixture_init(fx, "bml_pensw_"//to_string(pass), [ character(len=60) :: base_lines, lines ])
+    call test_fixture_init(fx, "bml_pensw_"//to_string(pass), ([ character(len=60) :: base_lines, lines ]))
     call set_up_case(fx, bc, nkml, nkbl)
     is = fx%G%isc ; js = fx%G%jsc
     bc%st%fluxes%sw(:,:) = sw * fx%US%W_m2_to_QRZ_T
@@ -906,7 +906,7 @@ subroutine test_pen_sw(error)
     call test_fixture_end(fx)
   enddo
   ! The same net surface heating without any penetration, for comparison.
-  call test_fixture_init(fx, "bml_pensw_0", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_pensw_0", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 1)
   bc%st%fluxes%sw(:,:) = sw * fx%US%W_m2_to_QRZ_T
   bc%st%fluxes%lw(:,:) = lw * fx%US%W_m2_to_QRZ_T
@@ -930,7 +930,7 @@ subroutine test_shelf_ustar(error)
                    ! the effective one [m s-1], the work per unit of entrainment [m2 s-2] and the entrainment [m]
   integer :: i, is, js
 
-  call test_fixture_init(fx, "bml_shelf", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_shelf", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 1, shelf=.true.)
   is = fx%G%isc ; js = fx%G%jsc
   frac = [0.0, 0.5, 1.0, 0.25]
@@ -971,8 +971,8 @@ subroutine test_ekman(error)
   f0 = 1.0e-4
   ustar = [0.005, 0.01, 0.02, 0.04]
   do pass=1,2
-    call test_fixture_init(fx, "bml_ekman"//to_string(pass), [ character(len=60) :: base_lines, &
-        'RESOLVE_EKMAN = True', 'ML_OMEGA_FRAC = 0.5' ])
+    call test_fixture_init(fx, "bml_ekman"//to_string(pass), ([ character(len=60) :: base_lines, &
+        'RESOLVE_EKMAN = True', 'ML_OMEGA_FRAC = 0.5' ]))
     call set_up_case(fx, bc, 2, 1)
     is = fx%G%isc ; js = fx%G%jsc
     call save_shared_grid(fx, gcopy)
@@ -1023,8 +1023,8 @@ subroutine test_rivermix(error)
                    ! entrainment [m2 s-2], and the thickness of the mixed layer [m] and entrainment [m]
   integer :: is, js
 
-  call test_fixture_init(fx, "bml_rivermix", [ character(len=60) :: base_lines, 'DO_RIVERMIX = True', &
-      'RIVERMIX_DEPTH = 10.0' ])
+  call test_fixture_init(fx, "bml_rivermix", ([ character(len=60) :: base_lines, 'DO_RIVERMIX = True', &
+      'RIVERMIX_DEPTH = 10.0' ]))
   call set_up_case(fx, bc, 1, 1)
   is = fx%G%isc ; js = fx%G%jsc
   ! Make the salinity of the first layer positive, at the same density, with a warmer layer.
@@ -1057,7 +1057,7 @@ subroutine test_rivermix(error)
 
   ! Without river mixing the same runoff gives a mixed layer that is shallower by the river TKE over the work to
   ! entrain.
-  call test_fixture_init(fx, "bml_norivermix", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_norivermix", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 1)
   bc%st%tv%T(:,:,1) = 25.0 * fx%US%degC_to_C
   bc%st%tv%S(:,:,1) = S1 * fx%US%ppt_to_S
@@ -1082,7 +1082,7 @@ subroutine test_nonbous(error)
                    ! [kg m-3], the work per unit entrainment [m2 s-2], the entrainment [m] and a heat gain [degC m]
   integer :: i, is, js
 
-  call test_fixture_init(fx, "bml_nonbous", [ character(len=60) :: base_lines, 'BML_NONBOUSINESQ = True' ])
+  call test_fixture_init(fx, "bml_nonbous", ([ character(len=60) :: base_lines, 'BML_NONBOUSINESQ = True' ]))
   call set_up_case(fx, bc, 1, 1)
   is = fx%G%isc ; js = fx%G%jsc
   call check(error, bc%CS%nonBous_energetics, .true., more="the non-Boussinesq energetics are used")
@@ -1127,7 +1127,7 @@ subroutine test_resort(error)
     lines(1) = 'ML_RESORT = True'
     lines(2) = 'ML_PRESORT_NK_CONV_ADJ = 0' ; if (mod(pass,2) == 0) lines(2) = 'ML_PRESORT_NK_CONV_ADJ = 3'
     write(lab, '("resort, pass ",i1)') pass
-    call test_fixture_init(fx, "bml_resort"//to_string(pass), [ character(len=60) :: base_lines, lines ])
+    call test_fixture_init(fx, "bml_resort"//to_string(pass), ([ character(len=60) :: base_lines, lines ]))
     call set_up_case(fx, bc, nkml, nkbl)
     is = fx%G%isc ; js = fx%G%jsc
     ! Column 1 is stable with wind, column 2 is cooled, column 3 has an inversion between the first two layers, and
@@ -1156,7 +1156,7 @@ subroutine test_resort(error)
     call tear_down_case(fx, bc)
     call test_fixture_end(fx)
     ! The stable column and the cooled column have the same mixed layers without resorting.
-    call test_fixture_init(fx, "bml_noresort"//to_string(pass), [ character(len=60) :: base_lines ])
+    call test_fixture_init(fx, "bml_noresort"//to_string(pass), ([ character(len=60) :: base_lines ]))
     call set_up_case(fx, bc_ref, nkml, nkbl)
     call set_ustar(fx, bc_ref, 1, 0.02) ; call set_ustar(fx, bc_ref, 2, 0.01)
     call set_heating(fx, bc_ref, 2, -100.0)
@@ -1182,8 +1182,8 @@ subroutine test_limit_det(error)
   do pass=1,2
     nkml = 1 ; nkbl = pass
     write(lab, '("limit, nkbl=",i1)') nkbl
-    call test_fixture_init(fx, "bml_limit"//to_string(pass), [ character(len=60) :: base_lines, &
-        'LIMIT_BUFFER_DETRAIN = True' ])
+    call test_fixture_init(fx, "bml_limit"//to_string(pass), ([ character(len=60) :: base_lines, &
+        'LIMIT_BUFFER_DETRAIN = True' ]))
     call set_up_case(fx, bc, nkml, nkbl)
     is = fx%G%isc ; js = fx%G%jsc
     do i=1,4
@@ -1262,8 +1262,8 @@ subroutine test_sweep(error)
     do nkml=1,2 ; do nkbl=1,2
       write(lab, '("sweep ",i1,", nkml=",i1,", nkbl=",i1)') opt, nkml, nkbl
       call test_fixture_init(fx, "bml_sweep_"//to_string(opt)//to_string(nkml)//to_string(nkbl), &
-                             [ character(len=60) :: base_lines, lines, 'ABSORB_ALL_SW = True', &
-                               'ML_PRESORT_NK_CONV_ADJ = 1' ])
+                             ([ character(len=60) :: base_lines, lines, 'ABSORB_ALL_SW = True', &
+                               'ML_PRESORT_NK_CONV_ADJ = 1' ]))
       call set_up_case(fx, bc, nkml, nkbl)
       is = fx%G%isc ; js = fx%G%jsc
       n_neg = 0
@@ -1327,8 +1327,8 @@ subroutine test_random(error)
     do nkml=1,2 ; do nkbl=1,2
       write(lab, '("random ",i1,", nkml=",i1,", nkbl=",i1)') opt, nkml, nkbl
       call test_fixture_init(fx, "bml_random_"//to_string(opt)//to_string(nkml)//to_string(nkbl), &
-                             [ character(len=60) :: base_lines, lines, 'ABSORB_ALL_SW = True', &
-                               'ML_PRESORT_NK_CONV_ADJ = 1' ])
+                             ([ character(len=60) :: base_lines, lines, 'ABSORB_ALL_SW = True', &
+                               'ML_PRESORT_NK_CONV_ADJ = 1' ]))
       call set_up_case(fx, bc, nkml, nkbl)
       is = fx%G%isc ; js = fx%G%jsc ; n_neg = 0
       ! Resorting and, with one buffer layer, limiting the detrainment do not conserve heat and salt in these states.
@@ -1405,7 +1405,7 @@ subroutine test_convective_adjustment(error)
                    ! [m s-1] and the loss of mean kinetic energy [H L2 T-2 ~> m3 s-2]
   integer :: i, k, is, js, isd, ied, nz, ntest
 
-  call test_fixture_init(fx, "bml_convadj", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_convadj", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 2)
   is = fx%G%isc ; js = fx%G%jsc ; isd = fx%G%isd ; ied = fx%G%ied ; nz = fx%GV%ke
   allocate(h(isd:ied,0:nz), T(isd:ied,0:nz), S(isd:ied,0:nz), R0(isd:ied,0:nz), SpV0(isd:ied,0:nz), Rcv(isd:ied,0:nz))
@@ -1475,7 +1475,7 @@ subroutine test_sort_ml(error)
   integer, allocatable :: ksort(:,:) ! The sorted order of the layers
   integer :: i, k, is, js, isd, ied, nz, pass
 
-  call test_fixture_init(fx, "bml_sort", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_sort", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 2)
   is = fx%G%isc ; js = fx%G%jsc ; isd = fx%G%isd ; ied = fx%G%ied ; nz = fx%GV%ke
   allocate(h(isd:ied,0:nz), R0(isd:ied,0:nz), SpV0(isd:ied,0:nz), eps(isd:ied,nz), ksort(isd:ied,nz))

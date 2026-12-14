@@ -324,8 +324,8 @@ subroutine test_kpp_k(error)
                      ux, CS, st, Waves, dTdk_kpp)
       call kpp_run(fx, CS, st, Waves, ustar_kpp, base)
       call kpp_finish(fx, CS, Waves)
-      call kpp_setup(fx, "lang_kpp_k1", [character(len=60) :: 'USE_KPP_LT_K = True', &
-          'KPP_LT_K_METHOD = "'//trim(methods(m))//'"', 'KPP_K_ENH_FAC = 1.7', 'KPP_LT_MLD_GUESS_MIN = 5.0'], &
+      call kpp_setup(fx, "lang_kpp_k1", ([character(len=60) :: 'USE_KPP_LT_K = True', &
+          'KPP_LT_K_METHOD = "'//trim(methods(m))//'"', 'KPP_K_ENH_FAC = 1.7', 'KPP_LT_MLD_GUESS_MIN = 5.0']), &
           ux, CS, st, Waves, dTdk_kpp)
       call kpp_run(fx, CS, st, Waves, ustar_kpp, res)
       La = la_expect(ustar_kpp, band_mean(ux, 0.2))
@@ -413,8 +413,8 @@ subroutine test_kpp_vt2(error)
   call kpp_finish(fx, CS, Waves)
   prev = base%BLD
   do n=1,3
-    call kpp_setup(fx, "lang_kpp_vt2", [character(len=60) :: 'USE_KPP_LT_VT2 = True', &
-        'KPP_VT2_ENH_FAC = '//to_string(n + 1)//'.0'], 0.02, CS, st, Waves, dTdk_kpp)
+    call kpp_setup(fx, "lang_kpp_vt2", ([character(len=60) :: 'USE_KPP_LT_VT2 = True', &
+        'KPP_VT2_ENH_FAC = '//to_string(n + 1)//'.0']), 0.02, CS, st, Waves, dTdk_kpp)
     call kpp_run(fx, CS, st, Waves, ustar_kpp, res)
     call check(error, res%BLD > prev, .true., more="a larger constant unresolved shear enhancement deepens the layer")
     prev = res%BLD
@@ -425,8 +425,8 @@ subroutine test_kpp_vt2(error)
     prev = base%BLD
     do n=1,5
       ux = amps(n)
-      call kpp_setup(fx, "lang_kpp_vt3", [character(len=60) :: 'USE_KPP_LT_VT2 = True', &
-          'KPP_LT_VT2_METHOD = "'//trim(methods(m))//'"', 'KPP_LT_MLD_GUESS_MIN = 5.0'], ux, CS, st, Waves, dTdk_kpp)
+      call kpp_setup(fx, "lang_kpp_vt3", ([character(len=60) :: 'USE_KPP_LT_VT2 = True', &
+          'KPP_LT_VT2_METHOD = "'//trim(methods(m))//'"', 'KPP_LT_MLD_GUESS_MIN = 5.0']), ux, CS, st, Waves, dTdk_kpp)
       call kpp_run(fx, CS, st, Waves, ustar_kpp, res)
       La = la_expect(ustar_kpp, band_mean(ux, 0.2))
       call check_rel(error, res%La_SL, La, "Langmuir number of the shear")
@@ -442,7 +442,7 @@ subroutine test_kpp_vt2(error)
       if (m == 2) then ; enh = sqrt(1.0 + (1.5*La)**(-2) + (5.4*La)**(-4))
       else ; enh = 1.0 + 2.3 * La**(-0.5) ; endif
       write(factor_line, '(a,es22.15)') 'KPP_VT2_ENH_FAC = ', enh
-      call kpp_setup(fx, "lang_kpp_vt4", [character(len=60) :: 'USE_KPP_LT_VT2 = True', factor_line], &
+      call kpp_setup(fx, "lang_kpp_vt4", ([character(len=60) :: 'USE_KPP_LT_VT2 = True', factor_line]), &
                      ux, CS, st, Waves, dTdk_kpp)
       call kpp_run(fx, CS, st, Waves, ustar_kpp, ref)
       call check_rel(error, res%BLD, ref%BLD, trim(methods(m))//" boundary layer is that of the equivalent constant")
@@ -575,8 +575,8 @@ subroutine epbl_setup(fx, name, lines, ux, CS, EOS, tv, T3, S3, Waves, uy)
   real :: uy_in ! The meridional Stokes drift [m s-1]
 
   uy_in = 0.0 ; if (present(uy)) uy_in = uy
-  call test_fixture_init(fx, name, [ character(len=80) :: eos_lines, 'F_0 = 1.0e-4', &
-                         wave_lines(ux, uy_in, kw_long), lines ])
+  call test_fixture_init(fx, name, ([ character(len=80) :: eos_lines, 'F_0 = 1.0e-4', &
+                         wave_lines(ux, uy_in, kw_long), lines ]))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   call init_waves(fx, Waves)
 end subroutine epbl_setup
@@ -698,8 +698,8 @@ subroutine test_epbl_monotonic(error)
 
   do m=1,2
     do n=1,5
-      call epbl_setup(fx, "lang_epbl_mono", [character(len=80) :: 'EPBL_LT = True', &
-          'EPBL_LANGMUIR_SCHEME = '//trim(schemes(m)), 'LT_MOD_LAC1 = 0.0'], &
+      call epbl_setup(fx, "lang_epbl_mono", ([character(len=80) :: 'EPBL_LT = True', &
+          'EPBL_LANGMUIR_SCHEME = '//trim(schemes(m)), 'LT_MOD_LAC1 = 0.0']), &
           amps(n), CS, EOS, tv, T3, S3, Waves)
       call epbl_column_run(fx, CS, tv, Waves, 0.006, Kd, MLD, eCD)
       if (n > 1) then
@@ -742,8 +742,8 @@ subroutine test_epbl_nowaves(error)
   call energetic_PBL_end(CS) ; call Waves_end(Waves) ; call test_fixture_end(fx)
 
   do m=1,2
-    call epbl_setup(fx, "lang_epbl_nw1", [character(len=80) :: 'EPBL_LT = True', &
-        'EPBL_LANGMUIR_SCHEME = '//trim(schemes(m)), 'LT_MOD_LAC1 = 0.0'], 0.0, CS, EOS, tv, T3, S3, Waves)
+    call epbl_setup(fx, "lang_epbl_nw1", ([character(len=80) :: 'EPBL_LT = True', &
+        'EPBL_LANGMUIR_SCHEME = '//trim(schemes(m)), 'LT_MOD_LAC1 = 0.0']), 0.0, CS, EOS, tv, T3, S3, Waves)
     call epbl_column_run(fx, CS, tv, Waves, 0.006, Kd, MLD, eCD)
     call check_real(error, eCD%LA, sqrt(0.006 / La_stk_bg), more="Langmuir number without Stokes drift", &
                     thr=1.0e-10, rel=.true.)

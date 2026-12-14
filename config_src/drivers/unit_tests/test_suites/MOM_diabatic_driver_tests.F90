@@ -843,9 +843,9 @@ subroutine run_scenario(name, params, res, sppt_wt, epbl, lamult)
   logical :: use_ePBL
 
   use_ePBL = .true. ; if (present(epbl)) use_ePBL = epbl
-  call begin(fx, c, name, [character(len=60) :: 'KD = 1.0e-5', 'KD_MIN = 1.0e-5', &
+  call begin(fx, c, name, ([character(len=60) :: 'KD = 1.0e-5', 'KD_MIN = 1.0e-5', &
                            'DO_GEOTHERMAL = True', 'GEOTHERMAL_SCALE = 0.05', 'PEN_SW_NBANDS = 1', &
-                           'ENERGETICS_SFC_PBL = '//merge('True ', 'False', use_ePBL), params], lamult=lamult)
+                           'ENERGETICS_SFC_PBL = '//merge('True ', 'False', use_ePBL), params]), lamult=lamult)
   is = fx%G%isc ; js = fx%G%jsc
   call set_scenario(fx, c)
   if (present(sppt_wt)) then
@@ -1239,9 +1239,9 @@ subroutine test_sponge(error)
 
   d = dt_s / 3600.0
   do n=1,2
-    call begin(fx, c, "dia_sponge"//char(48+n), [character(len=60) :: 'SPONGE = True', 'ODA_INCUPD = True', &
+    call begin(fx, c, "dia_sponge"//char(48+n), ([character(len=60) :: 'SPONGE = True', 'ODA_INCUPD = True', &
                'USE_LEGACY_DIABATIC_DRIVER = '//merge('True ', 'False', n == 2), &
-               'DEBUG = '//merge('True ', 'False', n == 2)], sponge=.true.)
+               'DEBUG = '//merge('True ', 'False', n == 2)]), sponge=.true.)
     is = fx%G%isc ; js = fx%G%jsc
     call check(error, c%CS%use_sponge, .true., more="SPONGE")
     call check(error, c%CS%use_oda_incupd, .true., more="ODA_INCUPD")

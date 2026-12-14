@@ -79,7 +79,7 @@ subroutine begin(fx, c, name, params)
   character(len=*),        intent(in)    :: params(:) !< Parameters of the test, in MOM_input format
   integer :: isd, ied, jsd, jed, nz ! The array bounds
 
-  call test_fixture_init(fx, name, [character(len=60) :: 'EQN_OF_STATE = "LINEAR"', params])
+  call test_fixture_init(fx, name, ([character(len=60) :: 'EQN_OF_STATE = "LINEAR"', params]))
   nullify(c%CS)
   call diapyc_energy_req_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, c%CS)
   call EOS_init(fx%PF, c%EOS, fx%US)
@@ -278,7 +278,7 @@ subroutine test_col_ht(error)
 
   scale_n = [0.0, 1.0, 2.0]
   do n=1,3
-    call begin(fx, c, "er_col_ht", [character(len=60) :: 'ENERGY_REQ_COL_HT_SCALING = '//trim(real_str(scale_n(n)))])
+    call begin(fx, c, "er_col_ht", ([character(len=60) :: 'ENERGY_REQ_COL_HT_SCALING = '//trim(real_str(scale_n(n)))]))
     c%T3(:,:,1:2) = 12.0 * fx%US%degC_to_C
     c%T3(:,:,3:5) = 4.0 * fx%US%degC_to_C
     E(n) = column_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])

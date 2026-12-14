@@ -676,8 +676,8 @@ subroutine test_detect_mld(error)
   logical :: used
   integer :: i, j
 
-  call test_fixture_init(fx, "mlr_detect", [character(len=60) :: base_lines, 'MLE_USE_PBL_MLD = False', &
-                                              'MLE_DENSITY_DIFF = 0.03', 'MLE_MLD_STRETCH = 1.0'])
+  call test_fixture_init(fx, "mlr_detect", ([character(len=60) :: base_lines, 'MLE_USE_PBL_MLD = False', &
+                                              'MLE_DENSITY_DIFF = 0.03', 'MLE_MLD_STRETCH = 1.0']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0)
   allocate(mld(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=-1.0)
@@ -761,9 +761,9 @@ subroutine test_om4_uniform(error)
   real, allocatable :: h0(:,:,:) ! The thicknesses before the call [H ~> m or kg m-2]
   logical :: used
 
-  call test_fixture_init(fx, "mlr_om4_uniform", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_om4_uniform", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', &
-                                                  'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+                                                  'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 0.0, 40.0)
   allocate(h0, mold=st%h) ; h0(:,:,:) = st%h(:,:,:)
@@ -789,8 +789,8 @@ subroutine test_om4_two_layer(error)
   integer :: i, j
   logical :: used
 
-  call test_fixture_init(fx, "mlr_om4_two", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+  call test_fixture_init(fx, "mlr_om4_two", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0)
   allocate(h0, mold=st%h) ; h0(:,:,:) = st%h(:,:,:)
@@ -859,14 +859,14 @@ subroutine test_om4_scaling(error)
   logical :: used
 
   ! Doubling the coefficient doubles the transports.
-  call test_fixture_init(fx, "mlr_om4_coef1", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+  call test_fixture_init(fx, "mlr_om4_coef1", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st1, 4, 1.0, 80.0)
   call run_restrat(fx, st1, CS, dt_s)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
-  call test_fixture_init(fx, "mlr_om4_coef2", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.02'])
+  call test_fixture_init(fx, "mlr_om4_coef2", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.02']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st2, 4, 1.0, 80.0)
   call run_restrat(fx, st2, CS, dt_s)
@@ -879,8 +879,8 @@ subroutine test_om4_scaling(error)
   ! With no friction velocity the growth timescale is coef / (16 f), which does not depend on the depth, so the
   ! stream function varies as the square of the depth of a mixed layer of uniform density.  The mixed layers of 40 m
   ! and 80 m have 2 and 4 layers, which give top layer transports of -psi and psi * (mu(0) - mu(-1/4)), respectively.
-  call test_fixture_init(fx, "mlr_om4_depth", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+  call test_fixture_init(fx, "mlr_om4_depth", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st1, 4, 1.0, 40.0)
   call set_up_state(fx, st2, 4, 1.0, 80.0)
@@ -909,8 +909,8 @@ subroutine test_om4_detected(error)
   integer :: i, j, k
   logical :: used
 
-  call test_fixture_init(fx, "mlr_om4_detect", [character(len=60) :: base_lines, 'MLE_USE_PBL_MLD = False', &
-      'MLE_DENSITY_DIFF = 0.03', 'MLE_TAIL_DH = 0.0', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+  call test_fixture_init(fx, "mlr_om4_detect", ([character(len=60) :: base_lines, 'MLE_USE_PBL_MLD = False', &
+      'MLE_DENSITY_DIFF = 0.03', 'MLE_TAIL_DH = 0.0', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0)
   call run_restrat(fx, st, CS, dt_s)
@@ -943,8 +943,8 @@ subroutine test_om4_cfl(error)
   integer :: i, j, n
   logical :: used
 
-  call test_fixture_init(fx, "mlr_om4_cfl", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 100.0'])
+  call test_fixture_init(fx, "mlr_om4_cfl", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 100.0']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0)
   call run_restrat(fx, st, CS, dt_cfl)
@@ -962,9 +962,9 @@ subroutine test_om4_cfl(error)
 
   ! A second application, for the slowly varying MLD, is limited so that the two together do not exceed what is
   ! available, so the transports are the same as with the first alone.
-  call test_fixture_init(fx, "mlr_om4_cfl2", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_om4_cfl2", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 100.0', 'FOX_KEMPER_ML_RESTRAT_COEF2 = 100.0', &
-      'MLE_MLD_DECAY_TIME2 = 1000.0'])
+      'MLE_MLD_DECAY_TIME2 = 1000.0']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0)
   call run_restrat(fx, st, CS, dt_cfl)
@@ -979,9 +979,9 @@ subroutine test_om4_cfl(error)
   ! The same limits apply when the dense side is to the west, and across meridional faces to the south and north, where
   ! the transport of the upper layer is toward the dense side.
   do n=1,3
-    call test_fixture_init(fx, "mlr_om4_cfl3", [character(len=60) :: base_lines, &
+    call test_fixture_init(fx, "mlr_om4_cfl3", ([character(len=60) :: base_lines, &
         'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 100.0', 'FOX_KEMPER_ML_RESTRAT_COEF2 = 100.0', &
-        'MLE_MLD_DECAY_TIME2 = 1000.0'])
+        'MLE_MLD_DECAY_TIME2 = 1000.0']))
     call init_restrat(fx, CS, restart_CS, used)
     call set_up_state(fx, st, 2, merge(-1.0, 1.0, n /= 2), 40.0, merid=(n > 1))
     call run_restrat(fx, st, CS, dt_cfl)
@@ -1014,16 +1014,16 @@ subroutine test_om4_front_length(error)
   real, allocatable :: fl_data(:,:,:,:) ! The front length written to the file [m]
   logical :: used
 
-  call test_fixture_init(fx, "mlr_om4_fl0", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+  call test_fixture_init(fx, "mlr_om4_fl0", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st0, 2, 1.0, 40.0)
   call run_restrat(fx, st0, CS, dt_s)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
-  call test_fixture_init(fx, "mlr_om4_fl1", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_om4_fl1", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01', &
-                                               'MLE_FRONT_LENGTH = 10000.0'])
+                                               'MLE_FRONT_LENGTH = 10000.0']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st1, 2, 1.0, 40.0)
   allocate(st1%VarMix%Rd_dx_h(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.5)
@@ -1042,9 +1042,9 @@ subroutine test_om4_front_length(error)
   call remove_files([ character(len=40) :: "MOM_mlr_driver_tests_fl.nc" ])
   cal_save = get_calendar_type()
   call set_calendar_type(GREGORIAN)
-  call test_fixture_init(fx, "mlr_om4_flf", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_om4_flf", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01', 'MLE_FRONT_LENGTH = 0.0', &
-      'MLE_FRONT_LENGTH_FROM_FILE = True', 'MLE_FL_FILE = MOM_mlr_driver_tests_fl.nc', 'FL_VARNAME = fl'])
+      'MLE_FRONT_LENGTH_FROM_FILE = True', 'MLE_FL_FILE = MOM_mlr_driver_tests_fl.nc', 'FL_VARNAME = fl']))
   allocate(fl_data(fx%G%iec-fx%G%isc+1, fx%G%jec-fx%G%jsc+1, 1, 1))
   do i=1,size(fl_data, 1) ; fl_data(i,:,1,1) = 1.0e4 * real(i) ; enddo
   call write_lonlatz_file("MOM_mlr_driver_tests_fl.nc", [(real(i), i=1,size(fl_data, 1))], &
@@ -1077,17 +1077,17 @@ subroutine test_om4_growth_time(error)
   integer :: i, j
   logical :: used
 
-  call test_fixture_init(fx, "mlr_om4_gt0", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+  call test_fixture_init(fx, "mlr_om4_gt0", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st0, 2, 1.0, 40.0)
   call run_restrat(fx, st0, CS, dt_s)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
   ! A late answer date uses growth_time(), which only differs from the original expression by roundoff.
-  call test_fixture_init(fx, "mlr_om4_gt1", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_om4_gt1", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01', &
-                                               'MLE%ML_RESTRAT_ANSWER_DATE = 20270101'])
+                                               'MLE%ML_RESTRAT_ANSWER_DATE = 20270101']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st1, 2, 1.0, 40.0)
   call run_restrat(fx, st1, CS, dt_s)
@@ -1097,9 +1097,9 @@ subroutine test_om4_growth_time(error)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
   ! A laminar viscosity speeds up the growth of the instability, so reduces the timescale, as growth_time() says.
-  call test_fixture_init(fx, "mlr_om4_gt2", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_om4_gt2", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01', &
-                                               'KV_RESTRAT = 0.5'])
+                                               'KV_RESTRAT = 0.5']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st2, 2, 1.0, 40.0)
   call run_restrat(fx, st2, CS, dt_s)
@@ -1142,9 +1142,9 @@ subroutine test_om4_filters(error)
   logical :: used
 
   tau = 86400.0
-  call test_fixture_init(fx, "mlr_om4_filt", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_om4_filt", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01', &
-      'FOX_KEMPER_ML_RESTRAT_COEF2 = 0.01', 'MLE_MLD_DECAY_TIME = 86400.0', 'MLE_MLD_DECAY_TIME2 = 864000.0'])
+      'FOX_KEMPER_ML_RESTRAT_COEF2 = 0.01', 'MLE_MLD_DECAY_TIME = 86400.0', 'MLE_MLD_DECAY_TIME2 = 864000.0']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 4, 1.0, 80.0)
   i = fx%G%isc + 1 ; j = fx%G%jsc
@@ -1196,8 +1196,8 @@ subroutine test_bml(error)
   integer :: i, j
   logical :: used
 
-  call test_fixture_init(fx, "mlr_bml", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+  call test_fixture_init(fx, "mlr_bml", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   fx%GV%nkml = 2
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0)
@@ -1231,8 +1231,8 @@ subroutine test_bml(error)
 
   ! With uniform density there is nothing to do, and with a late answer date the growth timescale function gives the
   ! same transports as the original expression, to roundoff.
-  call test_fixture_init(fx, "mlr_bml_uni", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+  call test_fixture_init(fx, "mlr_bml_uni", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   fx%GV%nkml = 2
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 0.0, 40.0)
@@ -1242,8 +1242,8 @@ subroutine test_bml(error)
                   thr=0.0)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
-  call test_fixture_init(fx, "mlr_bml_gt", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01', 'MLE%ML_RESTRAT_ANSWER_DATE = 20270101'])
+  call test_fixture_init(fx, "mlr_bml_gt", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01', 'MLE%ML_RESTRAT_ANSWER_DATE = 20270101']))
   fx%GV%nkml = 2
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0)
@@ -1312,9 +1312,9 @@ subroutine test_bodner(error)
   logical :: used
 
   B0 = -1.0e-7
-  call test_fixture_init(fx, "mlr_bodner_run", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_bodner_run", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', &
-                                                  'MLE%CR = 0.1'])
+                                                  'MLE%CR = 0.1']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 0.1, 40.0)
   allocate(st%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
@@ -1342,9 +1342,9 @@ subroutine test_bodner(error)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
   ! A convective surface buoyancy flux increases the momentum flux and so reduces the stream function.
-  call test_fixture_init(fx, "mlr_bodner_conv", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_bodner_conv", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', &
-                                                   'MLE%CR = 0.1'])
+                                                   'MLE%CR = 0.1']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st_c, 2, 0.1, 40.0)
   allocate(st_c%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=B0*fx%US%m_to_Z**2*fx%US%T_to_s**3)
@@ -1356,9 +1356,9 @@ subroutine test_bodner(error)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
   ! An answer date before 2024-02 uses the rescaling of the fractional power that agrees to roundoff.
-  call test_fixture_init(fx, "mlr_bodner_old", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_bodner_old", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', &
-                                                  'MLE%CR = 0.1', 'MLE%ML_RESTRAT_ANSWER_DATE = 20230101'])
+                                                  'MLE%CR = 0.1', 'MLE%ML_RESTRAT_ANSWER_DATE = 20230101']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 0.1, 40.0)
   allocate(st%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=B0*fx%US%m_to_Z**2*fx%US%T_to_s**3)
@@ -1381,9 +1381,9 @@ subroutine test_bodner_filters(error)
   integer :: i, j
   logical :: used
 
-  call test_fixture_init(fx, "mlr_bodner_filt", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_bodner_filt", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1', 'MLE%BLD_DECAYING_TFILTER = 3600.0', &
-      'MLE%MLD_DECAYING_TFILTER = 36000.0'])
+      'MLE%MLD_DECAYING_TFILTER = 36000.0']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 4, 0.1, 80.0)
   allocate(st%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
@@ -1420,8 +1420,8 @@ subroutine test_bodner_options(error)
   logical :: used
 
   ! The mixed layer depth that sets the stream function is detected from the density, as 30.6 m.
-  call test_fixture_init(fx, "mlr_bodner_det", [character(len=60) :: base_lines, 'RESTRAT_SCHEME = BODNER23', &
-      'MLE%CR = 0.1', 'MLE_USE_PBL_MLD = False', 'BODNER_DETECT_MLD = True', 'MLE_DENSITY_DIFF = 0.03'])
+  call test_fixture_init(fx, "mlr_bodner_det", ([character(len=60) :: base_lines, 'RESTRAT_SCHEME = BODNER23', &
+      'MLE%CR = 0.1', 'MLE_USE_PBL_MLD = False', 'BODNER_DETECT_MLD = True', 'MLE_DENSITY_DIFF = 0.03']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 0.1, 40.0)
   allocate(st%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
@@ -1437,9 +1437,9 @@ subroutine test_bodner_options(error)
 
   ! With the wave enhancement the friction velocity is increased by sqrt(1 + 0.104 La**-2 + 0.00118 La**-4), with
   ! La**-2 = 11 for equilibrium waves when no Langmuir number is given.
-  call test_fixture_init(fx, "mlr_bodner_wave", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_bodner_wave", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', &
-      'MLE%CR = 0.1', 'MLE%WAVE_ENHANCED_USTAR = True'])
+      'MLE%CR = 0.1', 'MLE%WAVE_ENHANCED_USTAR = True']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st_w, 2, 0.1, 40.0)
   allocate(st_w%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
@@ -1452,9 +1452,9 @@ subroutine test_bodner_options(error)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
   ! A Langmuir number that is given is used in place of the equilibrium value.
-  call test_fixture_init(fx, "mlr_bodner_lam", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_bodner_lam", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', &
-      'MLE%CR = 0.1', 'MLE%WAVE_ENHANCED_USTAR = True'])
+      'MLE%CR = 0.1', 'MLE%WAVE_ENHANCED_USTAR = True']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st_l, 2, 0.1, 40.0)
   allocate(st_l%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
@@ -1554,9 +1554,9 @@ subroutine test_zhang(error)
   logical :: used
 
   alpha = 1.0e-5
-  call test_fixture_init(fx, "mlr_zhang_run", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_zhang_run", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = ZHANG23', &
-      'ZHANG23%C_Z = 1.0', 'ZHANG23%B_Z = 4.0'])
+      'ZHANG23%C_Z = 1.0', 'ZHANG23%B_Z = 4.0']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0)
   call set_up_state(fx, st0, 2, 1.0, 40.0)
@@ -1588,8 +1588,8 @@ subroutine test_zhang(error)
 
   ! A mixed layer of 60 m is limited to 0.4 of the column depth, 40 m, for the structure function, but not for the
   ! stream function amplitude.
-  call test_fixture_init(fx, "mlr_zhang_deep", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0'])
+  call test_fixture_init(fx, "mlr_zhang_deep", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 3, 1.0, 60.0)
   call set_strain(fx, st, alpha, 1)
@@ -1600,8 +1600,8 @@ subroutine test_zhang(error)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
   ! A detected mixed layer depth of 30.6 m sets the amplitude and the structure scale.
-  call test_fixture_init(fx, "mlr_zhang_det", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = False', 'MLE_DENSITY_DIFF = 0.03', 'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0'])
+  call test_fixture_init(fx, "mlr_zhang_det", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = False', 'MLE_DENSITY_DIFF = 0.03', 'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0)
   call set_strain(fx, st, alpha, 1)
@@ -1615,8 +1615,8 @@ subroutine test_zhang(error)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
   ! There is no restratification where the ocean is shallower than ZHANG23%MIN_OCEAN_DEPTH.
-  call test_fixture_init(fx, "mlr_zhang_shallow", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0', 'ZHANG23%MIN_OCEAN_DEPTH = 2000.0'])
+  call test_fixture_init(fx, "mlr_zhang_shallow", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0', 'ZHANG23%MIN_OCEAN_DEPTH = 2000.0']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0)
   call set_strain(fx, st, alpha, 1)
@@ -1626,9 +1626,9 @@ subroutine test_zhang(error)
 
   ! The filtered MLD and strain rate are set from the first values when they have not been read from a restart file,
   ! and are then a running mean.
-  call test_fixture_init(fx, "mlr_zhang_filt", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_zhang_filt", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = ZHANG23', &
-      'ZHANG23%C_Z = 1.0', 'ZHANG23%MLD_DECAY_TIME = 86400.0', 'ZHANG23%MSR_DECAY_TIME = 86400.0'])
+      'ZHANG23%C_Z = 1.0', 'ZHANG23%MLD_DECAY_TIME = 86400.0', 'ZHANG23%MSR_DECAY_TIME = 86400.0']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0)
   call set_strain(fx, st, alpha, 1)
@@ -1661,8 +1661,8 @@ subroutine test_meridional(error)
 
   alpha = 1.0e-5
   ! Fox-Kemper, with the general coordinate code.
-  call test_fixture_init(fx, "mlr_merid_om4", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+  call test_fixture_init(fx, "mlr_merid_om4", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0, merid=.true.)
   call run_restrat(fx, st, CS, dt_s)
@@ -1680,8 +1680,8 @@ subroutine test_meridional(error)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
   ! The bulk mixed layer.
-  call test_fixture_init(fx, "mlr_merid_bml", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+  call test_fixture_init(fx, "mlr_merid_bml", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   fx%GV%nkml = 2
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0, merid=.true.)
@@ -1697,8 +1697,8 @@ subroutine test_meridional(error)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
   ! Bodner et al.
-  call test_fixture_init(fx, "mlr_merid_bod", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1'])
+  call test_fixture_init(fx, "mlr_merid_bod", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 0.1, 40.0, merid=.true.)
   allocate(st%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
@@ -1715,8 +1715,8 @@ subroutine test_meridional(error)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
   ! Zhang et al., with a meridional strain rate.
-  call test_fixture_init(fx, "mlr_merid_zh", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0'])
+  call test_fixture_init(fx, "mlr_merid_zh", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0, merid=.true.)
   call set_strain(fx, st, alpha, 2)
@@ -1747,8 +1747,8 @@ subroutine test_non_boussinesq(error)
   logical :: used
 
   alpha = 1.0e-5
-  call test_fixture_init(fx, "mlr_nb_om4", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+  call test_fixture_init(fx, "mlr_nb_om4", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0)
   call set_non_boussinesq(fx, .true.)
@@ -1764,8 +1764,8 @@ subroutine test_non_boussinesq(error)
                   thr=rel_tol, rel=.true.)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
-  call test_fixture_init(fx, "mlr_nb_bml", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+  call test_fixture_init(fx, "mlr_nb_bml", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   fx%GV%nkml = 2
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0)
@@ -1779,8 +1779,8 @@ subroutine test_non_boussinesq(error)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
   ! Bodner et al., without and with the specific volume that the momentum flux is divided by.
-  call test_fixture_init(fx, "mlr_nb_bod", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1'])
+  call test_fixture_init(fx, "mlr_nb_bod", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 0.1, 40.0)
   allocate(st%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
@@ -1795,8 +1795,8 @@ subroutine test_non_boussinesq(error)
   enddo
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
-  call test_fixture_init(fx, "mlr_nb_bod2", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1'])
+  call test_fixture_init(fx, "mlr_nb_bod2", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 0.1, 40.0)
   allocate(st%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
@@ -1815,8 +1815,8 @@ subroutine test_non_boussinesq(error)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
   ! Zhang et al.
-  call test_fixture_init(fx, "mlr_nb_zh", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0'])
+  call test_fixture_init(fx, "mlr_nb_zh", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 1.0, 40.0)
   call set_strain(fx, st, alpha, 1)
@@ -1882,7 +1882,7 @@ subroutine run_case(name, kind, extra, st, stanley, semi)
     case default ; lines = [character(len=60) :: base_lines, 'MLE_USE_PBL_MLD = True', &
                         'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']
   end select
-  lines = [ lines, [character(len=60) :: extra] ]
+  lines = [ character(len=60) :: lines, extra ]
   call test_fixture_init(fx, name, lines)
   if (kind == 7) fx%GV%nkml = 2
   call init_restrat(fx, CS, restart_CS, used)
@@ -2020,10 +2020,10 @@ subroutine test_bodner_files(error)
   call remove_files(files)
 
   ! Cr is read from a file when MLE%CR is zero.
-  call test_fixture_init(fx, "mlr_bod_cr_a", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_bod_cr_a", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%USE_CR_GRID = True', &
       'MLE%CR_FILE = MOM_mlr_driver_tests_cr_a.nc', &
-      'MLE%CR_VAR = Cr'])
+      'MLE%CR_VAR = Cr']))
   call write_field_file(fx, "MOM_mlr_driver_tests_cr_a.nc", "Cr", "nondim", 0.05, 0.01, 0.005)
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 0.1, 40.0)
@@ -2043,9 +2043,9 @@ subroutine test_bodner_files(error)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
   ! When MLE%CR is positive the file only sets a mask, by which Cr is scaled.
-  call test_fixture_init(fx, "mlr_bod_cr_b", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_bod_cr_b", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.2', 'MLE%USE_CR_GRID = True', &
-      'MLE%CR_FILE = MOM_mlr_driver_tests_cr_b.nc', 'MLE%CR_VAR = mask'])
+      'MLE%CR_FILE = MOM_mlr_driver_tests_cr_b.nc', 'MLE%CR_VAR = mask']))
   call write_field_file(fx, "MOM_mlr_driver_tests_cr_b.nc", "mask", "nondim", 1.0, -0.25, 0.0)
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 0.1, 40.0)
@@ -2061,9 +2061,9 @@ subroutine test_bodner_files(error)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 
   ! The MLD filter time scale is read from a file, and used when the MLD shoals.
-  call test_fixture_init(fx, "mlr_bod_tf", [character(len=60) :: base_lines, &
+  call test_fixture_init(fx, "mlr_bod_tf", ([character(len=60) :: base_lines, &
       'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1', 'MLE%USE_MLD_GRID = True', &
-      'MLE%MLD_TFILT_FILE = MOM_mlr_driver_tests_tf.nc', 'MLE%MLD_TFILT_VAR = tf'])
+      'MLE%MLD_TFILT_FILE = MOM_mlr_driver_tests_tf.nc', 'MLE%MLD_TFILT_VAR = tf']))
   call write_field_file(fx, "MOM_mlr_driver_tests_tf.nc", "tf", "s", 3600.0, 1800.0, 0.0)
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 4, 0.1, 80.0)
@@ -2094,8 +2094,8 @@ subroutine test_bodner_closed(error)
   integer :: i, j, k
   logical :: used
 
-  call test_fixture_init(fx, "mlr_bod_closed", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1'])
+  call test_fixture_init(fx, "mlr_bod_closed", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 0.1, 40.0, merid=.true.)
   allocate(st%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)

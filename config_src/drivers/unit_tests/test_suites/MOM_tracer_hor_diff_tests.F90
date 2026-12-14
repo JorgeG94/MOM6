@@ -408,7 +408,7 @@ subroutine test_conservation(error)
   real, allocatable :: t0(:,:,:) ! The tracer before the diffusion [conc]
   real :: c0, q0 ! The content and the square content before the diffusion [various]
 
-  call begin_case(fx, st, [character(len=40) :: 'KHTR = '//real_str(0.15*(1.0e10/dt_s))], 2)
+  call begin_case(fx, st, ([character(len=40) :: 'KHTR = '//real_str(0.15*(1.0e10/dt_s))]), 2)
   call set_thickness(fx, st, 0.3)
   call set_tracer(fx, st, st%t1, 1)
   call set_tracer(fx, st, st%t2, 4)
@@ -441,7 +441,7 @@ subroutine test_decay(error)
   real, parameter :: Kh = 2.0e5 ! The diffusivity [m2 s-1]
   real :: r ! The diffusion number [nondim]
 
-  call begin_case(fx, st, [character(len=40) :: 'KHTR = '//real_str(Kh)], 2)
+  call begin_case(fx, st, ([character(len=40) :: 'KHTR = '//real_str(Kh)]), 2)
   r = r_of(st, Kh)
   call set_thickness(fx, st, 0.0)
   call set_tracer(fx, st, st%t1, 2) ; call set_tracer(fx, st, st%t2, 3)
@@ -463,7 +463,7 @@ subroutine test_land(error)
   real, parameter :: Kh = 2.0e5 ! The diffusivity [m2 s-1]
   integer :: j
 
-  call begin_case(fx, st, [character(len=40) :: 'KHTR = '//real_str(Kh)], 2)
+  call begin_case(fx, st, ([character(len=40) :: 'KHTR = '//real_str(Kh)]), 2)
   call set_tracer(fx, st, st%t2, 3)
   do j=fx%G%jsd,fx%G%jsc-1 ; st%t2(:,j,:) = 1.0e3 ; enddo
   do j=fx%G%jec+1,fx%G%jed ; st%t2(:,j,:) = -1.0e3 ; enddo
@@ -486,8 +486,8 @@ subroutine test_cfl(error)
   real :: r ! The diffusion number [nondim]
 
   ! A diffusion number of 0.4 gives a CFL number of 3.2, so 4 iterations of a diffusion number of 0.1
-  call begin_case(fx, st, [character(len=60) :: 'KHTR = '//real_str(0.4*(1.0e10/dt_s)), &
-                           'CHECK_DIFFUSIVE_CFL = True'], 2)
+  call begin_case(fx, st, ([character(len=60) :: 'KHTR = '//real_str(0.4*(1.0e10/dt_s)), &
+                           'CHECK_DIFFUSIVE_CFL = True']), 2)
   call set_tracer(fx, st, st%t1, 2) ; call set_tracer(fx, st, st%t2, 3)
   call diffuse(fx, st)
   call check_real(error, mode_error(fx, st, st%t1, 2, factor_x(st, 0.1)**4), 0.0, thr=1.0e-12, &
@@ -497,7 +497,7 @@ subroutine test_cfl(error)
   call end_case(fx, st)
 
   ! Without a check, the diffusivity is unlimited and there is a single step
-  call begin_case(fx, st, [character(len=60) :: 'KHTR = '//real_str(0.4*(1.0e10/dt_s))], 1)
+  call begin_case(fx, st, ([character(len=60) :: 'KHTR = '//real_str(0.4*(1.0e10/dt_s))]), 1)
   call set_tracer(fx, st, st%t1, 2)
   call diffuse(fx, st)
   call check_real(error, mode_error(fx, st, st%t1, 2, factor_x(st, 0.4)), 0.0, thr=1.0e-12, &
@@ -505,8 +505,8 @@ subroutine test_cfl(error)
   call end_case(fx, st)
 
   ! A limit of a CFL number of 0.5 limits the diffusion number to 0.0625 and takes one iteration
-  call begin_case(fx, st, [character(len=60) :: 'KHTR = '//real_str(0.4*(1.0e10/dt_s)), &
-                           'MAX_TR_DIFFUSION_CFL = 0.5'], 2)
+  call begin_case(fx, st, ([character(len=60) :: 'KHTR = '//real_str(0.4*(1.0e10/dt_s)), &
+                           'MAX_TR_DIFFUSION_CFL = 0.5']), 2)
   call set_tracer(fx, st, st%t1, 2) ; call set_tracer(fx, st, st%t2, 3)
   call diffuse(fx, st)
   call check_real(error, mode_error(fx, st, st%t1, 2, factor_x(st, 0.0625)), 0.0, thr=1.0e-12, &
@@ -516,8 +516,8 @@ subroutine test_cfl(error)
   call end_case(fx, st)
 
   ! A limit of a CFL number of 1.5 limits the diffusion number to 0.1875 and takes 2 iterations
-  call begin_case(fx, st, [character(len=60) :: 'KHTR = '//real_str(0.4*(1.0e10/dt_s)), &
-                           'MAX_TR_DIFFUSION_CFL = 1.5', 'CHECK_DIFFUSIVE_CFL = True'], 2)
+  call begin_case(fx, st, ([character(len=60) :: 'KHTR = '//real_str(0.4*(1.0e10/dt_s)), &
+                           'MAX_TR_DIFFUSION_CFL = 1.5', 'CHECK_DIFFUSIVE_CFL = True']), 2)
   call set_tracer(fx, st, st%t1, 2) ; call set_tracer(fx, st, st%t2, 3)
   call diffuse(fx, st)
   r = 0.1875 / 2.0
@@ -528,7 +528,7 @@ subroutine test_cfl(error)
   call end_case(fx, st)
 
   ! A limit that is above the diffusion that is asked for changes nothing
-  call begin_case(fx, st, [character(len=60) :: 'KHTR = '//real_str(Kh), 'MAX_TR_DIFFUSION_CFL = 1.5'], 1)
+  call begin_case(fx, st, ([character(len=60) :: 'KHTR = '//real_str(Kh), 'MAX_TR_DIFFUSION_CFL = 1.5']), 1)
   call set_tracer(fx, st, st%t1, 2)
   call diffuse(fx, st)
   call check_real(error, mode_error(fx, st, st%t1, 2, factor_x(st, 0.5*r_of(st, Kh))**2), 0.0, thr=1.0e-12, &
@@ -610,8 +610,8 @@ subroutine test_fluxes(error)
   integer :: i, j, k, itt
 
   do itt=1,2
-    call begin_case(fx, st, [character(len=60) :: 'KHTR = '//real_str(0.2*(1.0e10/dt_s)), &
-                             'CHECK_DIFFUSIVE_CFL = '//merge('True ', 'False', itt == 2)], 1, flux_diags=.true.)
+    call begin_case(fx, st, ([character(len=60) :: 'KHTR = '//real_str(0.2*(1.0e10/dt_s)), &
+                             'CHECK_DIFFUSIVE_CFL = '//merge('True ', 'False', itt == 2)]), 1, flux_diags=.true.)
     call set_thickness(fx, st, 0.3)
     call set_tracer(fx, st, st%t1, 4)
     allocate(t0, source=st%t1)
@@ -737,9 +737,9 @@ subroutine test_epipycnal(error)
   real :: c0, q0 ! The content and square content before the diffusion [various]
   integer :: nkml_old, nkrho_old ! The numbers of layers before the test
 
-  call begin_case(fx, st, [character(len=60) :: 'KHTR = '//real_str(0.1*(1.0e10/dt_s)), &
+  call begin_case(fx, st, ([character(len=60) :: 'KHTR = '//real_str(0.1*(1.0e10/dt_s)), &
                            'DIFFUSE_ML_TO_INTERIOR = True', 'EQN_OF_STATE = "LINEAR"', 'RHO_T0_S0 = 1000.', &
-                           'DRHO_DT = -0.2', 'DRHO_DS = 0.8'], 2, flux_diags=.true.)
+                           'DRHO_DT = -0.2', 'DRHO_DS = 0.8']), 2, flux_diags=.true.)
   call set_layers(fx, st, nkml_old, nkrho_old, Rlay_old)
   call set_thickness(fx, st, 0.1)
   call set_tracer(fx, st, st%t1, 1)
@@ -790,9 +790,9 @@ subroutine test_neutral(error)
       opt(1) = 'CHECK_DIFFUSIVE_CFL = True'
       opt(2) = 'RECALC_NEUTRAL_SURF = '//merge('True ', 'False', (n == 4) .or. (n == 6))
     endif
-    call begin_case(fx, st, [character(len=60) :: 'KHTR = '//real_str(Kh_n), 'USE_NEUTRAL_DIFFUSION = True', &
+    call begin_case(fx, st, ([character(len=60) :: 'KHTR = '//real_str(Kh_n), 'USE_NEUTRAL_DIFFUSION = True', &
                              'EQN_OF_STATE = "LINEAR"', 'RHO_T0_S0 = 1000.', 'DRHO_DT = -0.2', 'DRHO_DS = 0.8', &
-                             opt(1), opt(2)], 2)
+                             opt(1), opt(2)]), 2)
     allocate(st%T(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)
     allocate(st%S(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,fx%GV%ke), source=35.0*fx%US%ppt_to_S)
     do k=1,fx%GV%ke ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
@@ -849,9 +849,9 @@ subroutine test_epipycnal_options(error)
       case default ; opt(1) = 'MAX_TR_DIFFUSION_CFL = 0.4' ; opt(2) = 'CHECK_DIFFUSIVE_CFL = True'
     end select
     write(tag, '(i0)') n
-    call begin_case(fx, st, [character(len=60) :: 'KHTR = '//real_str(0.3*(1.0e10/dt_s)), &
+    call begin_case(fx, st, ([character(len=60) :: 'KHTR = '//real_str(0.3*(1.0e10/dt_s)), &
                              'DIFFUSE_ML_TO_INTERIOR = True', 'EQN_OF_STATE = "LINEAR"', 'RHO_T0_S0 = 1000.', &
-                             'DRHO_DT = -0.2', 'DRHO_DS = 0.8', opt(1), opt(2)], 1)
+                             'DRHO_DT = -0.2', 'DRHO_DS = 0.8', opt(1), opt(2)]), 1)
     call set_layers(fx, st, nkml_old, nkrho_old, Rlay_old)
     call set_thickness(fx, st, 0.1)
     call set_tracer(fx, st, st%t1, 4)
@@ -883,9 +883,9 @@ subroutine run_diagnostics(error, full_depth)
   real :: r_u, r_v ! The diffusion numbers at the zonal and meridional faces [nondim]
   real :: Khu, Khv ! The diffusivities at the zonal and meridional faces [m2 s-1]
 
-  call begin_case(fx, st, [character(len=60) :: 'KHTR = 1.0e5', 'KHTR_SLOPE_CFF = 1.0', 'KHTR_MIN = 1.0e4', &
+  call begin_case(fx, st, ([character(len=60) :: 'KHTR = 1.0e5', 'KHTR_SLOPE_CFF = 1.0', 'KHTR_MIN = 1.0e4', &
                            'FULL_DEPTH_KHTR_MIN = '//merge('True ', 'False', full_depth), &
-                           'CHECK_DIFFUSIVE_CFL = True'], 2)
+                           'CHECK_DIFFUSIVE_CFL = True']), 2)
   call set_varmix(fx, st, 0.4, .false., struct=0.5)
   Khu = 2.0e5 ; Khv = 3.0e5
   r_u = r_of(st, Khu) ; r_v = r_of(st, Khv)
@@ -914,7 +914,7 @@ subroutine run_hbd(fx, st, lines, struct, tr_out, cont, var)
   real,                    intent(out)   :: var(2)  !< The variance measure of the tracer before and after the
                                                     !! diffusion [conc2 H L2 ~> conc2 m3 or conc2 kg]
 
-  call begin_case(fx, st, [character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', lines], 1, hbd=.true.)
+  call begin_case(fx, st, ([character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', lines]), 1, hbd=.true.)
   if (present(struct)) call set_varmix(fx, st, 0.4, .false., struct=struct)
   allocate(st%visc%h_ML(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=1000.0*fx%GV%m_to_H)
   call set_tracer(fx, st, st%t1, 2)
@@ -941,7 +941,7 @@ subroutine test_hbd(error)
   character(len=60) :: kh_line ! The parameter line of the diffusivity
 
   kh_line = 'KHTR = '//real_str(0.1*(1.0e10/dt_s))
-  call run_hbd(fx, st, [character(len=60) :: kh_line], tr_out=t_plain, cont=cont, var=var)
+  call run_hbd(fx, st, ([character(len=60) :: kh_line]), tr_out=t_plain, cont=cont, var=var)
   call check_real(error, cont(2), cont(1), rel=.true., thr=1.0e-10, &
                   more="horizontal boundary diffusion conserves the content of the tracer")
   var_plain = var(2)
@@ -949,12 +949,12 @@ subroutine test_hbd(error)
              more="horizontal boundary diffusion reduces the variance of the tracer")
 
   ! A structure of one in every layer is no structure
-  call run_hbd(fx, st, [character(len=60) :: kh_line], struct=1.0, tr_out=t_one, cont=cont, var=var)
+  call run_hbd(fx, st, ([character(len=60) :: kh_line]), struct=1.0, tr_out=t_one, cont=cont, var=var)
   call check_real(error, maxval(abs(t_one - t_plain)), 0.0, thr=1.0e-12, &
                   more="a vertical structure of one leaves the boundary diffusion as it is")
-  call run_hbd(fx, st, [character(len=60) :: kh_line], struct=0.5, tr_out=t_half, cont=cont, var=var)
+  call run_hbd(fx, st, ([character(len=60) :: kh_line]), struct=0.5, tr_out=t_half, cont=cont, var=var)
   var_half = var(2)
-  call run_hbd(fx, st, [character(len=60) :: kh_line], struct=0.0, tr_out=t_zero, cont=cont, var=var)
+  call run_hbd(fx, st, ([character(len=60) :: kh_line]), struct=0.0, tr_out=t_zero, cont=cont, var=var)
   var_zero = var(2)
   call check(error, (var_plain < var_half) .and. (var_half < var_zero) .and. (var_zero < var(1)), .true., &
              more="a smaller vertical structure of the diffusivity leaves more variance")
@@ -962,13 +962,13 @@ subroutine test_hbd(error)
                   more="the boundary diffusion with a structure of zero conserves the content")
 
   ! The full-depth minimum diffusivity, which is the diffusivity itself, restores the full diffusion
-  call run_hbd(fx, st, [character(len=60) :: kh_line, 'KHTR_MIN = '//real_str(0.1*(1.0e10/dt_s)), &
-                        'FULL_DEPTH_KHTR_MIN = True'], struct=0.0, tr_out=t_full, cont=cont, var=var)
+  call run_hbd(fx, st, ([character(len=60) :: kh_line, 'KHTR_MIN = '//real_str(0.1*(1.0e10/dt_s)), &
+                        'FULL_DEPTH_KHTR_MIN = True']), struct=0.0, tr_out=t_full, cont=cont, var=var)
   call check_real(error, maxval(abs(t_full - t_plain)), 0.0, thr=1.0e-10, &
                   more="a full-depth minimum that is the diffusivity restores the boundary diffusion")
 
   ! A strong diffusivity is applied in several iterations, with a CFL number of 3.2 in 4 iterations
-  call run_hbd(fx, st, [character(len=60) :: 'KHTR = '//real_str(0.4*(1.0e10/dt_s)), 'CHECK_DIFFUSIVE_CFL = True'], &
+  call run_hbd(fx, st, ([character(len=60) :: 'KHTR = '//real_str(0.4*(1.0e10/dt_s)), 'CHECK_DIFFUSIVE_CFL = True']), &
                tr_out=t_full, cont=cont, var=var)
   call check_real(error, cont(2), cont(1), rel=.true., thr=1.0e-10, &
                   more="the iterated boundary diffusion conserves the content of the tracer")
@@ -983,8 +983,8 @@ subroutine test_diagnostics_constant(error)
   type(test_fixture_type), target :: fx
   type(hd_state), target :: st
 
-  call begin_case(fx, st, [character(len=60) :: 'KHTR = '//real_str(0.4*(1.0e10/dt_s)), &
-                           'MAX_TR_DIFFUSION_CFL = 0.5'], 2)
+  call begin_case(fx, st, ([character(len=60) :: 'KHTR = '//real_str(0.4*(1.0e10/dt_s)), &
+                           'MAX_TR_DIFFUSION_CFL = 0.5']), 2)
   call set_tracer(fx, st, st%t1, 2) ; call set_tracer(fx, st, st%t2, 3)
   call enable_averaging(st%dt, fx%Time, fx%diag)
   call diffuse(fx, st)

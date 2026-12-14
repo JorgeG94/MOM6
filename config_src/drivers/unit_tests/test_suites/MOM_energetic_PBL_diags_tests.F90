@@ -68,8 +68,8 @@ subroutine test_diags(error)
   type(driver_result) :: on, off ! The results with and without the diagnostics
   integer :: i, j
 
-  call test_fixture_init(fx, "epbl_diags", [character(len=80) :: eos_lines, 'F_0 = 1.0e-4', &
-      'EPBL_BBL_EFFIC = 0.2', 'EPBL_OPTIONS_DIFF = 1', 'EPBL_LT = True', 'EPBL_LANGMUIR_SCHEME = RESCALE'])
+  call test_fixture_init(fx, "epbl_diags", ([character(len=80) :: eos_lines, 'F_0 = 1.0e-4', &
+      'EPBL_BBL_EFFIC = 0.2', 'EPBL_OPTIONS_DIFF = 1', 'EPBL_LT = True', 'EPBL_LANGMUIR_SCHEME = RESCALE']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   call check(error, CS%id_Kd_ePBL_col_by_col > 0, more="Kd_ePBL_col_by_col is registered")
   call check(error, CS%id_ML_depth > 0, more="ePBL_h_ML is registered")

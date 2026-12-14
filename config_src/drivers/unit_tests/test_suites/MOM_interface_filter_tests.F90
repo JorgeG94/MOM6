@@ -341,9 +341,9 @@ subroutine test_off(error)
   do icase=1,3
     if (icase == 1) call setup(fx, st, "ifilt_off1", [character(len=60) :: 'INTERFACE_FILTER_TIME = 0.0'], &
                                [8.0, 6.0, 4.0, 2.0], 1, 1)
-    if (icase == 2) call setup(fx, st, "ifilt_off2", [ character(len=60) :: filter_lines(0, 0.1, 0.8, .true.) ], &
+    if (icase == 2) call setup(fx, st, "ifilt_off2", ([ character(len=60) :: filter_lines(0, 0.1, 0.8, .true.) ]), &
                                [8.0, 6.0, 4.0, 2.0], 1, 1)
-    if (icase == 3) call setup(fx, st, "ifilt_off3", [ character(len=60) :: filter_lines(2, 0.1, -1.0, .true.) ], &
+    if (icase == 3) call setup(fx, st, "ifilt_off3", ([ character(len=60) :: filter_lines(2, 0.1, -1.0, .true.) ]), &
                                [8.0, 6.0, 4.0, 2.0], 1, 1)
     call run_filter(fx, st)
     call check_real(error, maxval(abs(st%h - st%h0)), 0.0, thr=0.0, &
@@ -364,7 +364,8 @@ subroutine test_flat(error)
   integer :: order
 
   do order=2,6,2
-    call setup(fx, st, "ifilt_flat"//to_string(order), [ character(len=60) :: filter_lines(order, 0.3, 0.8, .true.) ], &
+    call setup(fx, st, "ifilt_flat"//to_string(order), &
+               ([ character(len=60) :: filter_lines(order, 0.3, 0.8, .true.) ]), &
                [0.0, 0.0, 0.0, 0.0], 1, 1)
     call run_filter(fx, st)
     call check_real(error, maxval(abs(st%h - st%h0)), 0.0, thr=0.0, more="order "//to_string(order)//": h is unchanged")
@@ -396,7 +397,7 @@ subroutine test_decay(error)
 
   do icase=1,ncase
     call setup(fx, st, "ifilt_decay"//to_string(icase), &
-               [ character(len=60) :: filter_lines(order(icase), rdt(icase), cfl(icase), iso(icase)) ], &
+               ([ character(len=60) :: filter_lines(order(icase), rdt(icase), cfl(icase), iso(icase)) ]), &
                [8.0, 6.0, 4.0, 2.0], nn(icase), mm(icase))
     call check(error, fx%GV%ke, 5, more="the test grid has 5 layers")
     s = min(rdt(icase)**(1.0/real(order(icase)/2)), cfl(icase))
@@ -425,7 +426,7 @@ subroutine test_transports(error)
   rdt_s = 0.2
   nz = 5
   do ic=1,2
-    call setup(fx, st, "ifilt_tr"//to_string(ic), [ character(len=60) :: filter_lines(2, rdt_s, 0.8, ic == 1) ], &
+    call setup(fx, st, "ifilt_tr"//to_string(ic), ([ character(len=60) :: filter_lines(2, rdt_s, 0.8, ic == 1) ]), &
                [8.0, 6.0, 4.0, 2.0], 1, 2, multi=.true.)
     call grid_mks(fx, dxm, dym)
     s = min(rdt_s, 0.8)
@@ -512,7 +513,7 @@ subroutine test_conservation(error)
 
   do order=2,6,2
     call setup(fx, st, "ifilt_cons"//to_string(order), &
-               [ character(len=60) :: filter_lines(order, 0.5, 0.8, .false.) ], &
+               ([ character(len=60) :: filter_lines(order, 0.5, 0.8, .false.) ]), &
                [30.0, 50.0, 40.0, 20.0], 1, 1, multi=.true.)
     call layer_volumes(fx, st, st%h0, vol0)
     call run_filter(fx, st)
@@ -556,8 +557,8 @@ subroutine test_limiter(error)
   do order=2,4,2
     ! The strength of each pass is the limit of 50 and the layers are as thin as 24 m, so the transports that the
     ! slopes give are well beyond what the cells can supply.
-    call setup(fx, st, "ifilt_limit"//to_string(order), [ character(len=60) :: filter_lines(order, 2500.0, 50.0, &
-        .true.) ], &
+    call setup(fx, st, "ifilt_limit"//to_string(order), ([ character(len=60) :: filter_lines(order, 2500.0, 50.0, &
+        .true.) ]), &
                [60.0, 100.0, 60.0, 100.0], 1, 1, multi=.true.)
     call layer_volumes(fx, st, st%h0, vol0)
     c = pass_coef(fx, 50.0, 1, 1, .true.)
@@ -583,8 +584,8 @@ subroutine test_debug(error)
   integer :: ic
 
   do ic=1,2
-    call setup(fx, st, "ifilt_debug"//to_string(ic), [ character(len=60) :: filter_lines(4, 0.2, 0.8, .true.), &
-               'DEBUG = '//merge("True ", "False", ic == 2) ], [8.0, 6.0, 4.0, 2.0], 1, 1, multi=.true.)
+    call setup(fx, st, "ifilt_debug"//to_string(ic), ([ character(len=60) :: filter_lines(4, 0.2, 0.8, .true.), &
+               'DEBUG = '//merge("True ", "False", ic == 2) ]), [8.0, 6.0, 4.0, 2.0], 1, 1, multi=.true.)
     call run_filter(fx, st)
     if (ic == 1) then
       h1 = st%h ; uh1 = st%uhtr
@@ -603,7 +604,7 @@ subroutine test_end(error)
   type(test_fixture_type), target :: fx
   type(if_state), target :: st
 
-  call setup(fx, st, "ifilt_end", [ character(len=60) :: filter_lines(2, 0.2, 0.8, .true.) ], &
+  call setup(fx, st, "ifilt_end", ([ character(len=60) :: filter_lines(2, 0.2, 0.8, .true.) ]), &
              [8.0, 6.0, 4.0, 2.0], 1, 1)
   call check(error, associated(st%CDp%uh_smooth) .and. associated(st%CDp%vh_smooth), .true., &
              more="the transports are stored before the end")
@@ -627,7 +628,7 @@ subroutine test_nonbous(error)
   integer :: i, j, k, K2, nz
 
   nz = 5
-  call setup(fx, st, "ifilt_nonbous", [ character(len=60) :: filter_lines(2, 0.2, 0.8, .true.) ], &
+  call setup(fx, st, "ifilt_nonbous", ([ character(len=60) :: filter_lines(2, 0.2, 0.8, .true.) ]), &
              [8.0, 6.0, 4.0, 2.0], 1, 2, multi=.true.)
   call check(error, fx%GV%Boussinesq, .false., more="the model is not Boussinesq")
   call grid_mks(fx, dxm, dym)
@@ -675,7 +676,7 @@ subroutine test_nonbous(error)
 
   ! The order 4 filter uses the specific volume to turn the mass transports into changes of interface heights.  The
   ! variance of the interface heights decreases and the mass of each layer is conserved.
-  call setup(fx, st, "ifilt_nonbous4", [ character(len=60) :: filter_lines(4, 0.2, 0.8, .true.) ], &
+  call setup(fx, st, "ifilt_nonbous4", ([ character(len=60) :: filter_lines(4, 0.2, 0.8, .true.) ]), &
              [8.0, 6.0, 4.0, 2.0], 1, 2, multi=.true.)
   call layer_volumes(fx, st, st%h0, vol0)
   call run_filter(fx, st)
@@ -705,7 +706,7 @@ subroutine test_diagnostics(error)
                       ! [H L2 ~> m3 or kg]
   integer :: ipass
 
-  call setup(fx, st, "ifilt_diags", [ character(len=60) :: filter_lines(4, 0.2, 0.8, .true.) ], &
+  call setup(fx, st, "ifilt_diags", ([ character(len=60) :: filter_lines(4, 0.2, 0.8, .true.) ]), &
              [8.0, 6.0, 4.0, 2.0], 1, 1, multi=.true.)
   do ipass=1,2
     if (ipass == 2) then

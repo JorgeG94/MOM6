@@ -178,7 +178,7 @@ subroutine test_rossby_thickness(error)
 
   do n=1,2
     coord = 'REGRIDDING_COORDINATE_MODE = "ZSTAR"' ; if (n==2) coord = 'REGRIDDING_COORDINATE_MODE = "LAYER"'
-    call test_fixture_init(fx, "user_init3_rossby_h", [character(len=60) :: 'T_RANGE = 20.0', coord])
+    call test_fixture_init(fx, "user_init3_rossby_h", ([character(len=60) :: 'T_RANGE = 20.0', coord]))
     call alloc3(fx%G, fx%GV, h, unset)
     call Rossby_front_initialize_thickness(h, fx%G, fx%GV, fx%US, fx%PF, .true.)
     call check(error, untouched(h, fx%G, fx%GV%ke), more="Rossby front: just_read leaves the thicknesses alone")
@@ -313,14 +313,14 @@ subroutine test_bcz(error)
       case default ; lz = 150.0 ; zone_line = 'DSDX = 0.0005'
     end select
     if (n < 3) then
-      call test_fixture_init(fx, "user_init3_bcz", [character(len=60) :: 'BCZIC%', 'T_REF = 10.0', 'DTDZ = 0.01', &
+      call test_fixture_init(fx, "user_init3_bcz", ([character(len=60) :: 'BCZIC%', 'T_REF = 10.0', 'DTDZ = 0.01', &
                              'DELTA_T = 2.0', 'DTDX = 0.001', 'S_REF = 34.0', 'DSDZ = 0.002', 'DELTA_S = -1.0', &
-                             'DSDX = 0.0005', zone_line, '%BCZIC'])
+                             'DSDX = 0.0005', zone_line, '%BCZIC']))
     else
       ! The default zone width is half of the length of the domain in y, 150 km.
-      call test_fixture_init(fx, "user_init3_bcz_default", [character(len=60) :: 'BCZIC%', 'T_REF = 10.0', &
+      call test_fixture_init(fx, "user_init3_bcz_default", ([character(len=60) :: 'BCZIC%', 'T_REF = 10.0', &
                              'DTDZ = 0.01', 'DELTA_T = 2.0', 'DTDX = 0.001', 'S_REF = 34.0', 'DSDZ = 0.002', &
-                             'DELTA_S = -1.0', zone_line, '%BCZIC'])
+                             'DELTA_S = -1.0', zone_line, '%BCZIC']))
     endif
     call alloc3(fx%G, fx%GV, h, 200.0*fx%US%m_to_Z) ; call alloc2(fx%G, depth, 1000.0*fx%US%m_to_Z)
     call alloc3(fx%G, fx%GV, T, unset) ; call alloc3(fx%G, fx%GV, S, unset)
@@ -507,9 +507,9 @@ subroutine test_adjustment_layer(error)
     if (n == 2) wave_lines(:) = [character(len=60) :: 'FRONT_WAVE_AMP = 20.0', 'FRONT_WAVE_LENGTH = 300.0', &
                                  'FRONT_WAVE_ASYM = 10.0']
     if (n == 1) wave_lines(2:3) = [character(len=60) :: 'FRONT_WAVE_AMP = 0.0', 'FRONT_WAVE_ASYM = 0.0']
-    call test_fixture_init(fx, "user_init3_adj_h", [character(len=60) :: 'REGRIDDING_COORDINATE_MODE = "LAYER"', &
+    call test_fixture_init(fx, "user_init3_adj_h", ([character(len=60) :: 'REGRIDDING_COORDINATE_MODE = "LAYER"', &
                            'ADJUSTMENT_WIDTH = 400.0', 'DELTA_S_STRAT = 2.0', 'ADJUSTMENT_DELTAS = 1.0', &
-                           'S_REF = 35.0', 'DRHO_DS = 0.8', wave_lines])
+                           'S_REF = 35.0', 'DRHO_DS = 0.8', wave_lines]))
     rlay_old(:) = fx%GV%Rlay(:)
     fx%GV%Rlay(:) = rlay(:) * fx%US%kg_m3_to_R
     call alloc3(fx%G, fx%GV, h, unset)
@@ -744,10 +744,10 @@ subroutine test_isomip_sponge(error)
 
   mode = [character(len=8) :: "SIGMA", "ZSTAR", "RHO", "LAYER"]
   do n=1,4
-    call test_fixture_init(fx, "user_init3_isomip_sp", [character(len=60) :: eos_params, &
+    call test_fixture_init(fx, "user_init3_isomip_sp", ([character(len=60) :: eos_params, &
         'SPONGE = True', 'ISOMIP_TNUDG = 2.0', 'ISOMIP_S_SUR_SPONGE = 33.8', 'ISOMIP_S_BOT_SPONGE = 34.6', &
         'ISOMIP_T_SUR_SPONGE = -1.0', 'ISOMIP_T_BOT_SPONGE = -2.0', 'ISOMIP_SPONGE_FILE = "user_init3_isomip.nc"', &
-        'REGRIDDING_COORDINATE_MODE = "'//trim(mode(n))//'"'])
+        'REGRIDDING_COORDINATE_MODE = "'//trim(mode(n))//'"']))
     call EOS_init(fx%PF, EOS, fx%US)
     allocate(a(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 6, 3), source=0.0)
     do k=1,6

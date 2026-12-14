@@ -479,8 +479,8 @@ subroutine test_determine_together(error)
   real :: rho ! The density of a layer [R ~> kg m-3]
   integer :: k
 
-  call test_fixture_init(fx, "determine_together", [character(len=60) :: eos_lines, &
-                         'DETERMINE_TEMP_ADJUST_T_AND_S = True', 'DETERMINE_TEMP_DT_DS_WEIGHT = 5.0'])
+  call test_fixture_init(fx, "determine_together", ([character(len=60) :: eos_lines, &
+                         'DETERMINE_TEMP_ADJUST_T_AND_S = True', 'DETERMINE_TEMP_DT_DS_WEIGHT = 5.0']))
   call EOS_init(fx%PF, EOS, fx%US)
   call uniform_ts(fx, T, S, 10.0, 35.0)
   R_tgt = fx%US%kg_m3_to_R * [1025.0, 1025.5, 1026.0, 1026.5, 1027.0]

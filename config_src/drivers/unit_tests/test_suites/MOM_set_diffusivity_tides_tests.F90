@@ -84,12 +84,12 @@ subroutine test_lowmode(error)
   nz = 5
   do n=1,min(2, n_max_cases)
     kmax = merge(1.0, 1.0e-3, n == 1)
-    call begin(fx, c, "sd_tides"//char(48+n), [character(len=80) :: it_lines(), &
+    call begin(fx, c, "sd_tides"//char(48+n), ([character(len=80) :: it_lines(), &
         'INTERNAL_TIDE_BACKGROUND_DRAG = True', 'INTERNAL_TIDE_WAVE_DRAG = True', 'INTERNAL_TIDE_FROUDE_DRAG = True', &
         'INTERNAL_TIDE_QUAD_DRAG = True', 'INTERNAL_TIDE_RESIDUAL_DRAG = True', 'INTERNAL_TIDES_UPDATE_KD = True', &
         'MAX_TKE_TO_KD = 1.0e4', 'MINTHICK_TKE_TO_KD = 1.0', 'INT_TIDE_DECAY_SCALE = 300.', &
         'INT_TIDE_DECAY_SCALE_SLOPES = 100.', 'ITIDES_MIXING_EFFIC = 0.2', 'SIMPLE_TKE_TO_KD = True', &
-        'KD_MAX = '//merge('1.0   ', '1.0e-3', n == 1)], int_tides=.true.)
+        'KD_MAX = '//merge('1.0   ', '1.0e-3', n == 1)]), int_tides=.true.)
     call set_stratified(fx, c, N2_ref)
     allocate(c%VBF%Kd_leak(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz+1), source=0.0)
     allocate(c%VBF%Kd_quad(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz+1), source=0.0)
@@ -160,11 +160,11 @@ subroutine test_tidal_lowmode(error)
 
   ! The cases are without the tidal mixing of the low modes, and with it for the energy lost, twice as much and none.
   do n=1,min(4, n_max_cases)
-    call begin(fx, c, "sd_tides_tm"//char(48+n), [character(len=80) :: it_lines(), &
+    call begin(fx, c, "sd_tides_tm"//char(48+n), ([character(len=80) :: it_lines(), &
         'INTERNAL_TIDE_WAVE_DRAG = True', 'INTERNAL_TIDES_UPDATE_KD = False', 'MAX_TKE_TO_KD = 1.0e4', &
         'MINTHICK_TKE_TO_KD = 1.0', 'SIMPLE_TKE_TO_KD = True', 'KD_MAX = 1.0', 'MU_ITIDES = 0.1', &
         'INT_TIDE_LOWMODE_DISSIPATION = '//merge('False', 'True ', n == 1), &
-        'INT_TIDE_DISSIPATION = True', 'INT_TIDE_PROFILE = "STLAURENT_02"'], int_tides=.true.)
+        'INT_TIDE_DISSIPATION = True', 'INT_TIDE_PROFILE = "STLAURENT_02"']), int_tides=.true.)
     call set_stratified(fx, c, N2_ref)
     is = fx%G%isc ; js = fx%G%jsc
     rho0 = fx%GV%Rho0 * fx%US%R_to_kg_m3

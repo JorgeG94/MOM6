@@ -213,9 +213,9 @@ subroutine test_ideal_thickness(error)
   opt(2,:) = [character(len=40) :: 'SSH_ANOMALY_HEIGHT = 0.5', 'SSH_ANOMALY_WIDTH = 100.0']
   opt(3,:) = [character(len=40) :: 'SLOSHING_IC_AMPLITUDE = 10.0', 'S_REF = 35.0']
   do n=1,size(cfg)
-    call start_test(fx, "state_ideal_"//trim(cfg(n)), [character(len=100) :: &
+    call start_test(fx, "state_ideal_"//trim(cfg(n)), ([character(len=100) :: &
         'THICKNESS_CONFIG = "'//trim(cfg(n))//'"', 'TS_CONFIG = "linear"', 'T_TOP = 20.0', 'T_RANGE = 10.0', &
-        'S_TOP = 35.0', 'S_RANGE = 2.0', 'VELOCITY_CONFIG = "zero"', opt(n,1), opt(n,2)])
+        'S_TOP = 35.0', 'S_RANGE = 2.0', 'VELOCITY_CONFIG = "zero"', opt(n,1), opt(n,2)]))
     call run_init(fx, st, ALE_CSp)
     do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
       htot = 0.0
@@ -258,9 +258,9 @@ subroutine test_more_thickness(error)
   cfg = [character(len=20) :: "benchmark", "Neverworld", "seamount", "dumbbell", "phillips", "DOME", "DOME2D", &
                                "adjustment2d", "ISOMIP"]
   do n=1,size(cfg)
-    call start_test(fx, "state_more_"//trim(cfg(n)), [character(len=100) :: &
+    call start_test(fx, "state_more_"//trim(cfg(n)), ([character(len=100) :: &
         'THICKNESS_CONFIG = "'//trim(cfg(n))//'"', 'TS_CONFIG = "linear"', 'T_TOP = 20.0', 'T_RANGE = 10.0', &
-        'S_TOP = 35.0', 'S_RANGE = 2.0', 'VELOCITY_CONFIG = "zero"', opt(n,1), opt(n,2), opt(n,3)])
+        'S_TOP = 35.0', 'S_RANGE = 2.0', 'VELOCITY_CONFIG = "zero"', opt(n,1), opt(n,2), opt(n,3)]))
     rlay_old(:) = fx%GV%Rlay(:) ; nk_old = fx%GV%nk_rho_varies
     fx%GV%Rlay(:) = [1023.0, 1023.4, 1023.8, 1024.2, 1024.6] * fx%US%kg_m3_to_R ; fx%GV%nk_rho_varies = 0
     call run_init(fx, st, ALE_CSp)
@@ -300,11 +300,11 @@ subroutine test_more_ts(error)
   cfg = [character(len=20) :: "DOME2D", "adjustment2d", "baroclinic_zone", "sloshing", "seamount", "dumbbell", &
                                "SCM_CVMix_tests", "dense", "benchmark", "ISOMIP"]
   do n=1,size(cfg)
-    call start_test(fx, "state_more_ts_"//trim(cfg(n)), [character(len=100) :: &
+    call start_test(fx, "state_more_ts_"//trim(cfg(n)), ([character(len=100) :: &
         'THICKNESS_CONFIG = "uniform"', 'TS_CONFIG = "'//trim(cfg(n))//'"', 'VELOCITY_CONFIG = "zero"', &
         'SLOSHING_IC_AMPLITUDE = 10.0', 'S_REF = 35.0', 'T_REF = 10.0', 'USE_REGRIDDING = True', &
         'REGRIDDING_COORDINATE_MODE = "ZSTAR"', &
-        opt(n,1), opt(n,2), opt(n,3)])
+        opt(n,1), opt(n,2), opt(n,3)]))
     allocate(T(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), source=-99.0)
     allocate(S(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), source=-99.0)
     allocate(dz(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), source=200.0*fx%US%m_to_Z)
@@ -483,13 +483,13 @@ subroutine test_oda_incupd(error)
 
   do n=1,2
     inc = (n == 1)
-    call start_test(fx, "state_oda", [character(len=100) :: 'THICKNESS_CONFIG = "uniform"', &
+    call start_test(fx, "state_oda", ([character(len=100) :: 'THICKNESS_CONFIG = "uniform"', &
         'TS_CONFIG = "linear"', 'T_TOP = 20.0', 'T_RANGE = 10.0', 'S_TOP = 35.0', 'S_RANGE = 2.0', &
         'VELOCITY_CONFIG = "zero"', 'ODA_INCUPD = True', 'ODA_INCUPD_FILE = "state_oda.nc"', 'DT = 100.0', &
         'ODA_INCUPD_NHOURS = 0.0', 'ODA_TEMPINC_VAR = "temp"', 'ODA_SALTINC_VAR = "salt"', &
         'ODA_INCUPD_UV = True', 'ODA_INCUPD_UV_FILE = "state_oda_uv.nc"', 'ODA_UINC_VAR = "u"', &
         'ODA_VINC_VAR = "v"', 'DEBUG = True', 'ODA_INCUPD_SAVE = True', &
-        'ODA_INCUPD_OUTPUT_FILE = "state_oda_inc"', merge('ODA_INCUPD_INC = True ', 'ODA_INCUPD_INC = False', inc)])
+        'ODA_INCUPD_OUTPUT_FILE = "state_oda_inc"', merge('ODA_INCUPD_INC = True ', 'ODA_INCUPD_INC = False', inc)]))
     associate(G => fx%G, GV => fx%GV)
       allocate(a(G%isd:G%ied, G%jsd:G%jed, GV%ke, 3), source=0.0)
       a(:,:,:,1) = 200.0
@@ -1021,11 +1021,11 @@ subroutine test_ale_coord(error)
   type(init_state) :: st ! The state
   type(ALE_CS), pointer :: ALE_CSp => NULL() ! The ALE control structure
 
-  call start_test(fx, "state_ale_coord", [character(len=100) :: ale_lines(1), ale_lines(2), ale_lines(3), &
+  call start_test(fx, "state_ale_coord", ([character(len=100) :: ale_lines(1), ale_lines(2), ale_lines(3), &
       'THICKNESS_CONFIG = "coord"', &
       'TS_CONFIG = "linear"', 'T_TOP = 20.0', 'T_RANGE = 10.0', 'S_TOP = 35.0', 'S_RANGE = 2.0', &
       'VELOCITY_CONFIG = "zero"', 'REGRID_ACCELERATE_INIT = True', 'REGRID_ACCELERATE_ITERATIONS = 2', 'DT = 100.0', &
-      'DEBUG = True'])
+      'DEBUG = True']))
   call ALE_init(fx%PF, fx%G, fx%GV, fx%US, fx%G%max_depth, ALE_CSp)
   call run_init(fx, st, ALE_CSp)
   call check_h_profile(error, fx, st, dz_ale, "thicknesses of the z* coordinate")
@@ -1236,9 +1236,9 @@ subroutine test_collapse(error)
   prof_bad(:) = [0.0, -200.0, -400.0, -500.0, -400.0, -1000.0]
   h_bad(:) = [200.0, 200.0, 0.0, 0.0, 600.0]
   do n=1,3
-    call start_test(fx, "state_collapse", [character(len=100) :: cfg(n,1), cfg(n,2), cfg(n,3), &
+    call start_test(fx, "state_collapse", ([character(len=100) :: cfg(n,1), cfg(n,2), cfg(n,3), &
         'TS_CONFIG = "linear"', 'T_TOP = 20.0', 'T_RANGE = 10.0', 'S_TOP = 35.0', 'S_RANGE = 2.0', &
-        'VELOCITY_CONFIG = "zero"'])
+        'VELOCITY_CONFIG = "zero"']))
     if (n == 2) call write_profile_file(fx, "state_collapse.nc", [character(len=8) :: "zi"], 'i', prof)
     depth_old = fx%G%bathyT(fx%G%isc,fx%G%jsc)
     fx%G%bathyT(fx%G%isc,fx%G%jsc) = 50.0 * fx%US%m_to_Z
@@ -1271,10 +1271,10 @@ subroutine test_collapse(error)
   prof(:,1) = [0.0, -200.0, -400.0, -600.0, -800.0, -1000.0]
 
   do n=1,2
-    call start_test(fx, "state_collapse_file", [character(len=100) :: 'THICKNESS_CONFIG = "file"', &
+    call start_test(fx, "state_collapse_file", ([character(len=100) :: 'THICKNESS_CONFIG = "file"', &
         'THICKNESS_FILE = "state_collapse.nc"', merge('ADJUST_THICKNESS = True ', 'ADJUST_THICKNESS = False', n == 2), &
         'TS_CONFIG = "linear"', 'T_TOP = 20.0', 'T_RANGE = 10.0', 'S_TOP = 35.0', 'S_RANGE = 2.0', &
-        'VELOCITY_CONFIG = "zero"'])
+        'VELOCITY_CONFIG = "zero"']))
     allocate(a(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke+1, 1))
     do k=1,fx%GV%ke+1 ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
       a(i,j,k,1) = prof(k,1)
@@ -1371,11 +1371,11 @@ subroutine test_trim_for_ice_ale(error)
 
   do n=1,2
     write(date_line, '("REMAPPING_ANSWER_DATE = ",I0)') merge(20180101, 20230701, n == 1)
-    call start_test(fx, "state_trim_ale", [character(len=100) :: ale_lines(1), ale_lines(2), ale_lines(3), &
+    call start_test(fx, "state_trim_ale", ([character(len=100) :: ale_lines(1), ale_lines(2), ale_lines(3), &
         'THICKNESS_CONFIG = "uniform"', &
         'TS_CONFIG = "linear"', 'T_TOP = 20.0', 'T_RANGE = 10.0', 'S_TOP = 35.0', 'S_RANGE = 2.0', &
         'VELOCITY_CONFIG = "zero"', 'TRIM_IC_FOR_P_SURF = True', 'SURFACE_PRESSURE_FILE = "state_p.nc"', &
-        'SURFACE_PRESSURE_VAR = "p"', 'TRIMMING_USES_REMAPPING = True', date_line])
+        'SURFACE_PRESSURE_VAR = "p"', 'TRIMMING_USES_REMAPPING = True', date_line]))
     call write_pressure_file(fx, "state_p.nc")
     call ALE_init(fx%PF, fx%G, fx%GV, fx%US, fx%G%max_depth, ALE_CSp)
     call run_init(fx, st, ALE_CSp)
@@ -1518,10 +1518,10 @@ subroutine test_zfile_missing(error)
   type(init_state) :: st ! The state
   type(ALE_CS), pointer :: ALE_CSp => NULL() ! No ALE
 
-  call start_test(fx, "state_zfile_miss", [character(len=100) :: zale_lines(1), zale_lines(2), zale_lines(3), &
+  call start_test(fx, "state_zfile_miss", ([character(len=100) :: zale_lines(1), zale_lines(2), zale_lines(3), &
       'INIT_LAYERS_FROM_Z_FILE = True', 'TEMP_SALT_Z_INIT_FILE = "state_z.nc"', 'Z_INIT_FILE_PTEMP_VAR = "temp"', &
       'Z_INIT_FILE_SALT_VAR = "salt"', 'Z_INIT_ALE_REMAPPING = True', 'Z_INIT_REMAP_GENERAL = True', &
-      'Z_INIT_REMAPPING_SCHEME = "PCM"', 'VELOCITY_CONFIG = "zero"'])
+      'Z_INIT_REMAPPING_SCHEME = "PCM"', 'VELOCITY_CONFIG = "zero"']))
   call write_z_file(fx, "state_z.nc", .false., n_valid=7)
   call run_init(fx, st, ALE_CSp)
   call check_h_profile(error, fx, st, [200., 200., 200., 200., 200.], "thicknesses with missing levels")
@@ -1538,10 +1538,10 @@ subroutine test_zfile_ale(error)
   type(init_state) :: st ! The state
   type(ALE_CS), pointer :: ALE_CSp => NULL() ! No ALE
 
-  call start_test(fx, "state_zfile_ale", [character(len=100) :: zale_lines(1), zale_lines(2), zale_lines(3), &
+  call start_test(fx, "state_zfile_ale", ([character(len=100) :: zale_lines(1), zale_lines(2), zale_lines(3), &
       'INIT_LAYERS_FROM_Z_FILE = True', 'TEMP_SALT_Z_INIT_FILE = "state_z.nc"', 'Z_INIT_FILE_PTEMP_VAR = "temp"', &
       'Z_INIT_FILE_SALT_VAR = "salt"', 'Z_INIT_ALE_REMAPPING = True', 'Z_INIT_REMAPPING_SCHEME = "PLM"', &
-      'VELOCITY_CONFIG = "zero"'])
+      'VELOCITY_CONFIG = "zero"']))
   call write_z_file(fx, "state_z.nc", .false.)
   call run_init(fx, st, ALE_CSp)
   call check_z_state(error, fx, st, "remapped from a depth-space file")
@@ -1556,10 +1556,10 @@ subroutine test_zfile_general(error)
   type(init_state) :: st ! The state
   type(ALE_CS), pointer :: ALE_CSp => NULL() ! No ALE
 
-  call start_test(fx, "state_zfile_general", [character(len=100) :: zale_lines(1), zale_lines(2), zale_lines(3), &
+  call start_test(fx, "state_zfile_general", ([character(len=100) :: zale_lines(1), zale_lines(2), zale_lines(3), &
       'INIT_LAYERS_FROM_Z_FILE = True', 'TEMP_SALT_Z_INIT_FILE = "state_z.nc"', 'Z_INIT_FILE_PTEMP_VAR = "temp"', &
       'Z_INIT_FILE_SALT_VAR = "salt"', 'Z_INIT_ALE_REMAPPING = True', 'Z_INIT_REMAP_GENERAL = True', &
-      'Z_INIT_REMAPPING_SCHEME = "PCM"', 'VELOCITY_CONFIG = "zero"'])
+      'Z_INIT_REMAPPING_SCHEME = "PCM"', 'VELOCITY_CONFIG = "zero"']))
   call write_z_file(fx, "state_z.nc", .false.)
   call run_init(fx, st, ALE_CSp)
   call check_z_state(error, fx, st, "remapped by the general algorithm")
@@ -1588,10 +1588,10 @@ subroutine test_zfile_iso_more(error)
   do n=1,3
     extra(:) = '! unused'
     if (n == 1) extra(:) = [character(len=40) :: 'ADJUST_THICKNESS = True', 'Z_INIT_HOMOGENIZE = True']
-    call start_test(fx, "state_zfile_iso2", [character(len=100) :: &
+    call start_test(fx, "state_zfile_iso2", ([character(len=100) :: &
         'INIT_LAYERS_FROM_Z_FILE = True', 'TEMP_SALT_Z_INIT_FILE = "state_z.nc"', 'Z_INIT_FILE_PTEMP_VAR = "temp"', &
         'Z_INIT_FILE_SALT_VAR = "salt"', 'FIT_TO_TARGET_DENSITY_IC = True', 'VELOCITY_CONFIG = "zero"', extra(1), &
-        extra(2)])
+        extra(2)]))
     select case (n)
       case (1) ; call write_z_file(fx, "state_z.nc", .false.)
       case (2) ; call write_z_file(fx, "state_z.nc", .false., n_valid=1)
@@ -1671,10 +1671,10 @@ subroutine test_zfile_ongrid(error)
   type(init_state) :: st ! The state
   type(ALE_CS), pointer :: ALE_CSp => NULL() ! No ALE
 
-  call start_test(fx, "state_zfile_ongrid", [character(len=100) :: zale_lines(1), zale_lines(2), zale_lines(3), &
+  call start_test(fx, "state_zfile_ongrid", ([character(len=100) :: zale_lines(1), zale_lines(2), zale_lines(3), &
       'INIT_LAYERS_FROM_Z_FILE = True', 'TEMP_SALT_Z_INIT_FILE = "state_zg.nc"', 'Z_INIT_FILE_PTEMP_VAR = "temp"', &
       'Z_INIT_FILE_SALT_VAR = "salt"', 'Z_INIT_ALE_REMAPPING = True', 'TEMP_SALT_INIT_VERTICAL_REMAP_ONLY = True', &
-      'VELOCITY_CONFIG = "zero"'])
+      'VELOCITY_CONFIG = "zero"']))
   call write_z_file(fx, "state_zg.nc", .true.)
   call run_init(fx, st, ALE_CSp)
   call check_z_state(error, fx, st, "from a file on the model grid")
@@ -1851,12 +1851,12 @@ subroutine test_sponge_time_space(error)
       sp_uv = 'SPONGE_UV = True' ; sp_uv_file = 'SPONGE_UV_STATE_FILE = "state_sponge_ts.nc"'
       sp_uv_damp = 'SPONGE_UV_DAMPING_FILE = "state_damp_uv.nc"'
     endif
-    call start_test(fx, "state_sponge_ts", [character(len=100) :: 'THICKNESS_CONFIG = "uniform"', &
+    call start_test(fx, "state_sponge_ts", ([character(len=100) :: 'THICKNESS_CONFIG = "uniform"', &
         'TS_CONFIG = "linear"', 'T_TOP = 20.0', 'T_RANGE = 10.0', 'S_TOP = 35.0', 'S_RANGE = 2.0', &
         'VELOCITY_CONFIG = "zero"', 'SPONGE = True', 'SPONGE_CONFIG = "file"', 'USE_REGRIDDING = True', &
         'SPONGE_DAMPING_FILE = "state_damp.nc"', sp_state, sp_interp, 'SPONGE_DATA_ONGRID = True', &
         'SPONGE_REMAPPING_SCHEME = "PCM"', sp_uv, sp_uv_file, 'SPONGE_U_VAR = "UVEL"', 'SPONGE_V_VAR = "VVEL"', &
-        sp_uv_damp, 'SPONGE_IDAMP_U_var = "u"', 'SPONGE_IDAMP_V_var = "v"'])
+        sp_uv_damp, 'SPONGE_IDAMP_U_var = "u"', 'SPONGE_IDAMP_V_var = "v"']))
     associate(G => fx%G, GV => fx%GV, US => fx%US)
       call write_sponge_files(fx, "state_damp.nc", "state_sponge.nc")
       call write_ts_sponge_file(fx, "state_sponge_ts.nc")
@@ -2021,7 +2021,7 @@ subroutine test_user_OBCs(error)
 
   config = [character(len=12) :: "none", "Kelvin", "shelfwave", "tidal_bay"]
   do n=1,4
-    call start_test(fx, "state_user_OBC", [character(len=100) :: 'OBC_USER_CONFIG = "'//trim(config(n))//'"'])
+    call start_test(fx, "state_user_OBC", ([character(len=100) :: 'OBC_USER_CONFIG = "'//trim(config(n))//'"']))
     allocate(st%tv%T(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), source=0.0)
     allocate(OBC)
     call initialize_user_OBCs(st%tv, OBC, fx%G, fx%GV, fx%US, fx%PF, Reg)

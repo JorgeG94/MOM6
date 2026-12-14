@@ -324,9 +324,9 @@ subroutine test_varying_boundary_layer(error)
   hb(:) = [100.0, 100.0, 300.0, 300.0]
   do ic=1,2
     write(label, '("hbd_varying_bl_",i0)') ic
-    call test_fixture_init(fx, trim(label), [character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', &
+    call test_fixture_init(fx, trim(label), ([character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', &
                            'APPLY_LIMITER = False', &
-                           merge('HBD_LINEAR_TRANSITION = True ', 'HBD_LINEAR_TRANSITION = False', ic==2)])
+                           merge('HBD_LINEAR_TRANSITION = True ', 'HBD_LINEAR_TRANSITION = False', ic==2)]))
     call setup_state(fx, st, used, 100.0)
     do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
       st%hML(i,j) = hb(min(max(i - fx%G%isc + 1, 1), 4)) * fx%GV%m_to_H
@@ -405,8 +405,8 @@ subroutine test_flux_limiters(error)
   rx = 0.36 ; ry = 0.25
   do ic=1,2
     write(label, '("hbd_limiter_",i0)') ic
-    call test_fixture_init(fx, trim(label), [character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', &
-                           merge('APPLY_LIMITER_REMAP = True ', 'APPLY_LIMITER_REMAP = False', ic==2)])
+    call test_fixture_init(fx, trim(label), ([character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', &
+                           merge('APPLY_LIMITER_REMAP = True ', 'APPLY_LIMITER_REMAP = False', ic==2)]))
     call setup_state(fx, st, used, 250.0)
     call set_coefficients(fx, st, rx, ry)
     allocate(t1_0, source=st%tr1) ; allocate(t1_exp, mold=t1_0) ; allocate(t1_unlimited, mold=t1_0)
@@ -453,8 +453,8 @@ subroutine test_grid_and_conservation(error)
 
   do ic=1,2
     write(label, '("hbd_conserve_",i0)') ic
-    call test_fixture_init(fx, trim(label), [character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', &
-                           'HBD_DEBUG = True', merge('APPLY_LIMITER = True ', 'APPLY_LIMITER = False', ic==1)])
+    call test_fixture_init(fx, trim(label), ([character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', &
+                           'HBD_DEBUG = True', merge('APPLY_LIMITER = True ', 'APPLY_LIMITER = False', ic==1)]))
     call setup_state(fx, st, used, 250.0)
     call set_coefficients(fx, st, 1.2, 1.2)
     allocate(t1_0, source=st%tr1) ; allocate(t2_0, source=st%tr2)

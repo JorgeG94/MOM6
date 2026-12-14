@@ -50,8 +50,8 @@ subroutine test_diags(error)
   real :: err, scale ! The largest error and the scale of the accelerations [L T-2 ~> m s-2]
   integer :: i, j, k
 
-  call init_cor(fx, st, "cor_diags", [character(len=60) :: 'CORIOLIS_SCHEME = '//trim(diag_scheme), &
-                'NOSLIP = '//merge('True ', 'False', diag_no_slip)])
+  call init_cor(fx, st, "cor_diags", ([character(len=60) :: 'CORIOLIS_SCHEME = '//trim(diag_scheme), &
+                'NOSLIP = '//merge('True ', 'False', diag_no_slip)]))
   call check(error, associated(st%AD%gradKEu) .and. associated(st%AD%gradKEv), &
              more="the gradient of kinetic energy diagnostics are allocated")
   call check(error, associated(st%AD%rv_x_u) .and. associated(st%AD%rv_x_v), &

@@ -300,7 +300,7 @@ subroutine zb_setup(fx, st, name, lines)
   character(len=*),        intent(in)    :: lines(:) !< Lines of MOM_input text for the test
   integer :: isd, ied, jsd, jed, IsdB, IedB, JsdB, JedB, nz, i, j
 
-  call test_fixture_init(fx, name, [ character(len=60) :: 'USE_ZB2020 = True', lines ])
+  call test_fixture_init(fx, name, ([ character(len=60) :: 'USE_ZB2020 = True', lines ]))
   call ZB2020_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, st%CS, st%use_zb)
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed
   IsdB = fx%G%IsdB ; IedB = fx%G%IedB ; JsdB = fx%G%JsdB ; JedB = fx%G%JedB ; nz = fx%GV%ke
@@ -523,8 +523,8 @@ subroutine test_uniform(error)
 
   dxm = cell_m
   do ic=1,ncase
-    call zb_setup(fx, st, "zb_uniform"//to_string(ic), [ character(len=60) :: 'ZB_SCALING = 1.3', &
-                  'ZB_TRACE_MODE = '//to_string(ztype(ic)), 'ZB_SCHEME = '//to_string(zcons(ic)) ])
+    call zb_setup(fx, st, "zb_uniform"//to_string(ic), ([ character(len=60) :: 'ZB_SCALING = 1.3', &
+                  'ZB_TRACE_MODE = '//to_string(ztype(ic)), 'ZB_SCHEME = '//to_string(zcons(ic)) ]))
     st%kind = 1 ; st%a = a(ic) ; st%b = b(ic) ; st%c = c(ic) ; st%amp = 1.3
     call fill_fields(fx, st, .false.)
     call zb_run(fx, st)
@@ -591,8 +591,8 @@ subroutine test_stress_forms(error)
   integer :: ic, i, j, k
 
   do ic=1,ncase
-    call zb_setup(fx, st, "zb_forms"//to_string(ic), [ character(len=60) :: 'ZB_SCALING = 0.8', &
-                  'ZB_TRACE_MODE = '//to_string(ztype(ic)), 'ZB_SCHEME = '//to_string(zcons(ic)) ])
+    call zb_setup(fx, st, "zb_forms"//to_string(ic), ([ character(len=60) :: 'ZB_SCALING = 0.8', &
+                  'ZB_TRACE_MODE = '//to_string(ztype(ic)), 'ZB_SCHEME = '//to_string(zcons(ic)) ]))
     st%kind = 2 ; st%amp = 0.8
     call fill_fields(fx, st, .true.)
     call zb_run(fx, st)
@@ -633,8 +633,8 @@ subroutine test_scaling(error)
   integer :: ic
 
   do ic=1,3
-    call zb_setup(fx, st, "zb_scaling"//to_string(ic), [ character(len=60) :: &
-                  'ZB_SCALING = '//real_str(merge(2.5, 1.0, ic == 2))])
+    call zb_setup(fx, st, "zb_scaling"//to_string(ic), ([ character(len=60) :: &
+                  'ZB_SCALING = '//real_str(merge(2.5, 1.0, ic == 2))]))
     st%kind = 2 ; st%amp = merge(2.5, 1.0, ic == 2)
     st%gscale = merge(3.0, 1.0, ic == 3)
     call fill_fields(fx, st, .true.)
@@ -674,8 +674,8 @@ subroutine test_divergence(error)
   integer :: ic, i, j, k
 
   do ic=1,2
-    call zb_setup(fx, st, "zb_div"//to_string(ic), [ character(len=60) :: 'ZB_SCALING = 1.0', &
-                  'ZB_KLOWER_R_DISS = '//merge("1.0 ", "-1.0", ic == 2), 'ZB_KLOWER_SHEAR = 1' ])
+    call zb_setup(fx, st, "zb_div"//to_string(ic), ([ character(len=60) :: 'ZB_SCALING = 1.0', &
+                  'ZB_KLOWER_R_DISS = '//merge("1.0 ", "-1.0", ic == 2), 'ZB_KLOWER_SHEAR = 1' ]))
     st%kind = 2
     call fill_fields(fx, st, .true.)
     st%diffu(:,:,:) = 1.0e-5 * (1.0 / fx%US%L_T2_to_m_s2) ; st%diffv(:,:,:) = -1.0e-5 * (1.0 / fx%US%L_T2_to_m_s2)
@@ -759,8 +759,8 @@ subroutine test_klower(error)
   integer :: ic, i, j, k
 
   do ic=1,ncase
-    call zb_setup(fx, st, "zb_klower"//to_string(ic), [ character(len=60) :: 'ZB_SCALING = 1.0', &
-                  'ZB_KLOWER_R_DISS = '//real_str(rdiss(ic)), 'ZB_KLOWER_SHEAR = '//to_string(kshear(ic)) ])
+    call zb_setup(fx, st, "zb_klower"//to_string(ic), ([ character(len=60) :: 'ZB_SCALING = 1.0', &
+                  'ZB_KLOWER_R_DISS = '//real_str(rdiss(ic)), 'ZB_KLOWER_SHEAR = '//to_string(kshear(ic)) ]))
     call check(error, allocated(st%CS%c_diss), rdiss(ic) > 0.0, more="case "//to_string(ic)//": c_diss is allocated")
     st%kind = 2
     call fill_fields(fx, st, .true.)
@@ -900,9 +900,9 @@ subroutine test_stress_smooth(error)
   integer :: ic, i, j, k, ni, nj, ip, f, iq
 
   do ic=0,ncase
-    call zb_setup(fx, st, "zb_smooth"//to_string(ic), [ character(len=60) :: 'ZB_SCALING = 1.0', &
+    call zb_setup(fx, st, "zb_smooth"//to_string(ic), ([ character(len=60) :: 'ZB_SCALING = 1.0', &
                   'STRESS_SMOOTH_PASS = '//to_string(merge(0, npass(max(ic,1)), ic == 0)), &
-                  'ZB_MARCHING_HALO = '//to_string(march(max(ic,1))) ])
+                  'ZB_MARCHING_HALO = '//to_string(march(max(ic,1))) ]))
     ni = n_i(fx) ; nj = n_j(fx)
     st%kind = 2
     call fill_fields(fx, st, .true.)
@@ -971,9 +971,9 @@ subroutine test_sharpen(error)
   integer :: ic, i, j, k, ni, nj, f, ip, jj
 
   do ic=1,ncase+1
-    call zb_setup(fx, st, "zb_sharp"//to_string(ic), [ character(len=60) :: 'ZB_SCALING = 1.0', 'ZB_SCHEME = 0', &
+    call zb_setup(fx, st, "zb_sharp"//to_string(ic), ([ character(len=60) :: 'ZB_SCALING = 1.0', 'ZB_SCHEME = 0', &
                   'VG_SHARP_PASS = '//to_string(npass(min(ic,ncase))), &
-                      'ZB_MARCHING_HALO = '//to_string(march(min(ic,ncase))) ])
+                      'ZB_MARCHING_HALO = '//to_string(march(min(ic,ncase))) ]))
     ni = n_i(fx) ; nj = n_j(fx)
     allocate(r(ni,-1:nj+1), mh(ni,-1:nj+1), mq(ni,-1:nj+1), source=0.0)
     do j=0,nj+1 ; do i=1,ni

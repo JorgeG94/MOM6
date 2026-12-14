@@ -111,7 +111,7 @@ subroutine setup_meke(fx, st, name, lines, restarted, use_MEKE)
 
   use_line = 'USE_MEKE = True'
   if (present(use_MEKE)) then ; if (.not.use_MEKE) use_line = 'USE_MEKE = False' ; endif
-  call test_fixture_init(fx, name, [ character(len=80) :: use_line, lines ])
+  call test_fixture_init(fx, name, ([ character(len=80) :: use_line, lines ]))
   call restart_init(fx%PF, st%restart_CS)
   call MEKE_alloc_register_restart(fx%G%HI, fx%US, fx%PF, st%MEKE, st%restart_CS)
   if (present(restarted)) then ; if (restarted) call set_initialized("MEKE", st%restart_CS) ; endif
@@ -485,9 +485,9 @@ subroutine test_zero_state(error)
   type(meke_state), target :: st ! The model state and control structures
   integer :: n
 
-  call setup_meke(fx, st, "meke_zero", [ character(len=80) :: nodamp_lines, 'MEKE_GMCOEFF = 0.5', &
+  call setup_meke(fx, st, "meke_zero", ([ character(len=80) :: nodamp_lines, 'MEKE_GMCOEFF = 0.5', &
       'MEKE_FRCOEFF = 0.2', 'MEKE_BHFRCOEFF = 0.3', 'MEKE_GMECOEFF = 0.1', 'MEKE_VISCOSITY_COEFF_KU = 0.3', &
-      'MEKE_VISCOSITY_COEFF_AU = 0.2', 'LAPLACIAN = True', 'BIHARMONIC = True' ])
+      'MEKE_VISCOSITY_COEFF_AU = 0.2', 'LAPLACIAN = True', 'BIHARMONIC = True' ]))
   do n=1,3 ; call do_step(fx, st, 1.0e4) ; enddo
   call check_real(error, maxval(abs(st%MEKE%MEKE)), 0.0, thr=0.0, more="MEKE stays zero with no sources")
   call check_real(error, maxval(abs(st%MEKE%Kh)), 0.0, thr=0.0, more="the diffusivity is zero with no MEKE")
@@ -507,7 +507,7 @@ subroutine test_background_source(error)
   integer :: n
 
   S = 1.0e-9 ; dt = 1.0e4 ; E0 = 0.01
-  call setup_meke(fx, st, "meke_bgsrc", [ character(len=80) :: nodamp_lines, 'MEKE_BGSRC = '//rs(S) ])
+  call setup_meke(fx, st, "meke_bgsrc", ([ character(len=80) :: nodamp_lines, 'MEKE_BGSRC = '//rs(S) ]))
   allocate(E(nx(fx),ny(fx)), source=E0) ; allocate(Eexp, mold=E) ; call set_E(fx, st, E)
   do n=1,3
     call do_step(fx, st, dt)
@@ -516,8 +516,8 @@ subroutine test_background_source(error)
   enddo
   call end_meke(fx, st)
 
-  call setup_meke(fx, st, "meke_dtscale", [ character(len=80) :: nodamp_lines, 'MEKE_BGSRC = '//rs(S), &
-                                           'MEKE_DTSCALE = 2.5' ])
+  call setup_meke(fx, st, "meke_dtscale", ([ character(len=80) :: nodamp_lines, 'MEKE_BGSRC = '//rs(S), &
+                                           'MEKE_DTSCALE = 2.5' ]))
   E = E0 ; call set_E(fx, st, E)
   call do_step(fx, st, dt)
   Er = get_E(fx, st) ; Eexp = E0 + 2.5*S*dt
@@ -537,8 +537,8 @@ subroutine test_linear_damping(error)
   integer :: i, j, n
 
   lam = 2.0e-6 ; S = 1.0e-7 ; dt = 1.0e5
-  call setup_meke(fx, st, "meke_damp", [ character(len=80) :: nodamp_lines, 'MEKE_DAMPING = '//rs(lam), &
-                                       'MEKE_BGSRC = '//rs(S) ])
+  call setup_meke(fx, st, "meke_damp", ([ character(len=80) :: nodamp_lines, 'MEKE_DAMPING = '//rs(lam), &
+                                       'MEKE_BGSRC = '//rs(S) ]))
   allocate(E0(nx(fx),ny(fx)))
   do j=1,ny(fx) ; do i=1,nx(fx) ; E0(i,j) = 0.5*pat(i,j) ; enddo ; enddo
   call set_E(fx, st, E0)
@@ -551,7 +551,7 @@ subroutine test_linear_damping(error)
   enddo
   call end_meke(fx, st)
 
-  call setup_meke(fx, st, "meke_damp_neg", [ character(len=80) :: nodamp_lines, 'MEKE_DAMPING = '//rs(lam) ])
+  call setup_meke(fx, st, "meke_damp_neg", ([ character(len=80) :: nodamp_lines, 'MEKE_DAMPING = '//rs(lam) ]))
   E0(:,:) = -0.1 ; E0(2,2) = 0.3
   call set_E(fx, st, E0)
   call do_step(fx, st, dt)
@@ -559,7 +559,7 @@ subroutine test_linear_damping(error)
   call check_field(error, Er, Eexp, "negative energy is not damped, positive energy is", 1.0e-13)
   call end_meke(fx, st)
 
-  call setup_meke(fx, st, "meke_positive", [ character(len=80) :: nodamp_lines, 'MEKE_POSITIVE = True' ])
+  call setup_meke(fx, st, "meke_positive", ([ character(len=80) :: nodamp_lines, 'MEKE_POSITIVE = True' ]))
   call set_E(fx, st, E0)
   call do_step(fx, st, dt)
   Er = get_E(fx, st) ; Eexp = 0.0 ; Eexp(2,2) = 0.3
@@ -580,9 +580,9 @@ subroutine test_quadratic_drag(error)
   real, allocatable :: E(:,:), Er(:,:), Eexp(:,:) ! The energy and its expected value [m2 s-2]
 
   S = 2.0e-8 ; dt = 2.0e5 ; E0 = 0.02 ; Ub = 0.05 ; Cd = 0.004 ; lam = 1.0e-7
-  call setup_meke(fx, st, "meke_drag", [ character(len=80) :: 'MEKE_COLD_START = True', 'MEKE_CB = 0.0', &
+  call setup_meke(fx, st, "meke_drag", ([ character(len=80) :: 'MEKE_COLD_START = True', 'MEKE_CB = 0.0', &
       'MEKE_VISC_DRAG = False', 'MEKE_CD_SCALE = 0.6', 'MEKE_USCALE = '//rs(Ub), 'CDRAG = '//rs(Cd), &
-      'MEKE_DAMPING = '//rs(lam), 'MEKE_BGSRC = '//rs(S) ])
+      'MEKE_DAMPING = '//rs(lam), 'MEKE_BGSRC = '//rs(S) ]))
   allocate(E(nx(fx),ny(fx)), source=E0) ; allocate(Eexp, mold=E)
   call set_E(fx, st, E)
   call do_step(fx, st, dt)
@@ -592,9 +592,9 @@ subroutine test_quadratic_drag(error)
   call check_field(error, Er, Eexp, "quadratic drag with the scale of bottom to column velocity", 1.0e-12)
   call end_meke(fx, st)
 
-  call setup_meke(fx, st, "meke_drag_min", [ character(len=80) :: 'MEKE_COLD_START = True', 'MEKE_CB = 0.0', &
+  call setup_meke(fx, st, "meke_drag_min", ([ character(len=80) :: 'MEKE_COLD_START = True', 'MEKE_CB = 0.0', &
       'MEKE_VISC_DRAG = False', 'MEKE_CD_SCALE = 0.001', 'MEKE_USCALE = '//rs(Ub), 'CDRAG = '//rs(Cd), &
-      'MEKE_BGSRC = '//rs(S) ])
+      'MEKE_BGSRC = '//rs(S) ]))
   call set_E(fx, st, E)
   call do_step(fx, st, dt)
   g2 = 1.0e-4 ; drag = Cd * sqrt(2.0*g2*Esrc + Ub**2) / htot_m
@@ -604,8 +604,8 @@ subroutine test_quadratic_drag(error)
   call end_meke(fx, st)
 
   ! The projection onto the bottom depends on the deformation radius and the frictional arrest scale.
-  call setup_meke(fx, st, "meke_drag_cb", [ character(len=80) :: 'MEKE_COLD_START = True', 'MEKE_CB = 25.0', &
-      'MEKE_VISC_DRAG = False', 'MEKE_CD_SCALE = 0.1', 'CDRAG = '//rs(Cd), 'MEKE_BGSRC = '//rs(S) ])
+  call setup_meke(fx, st, "meke_drag_cb", ([ character(len=80) :: 'MEKE_COLD_START = True', 'MEKE_CB = 25.0', &
+      'MEKE_VISC_DRAG = False', 'MEKE_CD_SCALE = 0.1', 'CDRAG = '//rs(Cd), 'MEKE_BGSRC = '//rs(S) ]))
   call set_E(fx, st, E)
   st%MEKE%Rd_dx_h(:,:) = 2.0
   call do_step(fx, st, dt)
@@ -629,8 +629,8 @@ subroutine test_viscous_drag(error)
   integer :: i, j, ig, jg
 
   S = 1.0e-8 ; dt = 1.0e5 ; Cd = 0.003 ; wbbl = 2.0e-4
-  call setup_meke(fx, st, "meke_visc_drag", [ character(len=80) :: 'MEKE_COLD_START = True', 'MEKE_CB = 0.0', &
-      'MEKE_CD_SCALE = 1.0', 'MEKE_BGSRC = '//rs(S) ])
+  call setup_meke(fx, st, "meke_visc_drag", ([ character(len=80) :: 'MEKE_COLD_START = True', 'MEKE_CB = 0.0', &
+      'MEKE_CD_SCALE = 1.0', 'MEKE_BGSRC = '//rs(S) ]))
   st%visc%bbl_thick_u(:,:) = 10.0 * fx%US%m_to_Z ; st%visc%bbl_thick_v(:,:) = 10.0 * fx%US%m_to_Z
   ! The viscosity is wbbl times the thickness of the boundary layer.
   st%visc%Kv_bbl_u(:,:) = wbbl * 10.0 * fx%GV%m_to_H * fx%US%m_to_Z * fx%US%T_to_s
@@ -671,8 +671,8 @@ subroutine test_sources(error)
   integer :: i, j
 
   dt = 1.0e4 ; gm = 0.5 ; fr = 0.2 ; bh = 0.3 ; gme = 0.1 ; S = 1.0e-9
-  call setup_meke(fx, st, "meke_sources", [ character(len=80) :: nodamp_lines, 'MEKE_GMCOEFF = '//rs(gm), &
-      'MEKE_FRCOEFF = '//rs(fr), 'MEKE_BHFRCOEFF = '//rs(bh), 'MEKE_GMECOEFF = '//rs(gme), 'MEKE_BGSRC = '//rs(S) ])
+  call setup_meke(fx, st, "meke_sources", ([ character(len=80) :: nodamp_lines, 'MEKE_GMCOEFF = '//rs(gm), &
+      'MEKE_FRCOEFF = '//rs(fr), 'MEKE_BHFRCOEFF = '//rs(bh), 'MEKE_GMECOEFF = '//rs(gme), 'MEKE_BGSRC = '//rs(S) ]))
   w_to_int = fx%US%W_m2_to_RZ3_T3 * fx%US%Z_to_L**2
   M = mass_kg(fx)
   allocate(GMs(nx(fx),ny(fx)), MS(nx(fx),ny(fx)), BHs(nx(fx),ny(fx)), &
@@ -696,7 +696,7 @@ subroutine test_sources(error)
   call end_meke(fx, st)
 
   ! With only a biharmonic friction source, bh multiplies it without the Laplacian part.
-  call setup_meke(fx, st, "meke_sources_bh", [ character(len=80) :: nodamp_lines, 'MEKE_BHFRCOEFF = '//rs(bh) ])
+  call setup_meke(fx, st, "meke_sources_bh", ([ character(len=80) :: nodamp_lines, 'MEKE_BHFRCOEFF = '//rs(bh) ]))
   call ensure_bh(fx, st)
   st%MEKE%mom_src_bh(:,:) = 0.0
   st%MEKE%mom_src_bh(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec) = BHs * w_to_int
@@ -707,8 +707,8 @@ subroutine test_sources(error)
   call end_meke(fx, st)
 
   ! The alternative form divides the GM source by the depth, with a lower bound on the depth.
-  call setup_meke(fx, st, "meke_sources_alt", [ character(len=80) :: nodamp_lines, 'MEKE_GMCOEFF = '//rs(gm), &
-      'MEKE_GM_SRC_ALT = True', 'MEKE_MIN_DEPTH_TOT = 2000.0' ])
+  call setup_meke(fx, st, "meke_sources_alt", ([ character(len=80) :: nodamp_lines, 'MEKE_GMCOEFF = '//rs(gm), &
+      'MEKE_GM_SRC_ALT = True', 'MEKE_MIN_DEPTH_TOT = 2000.0' ]))
   st%MEKE%GM_src(:,:) = 0.0
   st%MEKE%GM_src(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec) = GMs * w_to_int
   call do_step(fx, st, dt)
@@ -717,8 +717,8 @@ subroutine test_sources(error)
   call check_field(error, Er, Eexp, "the GM source is spread over at least MEKE_MIN_DEPTH_TOT", 1.0e-12)
   call end_meke(fx, st)
 
-  call setup_meke(fx, st, "meke_sources_alt2", [ character(len=80) :: nodamp_lines, 'MEKE_GMCOEFF = '//rs(gm), &
-      'MEKE_GM_SRC_ALT = True', 'MEKE_MIN_DEPTH_TOT = 500.0' ])
+  call setup_meke(fx, st, "meke_sources_alt2", ([ character(len=80) :: nodamp_lines, 'MEKE_GMCOEFF = '//rs(gm), &
+      'MEKE_GM_SRC_ALT = True', 'MEKE_MIN_DEPTH_TOT = 500.0' ]))
   st%MEKE%GM_src(:,:) = 0.0
   st%MEKE%GM_src(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec) = GMs * w_to_int
   call do_step(fx, st, dt)
@@ -742,7 +742,7 @@ subroutine test_diffusion(error)
 
   dt = 1.0e5 ; K = 2.0e3 ; r = dt*K/dx_m**2
   a = 3 ; b = 4
-  call setup_meke(fx, st, "meke_diff", [ character(len=80) :: nodamp_lines, 'MEKE_KH = '//rs(K) ])
+  call setup_meke(fx, st, "meke_diff", ([ character(len=80) :: nodamp_lines, 'MEKE_KH = '//rs(K) ]))
   allocate(E(nx(fx),ny(fx)), source=0.0) ; E(a,b) = 1.0 ; allocate(Eexp, mold=E)
   call set_E(fx, st, E)
   call do_step(fx, st, dt)
@@ -752,7 +752,7 @@ subroutine test_diffusion(error)
   call end_meke(fx, st)
 
   ! The diffusivity is limited to dx^2 / (8 dt).
-  call setup_meke(fx, st, "meke_diff_lim", [ character(len=80) :: nodamp_lines, 'MEKE_KH = 1.0e9' ])
+  call setup_meke(fx, st, "meke_diff_lim", ([ character(len=80) :: nodamp_lines, 'MEKE_KH = 1.0e9' ]))
   E(:,:) = 0.0 ; E(a,b) = 1.0
   call set_E(fx, st, E)
   call do_step(fx, st, dt)
@@ -763,7 +763,7 @@ subroutine test_diffusion(error)
 
   ! The integral over the domain is conserved, with the walls to the north and south, including at the edges
   ! of the domain and across the periodic boundary.
-  call setup_meke(fx, st, "meke_diff_cons", [ character(len=80) :: nodamp_lines, 'MEKE_KH = 1.0e3' ])
+  call setup_meke(fx, st, "meke_diff_cons", ([ character(len=80) :: nodamp_lines, 'MEKE_KH = 1.0e3' ]))
   do b=1,ny(fx) ; do a=1,nx(fx) ; E(a,b) = pat(a,b)**3 ; enddo ; enddo
   call set_E(fx, st, E)
   tot0 = sum(E)
@@ -775,7 +775,7 @@ subroutine test_diffusion(error)
   call end_meke(fx, st)
 
   ! A multiple of the diffusivity that is derived from MEKE is added to the diffusivity.
-  call setup_meke(fx, st, "meke_diff_fac", [ character(len=80) :: nodamp_lines, 'MEKE_KHMEKE_FAC = 0.5' ])
+  call setup_meke(fx, st, "meke_diff_fac", ([ character(len=80) :: nodamp_lines, 'MEKE_KHMEKE_FAC = 0.5' ]))
   E(:,:) = 0.0 ; E(3,4) = 1.0
   call set_E(fx, st, E)
   st%MEKE%Kh(:,:) = 2.0*K * fx%US%m_to_L**2 * fx%US%T_to_s
@@ -785,8 +785,8 @@ subroutine test_diffusion(error)
   call check_field(error, Er, Eexp, "half of the MEKE diffusivity diffuses the energy", 1.0e-12)
   call end_meke(fx, st)
 
-  call setup_meke(fx, st, "meke_diff_fac2", [ character(len=80) :: nodamp_lines, 'MEKE_KHMEKE_FAC = 0.5', &
-                                             'MEKE_KH = '//rs(K) ])
+  call setup_meke(fx, st, "meke_diff_fac2", ([ character(len=80) :: nodamp_lines, 'MEKE_KHMEKE_FAC = 0.5', &
+                                             'MEKE_KH = '//rs(K) ]))
   call set_E(fx, st, E)
   st%MEKE%Kh(:,:) = 2.0*K * fx%US%m_to_L**2 * fx%US%T_to_s
   call do_step(fx, st, dt)
@@ -796,8 +796,8 @@ subroutine test_diffusion(error)
   call end_meke(fx, st)
 
   ! The thickness diffusivity, when it is provided, is used in place of the MEKE diffusivity.
-  call setup_meke(fx, st, "meke_diff_khdiff", [ character(len=80) :: nodamp_lines, 'MEKE_KHMEKE_FAC = 0.5', &
-                                               'USE_KH_IN_MEKE = True' ])
+  call setup_meke(fx, st, "meke_diff_khdiff", ([ character(len=80) :: nodamp_lines, 'MEKE_KHMEKE_FAC = 0.5', &
+                                               'USE_KH_IN_MEKE = True' ]))
   call set_E(fx, st, E)
   st%MEKE%Kh(:,:) = 2.0*K * fx%US%m_to_L**2 * fx%US%T_to_s
   st%MEKE%Kh_diff(:,:) = 6.0*K * fx%US%m_to_L**2 * fx%US%T_to_s
@@ -820,8 +820,8 @@ subroutine test_strang(error)
   real, allocatable :: E(:,:), Er(:,:), Eexp(:,:) ! The energy and its expected value [m2 s-2]
 
   dt = 1.0e5 ; K = 2.0e3 ; r = dt*K/dx_m**2 ; lam = 4.0e-6 ; f = 1.0 / (1.0 + 0.5*lam*dt)
-  call setup_meke(fx, st, "meke_strang", [ character(len=80) :: nodamp_lines, 'MEKE_KH = '//rs(K), &
-                                         'MEKE_DAMPING = '//rs(lam) ])
+  call setup_meke(fx, st, "meke_strang", ([ character(len=80) :: nodamp_lines, 'MEKE_KH = '//rs(K), &
+                                         'MEKE_DAMPING = '//rs(lam) ]))
   allocate(E(nx(fx),ny(fx)), source=0.0) ; E(3,4) = 1.0 ; allocate(Eexp, mold=E)
   call set_E(fx, st, E)
   call do_step(fx, st, dt)
@@ -846,7 +846,7 @@ subroutine test_biharmonic(error)
   integer :: a, b, n
 
   dt = 2.0e3 ; K4 = 2.0e14 ; r4 = dt*K4/dx_m**4 ; a = 4 ; b = 4
-  call setup_meke(fx, st, "meke_bih", [ character(len=80) :: nodamp_lines, 'MEKE_K4 = '//rs(K4) ])
+  call setup_meke(fx, st, "meke_bih", ([ character(len=80) :: nodamp_lines, 'MEKE_K4 = '//rs(K4) ]))
   allocate(E(nx(fx),ny(fx)), source=0.0) ; E(a,b) = 1.0 ; allocate(Eexp, mold=E)
   call set_E(fx, st, E)
   call do_step(fx, st, dt)
@@ -855,7 +855,7 @@ subroutine test_biharmonic(error)
   call check_field(error, Er, Eexp, "biharmonic diffusion of a point", 1.0e-12)
   call end_meke(fx, st)
 
-  call setup_meke(fx, st, "meke_bih_lim", [ character(len=80) :: nodamp_lines, 'MEKE_K4 = 1.0e17' ])
+  call setup_meke(fx, st, "meke_bih_lim", ([ character(len=80) :: nodamp_lines, 'MEKE_K4 = 1.0e17' ]))
   call set_E(fx, st, E)
   call do_step(fx, st, dt)
   call biharmonic_delta(Eexp, 0.3/64.0, a, b, 0.0)
@@ -865,8 +865,8 @@ subroutine test_biharmonic(error)
 
   ! The Laplacian and biharmonic changes are both calculated from the energy that follows the first damping, and add.
   K = 2.0e3 ; r = dt*K/dx_m**2
-  call setup_meke(fx, st, "meke_bih_kh", [ character(len=80) :: nodamp_lines, 'MEKE_K4 = '//rs(K4), &
-                                          'MEKE_KH = '//rs(K) ])
+  call setup_meke(fx, st, "meke_bih_kh", ([ character(len=80) :: nodamp_lines, 'MEKE_K4 = '//rs(K4), &
+                                          'MEKE_KH = '//rs(K) ]))
   call set_E(fx, st, E)
   call do_step(fx, st, dt)
   call biharmonic_delta(Eexp, r4, a, b, r)
@@ -875,7 +875,7 @@ subroutine test_biharmonic(error)
   call end_meke(fx, st)
 
   ! The integral is conserved, and a checkerboard is damped.
-  call setup_meke(fx, st, "meke_bih_cons", [ character(len=80) :: nodamp_lines, 'MEKE_K4 = '//rs(K4) ])
+  call setup_meke(fx, st, "meke_bih_cons", ([ character(len=80) :: nodamp_lines, 'MEKE_K4 = '//rs(K4) ]))
   do b=1,ny(fx) ; do a=1,nx(fx) ; E(a,b) = pat(a,b)**2 ; enddo ; enddo
   call set_E(fx, st, E)
   do n=1,4 ; call do_step(fx, st, dt) ; enddo
@@ -914,7 +914,7 @@ subroutine test_advection(error)
   integer :: a, b, k, n
 
   dt = 1.0e4 ; c = 0.25
-  call setup_meke(fx, st, "meke_adv", [ character(len=80) :: nodamp_lines, 'MEKE_ADVECTION_FACTOR = 1.0' ])
+  call setup_meke(fx, st, "meke_adv", ([ character(len=80) :: nodamp_lines, 'MEKE_ADVECTION_FACTOR = 1.0' ]))
   allocate(E(nx(fx),ny(fx)), source=0.0) ; E(3,4) = 1.0 ; allocate(Eexp, mold=E)
   call set_E(fx, st, E)
   call set_transport(fx, st, c, 0.0)
@@ -955,7 +955,7 @@ subroutine test_advection(error)
   call end_meke(fx, st)
 
   ! The advection factor scales the transport.
-  call setup_meke(fx, st, "meke_adv_fac", [ character(len=80) :: nodamp_lines, 'MEKE_ADVECTION_FACTOR = 0.4' ])
+  call setup_meke(fx, st, "meke_adv_fac", ([ character(len=80) :: nodamp_lines, 'MEKE_ADVECTION_FACTOR = 0.4' ]))
   E(:,:) = 0.0 ; E(3,4) = 1.0 ; call set_E(fx, st, E)
   call set_transport(fx, st, c, c)
   call do_step(fx, st, dt)
@@ -965,7 +965,7 @@ subroutine test_advection(error)
   call end_meke(fx, st)
 
   ! The integral of the energy is conserved by a flow that has no transport through the walls.
-  call setup_meke(fx, st, "meke_adv_cons", [ character(len=80) :: nodamp_lines, 'MEKE_ADVECTION_FACTOR = 1.0' ])
+  call setup_meke(fx, st, "meke_adv_cons", ([ character(len=80) :: nodamp_lines, 'MEKE_ADVECTION_FACTOR = 1.0' ]))
   do b=1,ny(fx) ; do a=1,nx(fx) ; E(a,b) = pat(a,b)**2 ; enddo ; enddo
   call set_E(fx, st, E) ; tot0 = sum(E)
   call set_transport(fx, st, 0.2, -0.1)
@@ -975,7 +975,7 @@ subroutine test_advection(error)
   call end_meke(fx, st)
 
   ! The transport is the sum over the layers, unless the bug of using only the deepest layer is recovered.
-  call setup_meke(fx, st, "meke_adv_sum", [ character(len=80) :: nodamp_lines, 'MEKE_ADVECTION_FACTOR = 1.0' ])
+  call setup_meke(fx, st, "meke_adv_sum", ([ character(len=80) :: nodamp_lines, 'MEKE_ADVECTION_FACTOR = 1.0' ]))
   E(:,:) = 0.0 ; E(3,4) = 1.0 ; call set_E(fx, st, E)
   do k=1,fx%GV%ke
     st%hu(:,:,k) = 0.05*real(k) * st%h(fx%G%isd,fx%G%jsd,k) * fx%G%areaT(fx%G%isc,fx%G%jsc)
@@ -987,8 +987,8 @@ subroutine test_advection(error)
   call check_field(error, Er, Eexp, "the transport is summed over the layers", 1.0e-12)
   call end_meke(fx, st)
 
-  call setup_meke(fx, st, "meke_adv_bug", [ character(len=80) :: nodamp_lines, 'MEKE_ADVECTION_FACTOR = 1.0', &
-                                           'MEKE_ADVECTION_BUG = True' ])
+  call setup_meke(fx, st, "meke_adv_bug", ([ character(len=80) :: nodamp_lines, 'MEKE_ADVECTION_FACTOR = 1.0', &
+                                           'MEKE_ADVECTION_BUG = True' ]))
   E(:,:) = 0.0 ; E(3,4) = 1.0 ; call set_E(fx, st, E)
   do k=1,fx%GV%ke
     st%hu(:,:,k) = 0.05*real(k) * st%h(fx%G%isd,fx%G%jsd,k) * fx%G%areaT(fx%G%isc,fx%G%jsc)
@@ -1019,8 +1019,8 @@ real function le_case(fx, st, name, lines, Rd_dx, SN, slope, c_beta, beta)
   real, allocatable :: E(:,:), bathy(:,:) ! The initial energy [m2 s-2] and the bathymetry to restore [Z ~> m]
   integer :: i, j
 
-  call setup_meke(fx, st, name, [ character(len=80) :: nodamp_lines(1:2), 'SQG_USE_MEKE = True', &
-                                  'MEKE_CT = 0.0', lines ])
+  call setup_meke(fx, st, name, ([ character(len=80) :: nodamp_lines(1:2), 'SQG_USE_MEKE = True', &
+                                  'MEKE_CT = 0.0', lines ]))
   allocate(E(nx(fx),ny(fx)), source=0.04) ; call set_E(fx, st, E)
   st%MEKE%Rd_dx_h(:,:) = Rd_dx
   call set_SN(fx, st, SN, SN)
@@ -1143,8 +1143,8 @@ subroutine test_mixing_coefficients(error)
   real :: fKh, fKu, fAu ! The conversion to m2 s-1 and m4 s-1 [m2 s-1 L-2 T ~> 1], and [m4 s-1 L-4 T ~> 1]
 
   E0 = 0.04 ; Ue = sqrt(2.0*E0)
-  call setup_meke(fx, st, "meke_mix", [ character(len=80) :: nodamp_lines, 'MEKE_KHCOEFF = 0.4', &
-      'MEKE_VISCOSITY_COEFF_KU = -0.3', 'MEKE_VISCOSITY_COEFF_AU = 0.2', 'LAPLACIAN = True', 'BIHARMONIC = True' ])
+  call setup_meke(fx, st, "meke_mix", ([ character(len=80) :: nodamp_lines, 'MEKE_KHCOEFF = 0.4', &
+      'MEKE_VISCOSITY_COEFF_KU = -0.3', 'MEKE_VISCOSITY_COEFF_AU = 0.2', 'LAPLACIAN = True', 'BIHARMONIC = True' ]))
   fKh = fx%US%L_to_m**2 * fx%US%s_to_T ; fKu = fKh ; fAu = fx%US%L_to_m**4 * fx%US%s_to_T
   allocate(E(nx(fx),ny(fx)), source=E0) ; call set_E(fx, st, E)
   st%MEKE%Rd_dx_h(:,:) = 0.5
@@ -1163,16 +1163,16 @@ subroutine test_mixing_coefficients(error)
   call end_meke(fx, st)
 
   ! The old formula, with and without the bound by the deformation radius.
-  call setup_meke(fx, st, "meke_mix_old", [ character(len=80) :: nodamp_lines, 'MEKE_KHCOEFF = 0.4', &
-      'MEKE_OLD_LSCALE = True', 'MEKE_RD_MAX_SCALE = True' ])
+  call setup_meke(fx, st, "meke_mix_old", ([ character(len=80) :: nodamp_lines, 'MEKE_KHCOEFF = 0.4', &
+      'MEKE_OLD_LSCALE = True', 'MEKE_RD_MAX_SCALE = True' ]))
   call set_E(fx, st, E) ; st%MEKE%Rd_dx_h(:,:) = 0.5
   call do_step(fx, st, 1.0)
   Kh = st%MEKE%Kh(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec) * fKh
   call check_field(error, Kh, spread(spread(0.4*sqrt(g2)*Ue*dx_m*0.5, 1, size(Kh,1)), 2, size(Kh,2)), &
                    "the old diffusivity is bounded by the deformation radius", 1.0e-12)
   call end_meke(fx, st)
-  call setup_meke(fx, st, "meke_mix_old2", [ character(len=80) :: nodamp_lines, 'MEKE_KHCOEFF = 0.4', &
-      'MEKE_OLD_LSCALE = True' ])
+  call setup_meke(fx, st, "meke_mix_old2", ([ character(len=80) :: nodamp_lines, 'MEKE_KHCOEFF = 0.4', &
+      'MEKE_OLD_LSCALE = True' ]))
   call set_E(fx, st, E) ; st%MEKE%Rd_dx_h(:,:) = 0.5
   call do_step(fx, st, 1.0)
   Kh = st%MEKE%Kh(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec) * fKh
@@ -1182,14 +1182,14 @@ subroutine test_mixing_coefficients(error)
 
   ! The GEOMETRIC form and a zero coefficient leave the diffusivity as it was.
   Kh0 = 7.0e3
-  call setup_meke(fx, st, "meke_mix_geo", [ character(len=80) :: nodamp_lines, 'MEKE_GEOMETRIC = True' ])
+  call setup_meke(fx, st, "meke_mix_geo", ([ character(len=80) :: nodamp_lines, 'MEKE_GEOMETRIC = True' ]))
   call set_E(fx, st, E) ; st%MEKE%Kh(:,:) = Kh0 * fx%US%m_to_L**2 * fx%US%T_to_s
   call do_step(fx, st, 1.0)
   Kh = st%MEKE%Kh(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec) * fKh
   call check_field(error, Kh, spread(spread(Kh0, 1, size(Kh,1)), 2, size(Kh,2)), &
                    "the GEOMETRIC form does not set the diffusivity", 1.0e-12)
   call end_meke(fx, st)
-  call setup_meke(fx, st, "meke_mix_zero", [ character(len=80) :: nodamp_lines, 'MEKE_KHCOEFF = 0.0' ])
+  call setup_meke(fx, st, "meke_mix_zero", ([ character(len=80) :: nodamp_lines, 'MEKE_KHCOEFF = 0.0' ]))
   call set_E(fx, st, E) ; st%MEKE%Kh(:,:) = Kh0 * fx%US%m_to_L**2 * fx%US%T_to_s
   call do_step(fx, st, 1.0)
   Kh = st%MEKE%Kh(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec) * fKh
@@ -1258,9 +1258,9 @@ subroutine test_equilibrium(error)
 
   ! With the quadratic drag the energy is the root of the balance of the source and the damping.
   Cd = 0.003 ; Ub = 0.02 ; g2 = 0.7**2
-  call setup_meke(fx, st, "meke_eq_quad", [ character(len=80) :: 'MEKE_CB = 0.0', 'MEKE_CD_SCALE = 0.7', &
+  call setup_meke(fx, st, "meke_eq_quad", ([ character(len=80) :: 'MEKE_CB = 0.0', 'MEKE_CD_SCALE = 0.7', &
       'MEKE_MIN_GAMMA2 = 0.0001', 'MEKE_CT = 0.0', 'MEKE_ALPHA_GRID = 1.0', 'MEKE_VISC_DRAG = False', &
-      'MEKE_DAMPING = 1.0e-7', 'MEKE_USCALE = '//rs(Ub) ])
+      'MEKE_DAMPING = 1.0e-7', 'MEKE_USCALE = '//rs(Ub) ]))
   call set_SN(fx, st, SN, SN)
   call do_step(fx, st, 0.0)
   Er = get_E(fx, st)
@@ -1292,8 +1292,8 @@ subroutine test_equilibrium_alt(error)
   call check_field(error, Er, Eexp, "alternative equilibrium", 1.0e-12)
   call end_meke(fx, st)
 
-  call setup_meke(fx, st, "meke_eq_rest", [ character(len=80) :: nodamp_lines, 'MEKE_EQUILIBRIUM_RESTORING = True', &
-                                          'MEKE_RESTORING_TIMESCALE = '//rs(tau) ])
+  call setup_meke(fx, st, "meke_eq_rest", ([ character(len=80) :: nodamp_lines, 'MEKE_EQUILIBRIUM_RESTORING = True', &
+                                          'MEKE_RESTORING_TIMESCALE = '//rs(tau) ]))
   call set_SN(fx, st, SN, SN)
   call do_step(fx, st, dt)
   E1 = dt/tau * Eeq
@@ -1333,8 +1333,8 @@ subroutine test_total_depth(error)
   integer :: n
 
   do n=1,2
-    call setup_meke(fx, st, "meke_depth", [ character(len=80) :: nodamp_lines(1:2), 'SQG_USE_MEKE = True', &
-        'MEKE_ALPHA_FRICT = 1.0', merge('MEKE_FIXED_TOTAL_DEPTH = True ', 'MEKE_FIXED_TOTAL_DEPTH = False', n==1) ])
+    call setup_meke(fx, st, "meke_depth", ([ character(len=80) :: nodamp_lines(1:2), 'SQG_USE_MEKE = True', &
+        'MEKE_ALPHA_FRICT = 1.0', merge('MEKE_FIXED_TOTAL_DEPTH = True ', 'MEKE_FIXED_TOTAL_DEPTH = False', n==1) ]))
     st%h(:,:,:) = 0.5 * st%h(:,:,:)
     call do_step(fx, st, 1.0)
     L = st%MEKE%Le(fx%G%isc+2,fx%G%jsc+3) * fx%US%L_to_m

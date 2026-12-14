@@ -132,9 +132,9 @@ function ale_params(extra) result(lines)
   do n = 1, size(base_params)
     overridden = .false.
     do m = 1, size(extra) ; if (param_name(extra(m)) == param_name(base_params(n))) overridden = .true. ; enddo
-    if (.not.overridden) lines = [ lines, [ character(len=100) :: base_params(n) ] ]
+    if (.not.overridden) lines = [ character(len=100) :: lines, base_params(n) ]
   enddo
-  do m = 1, size(extra) ; lines = [ lines, [ character(len=100) :: extra(m) ] ] ; enddo
+  do m = 1, size(extra) ; lines = [ character(len=100) :: lines, extra(m) ] ; enddo
 end function ale_params
 
 !> Open the parameters of a test and initialize the ALE module from them
@@ -377,9 +377,9 @@ subroutine test_cycle_conservation(error)
     ! remapping does not allow round-off differences from the bounds of the reconstruction, or with the hybgen
     ! PLM scheme, whose reconstruction does not satisfy the check of the reconstruction (unverified why).
     checks = merge("False", "True ", (schemes(n)(1:3) == "PQM") .or. (schemes(n) == "PLM_HYBGEN"))
-    call start_ale(fx, "ale_cycle_"//trim(schemes(n)), [character(len=60) :: 'REMAPPING_SCHEME = "'// &
+    call start_ale(fx, "ale_cycle_"//trim(schemes(n)), ([character(len=60) :: 'REMAPPING_SCHEME = "'// &
                    trim(schemes(n))//'"', 'FATAL_CHECK_RECONSTRUCTIONS = '//checks, &
-                   'FATAL_CHECK_REMAPPING = '//checks], CS)
+                   'FATAL_CHECK_REMAPPING = '//checks]), CS)
     call set_state(fx, st)
     T0 = st%tv%T ; S0 = st%tv%S ; P0 = st%P
     call regrid_only(fx, CS, st, h_new, dz)
@@ -420,8 +420,8 @@ subroutine test_linear_exact(error)
 
   schemes = [character(len=12) :: "PLM", "PPM_H4", "PPM_IH4", "PQM_IH4IH3"]
   do n = 1, size(schemes)
-    call start_ale(fx, "ale_linear_"//trim(schemes(n)), [character(len=60) :: 'REMAPPING_SCHEME = "'// &
-                   trim(schemes(n))//'"', 'REMAP_BOUNDARY_EXTRAP = True'], CS)
+    call start_ale(fx, "ale_linear_"//trim(schemes(n)), ([character(len=60) :: 'REMAPPING_SCHEME = "'// &
+                   trim(schemes(n))//'"', 'REMAP_BOUNDARY_EXTRAP = True']), CS)
     call set_state(fx, st, frac_partial)
     call regrid_only(fx, CS, st, h_new, dz)
     call ALE_remap_tracers(CS, fx%G, fx%GV, st%h, h_new, st%Reg)
@@ -617,8 +617,8 @@ subroutine test_velocity_conservation(error)
 
   schemes = [character(len=12) :: "PCM", "PLM", "PPM_H4"]
   do n = 1, 3
-    call start_ale(fx, "ale_vel_"//trim(schemes(n)), [character(len=60) :: 'REMAPPING_SCHEME = "PLM"', &
-                   'VELOCITY_REMAPPING_SCHEME = "'//trim(schemes(n))//'"'], CS)
+    call start_ale(fx, "ale_vel_"//trim(schemes(n)), ([character(len=60) :: 'REMAPPING_SCHEME = "PLM"', &
+                   'VELOCITY_REMAPPING_SCHEME = "'//trim(schemes(n))//'"']), CS)
     call set_state(fx, st)
     u0 = st%u ; v0 = st%v
     call regrid_only(fx, CS, st, h_new, dz)
@@ -1015,7 +1015,7 @@ subroutine test_plm_edge_values(error)
 
   dates = [character(len=40) :: 'REMAPPING_ANSWER_DATE = 20181231', 'REMAPPING_ANSWER_DATE = 20240101']
   do n = 1, 2
-    call start_ale(fx, "ale_plm_edges_"//to_string(n), [character(len=60) :: dates(n)], CS)
+    call start_ale(fx, "ale_plm_edges_"//to_string(n), ([character(len=60) :: dates(n)]), CS)
     call set_state(fx, st)
     call allocate_edges(fx, S_t, S_b, T_t, T_b)
     call TS_PLM_edge_values(CS, S_t, S_b, T_t, T_b, fx%G, fx%GV, st%tv, st%h, .true.)
@@ -1058,8 +1058,8 @@ subroutine test_ppm_wls_edge_values(error)
 
   dates = [character(len=40) :: 'REMAPPING_ANSWER_DATE = 20181231', 'REMAPPING_ANSWER_DATE = 20240101']
   do n = 1, 2
-    call start_ale(fx, "ale_ppm_edges_"//to_string(n), [character(len=60) :: dates(n), &
-                   'REMAPPING_SCHEME = "PPM_H4"'], CS)
+    call start_ale(fx, "ale_ppm_edges_"//to_string(n), ([character(len=60) :: dates(n), &
+                   'REMAPPING_SCHEME = "PPM_H4"']), CS)
     call set_state(fx, st)
     call allocate_edges(fx, S_t, S_b, T_t, T_b)
     call TS_PPM_edge_values(CS, S_t, S_b, T_t, T_b, fx%G, fx%GV, st%tv, st%h, .false.)
@@ -1193,8 +1193,8 @@ subroutine test_regrid_accelerated(error)
   do n = 1, 3
     old_alg = (n == 3)
     ! The time scale is 100 s, as long as the time step, so the old grid has the weight 1/2 in every iteration
-    call start_ale(fx, "ale_accel_"//to_string(n), [character(len=60) :: 'REGRID_TIME_SCALE = 100.', &
-                   'REMAP_UV_USING_OLD_ALG = '//merge("True ", "False", old_alg)], CS)
+    call start_ale(fx, "ale_accel_"//to_string(n), ([character(len=60) :: 'REGRID_TIME_SCALE = 100.', &
+                   'REMAP_UV_USING_OLD_ALG = '//merge("True ", "False", old_alg)]), CS)
     n_itt = n ; if (n == 3) n_itt = 2
     w = 0.5
     call set_state(fx, st)
@@ -1489,12 +1489,12 @@ subroutine test_hybgen_unmix_variants(error)
                                     'HYBGEN_N_SIGMA = 0', 'HYBGEN_N_SIGMA = 0', 'HYBGEN_N_SIGMA = 0', &
                                     'HYBGEN_N_SIGMA = 0']
   do n = 1, 7
-    call test_fixture_init(fx, "ale_hybgen_var"//to_string(n), ale_params([character(len=100) :: &
+    call test_fixture_init(fx, "ale_hybgen_var"//to_string(n), ale_params(([character(len=100) :: &
                            'REGRIDDING_COORDINATE_MODE = "HYBGEN"', 'ALE_COORDINATE_CONFIG = "UNIFORM"', &
                            'USE_HYBGEN_UNMIX = True', 'HYBGEN_DEEP_DZ_PR0FILE = 100., 150., 200., 250., 300.', &
                            'HYBGEN_SHALLOW_DZ_PR0FILE = 10., 20., 30., 40., 50.', 'HYBGEN_ISOPYCNAL_DZ_MIN = 20.', &
                            'HYBGEN_MIN_ISO_DEPTH = 30.', 'HYBGEN_RELAX_PERIOD = 4.', 'HYBGEN_BBL_THICKNESS = 5.', &
-                           sig_line(n)]))
+                           sig_line(n)])))
     Rlay_save(:) = fx%GV%Rlay(:)
     fx%GV%Rlay(:) = fx%US%kg_m3_to_R * [1012., 1016., 1020., 1024., 1028.]
     call ALE_init(fx%PF, fx%G, fx%GV, fx%US, fx%G%max_depth, CS)
@@ -1588,8 +1588,8 @@ subroutine test_coordinate_file(error)
                         more="coordinate interfaces are the cumulative sums of the resolution [m]")
   call ALE_writeCoordinateFile(CS, fx%GV, "./ale_test_")
   call stop_ale(fx, CS)
-  call start_ale(fx, "ale_coord_read", [character(len=100) :: 'ALE_COORDINATE_CONFIG = "FILE:./ale_test_'// &
-                 'Vertical_coordinate.nc,ds"'], CS2)
+  call start_ale(fx, "ale_coord_read", ([character(len=100) :: 'ALE_COORDINATE_CONFIG = "FILE:./ale_test_'// &
+                 'Vertical_coordinate.nc,ds"']), CS2)
   call check_real_array(error, ALE_getCoordinate(CS2), coord, more="coordinate read back from the written file [m]", &
                         thr=1.0e-9)
   call stop_ale(fx, CS2)
@@ -1652,8 +1652,8 @@ subroutine test_remap_options(error)
     if (n == 0) then
       call start_ale(fx, "ale_options_0", [character(len=60) :: 'REMAPPING_SCHEME = "PPM_IH4"'], CS)
     else
-      call start_ale(fx, "ale_options_"//to_string(n), [character(len=60) :: 'REMAPPING_SCHEME = "PPM_IH4"', &
-                     options(n), 'FATAL_CHECK_REMAPPING = True', 'FATAL_CHECK_RECONSTRUCTIONS = True'], CS)
+      call start_ale(fx, "ale_options_"//to_string(n), ([character(len=60) :: 'REMAPPING_SCHEME = "PPM_IH4"', &
+                     options(n), 'FATAL_CHECK_REMAPPING = True', 'FATAL_CHECK_RECONSTRUCTIONS = True']), CS)
     endif
     call set_state(fx, st)
     T0 = st%tv%T

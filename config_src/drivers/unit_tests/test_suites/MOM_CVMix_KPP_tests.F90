@@ -578,21 +578,21 @@ subroutine test_init_options(error)
   integer :: n
 
   do n=1,size(shapes)
-    call setup(fx, "kpp_shape_"//trim(shapes(n)), [ character(len=60) :: 'NLT_SHAPE = "'//trim(shapes(n))//'"' ], &
+    call setup(fx, "kpp_shape_"//trim(shapes(n)), ([ character(len=60) :: 'NLT_SHAPE = "'//trim(shapes(n))//'"' ]), &
                CS, st, 0.0)
     call check(error, CS%NLT_shape, n-1, more="non-local shape "//trim(shapes(n)))
     call KPP_end(CS) ; call test_fixture_end(fx)
   enddo
   do n=1,size(methods)
     call setup(fx, "kpp_sw_"//trim(methods(n)), &
-        [ character(len=60) :: 'KPP_SHORTWAVE_METHOD = "'//trim(methods(n))//'"' ], &
+        ([ character(len=60) :: 'KPP_SHORTWAVE_METHOD = "'//trim(methods(n))//'"' ]), &
                CS, st, 0.0)
     call check(error, CS%SW_METHOD, n-1, more="shortwave method "//trim(methods(n)))
     call KPP_end(CS) ; call test_fixture_end(fx)
   enddo
   do n=1,size(matches)
     call setup(fx, "kpp_match_"//trim(matches(n)), &
-        [ character(len=60) :: 'MATCH_TECHNIQUE = "'//trim(matches(n))//'"' ], &
+        ([ character(len=60) :: 'MATCH_TECHNIQUE = "'//trim(matches(n))//'"' ]), &
                CS, st, 0.0)
     call check(error, trim(CS%MatchTechnique), trim(matches(n)), more="matching technique "//trim(matches(n)))
     call KPP_end(CS) ; call test_fixture_end(fx)
@@ -801,7 +801,7 @@ subroutine test_bld_interp(error)
 
   types = [ character(len=10) :: 'linear', 'quadratic', 'cubic' ]
   do n=1,3
-    call setup(fx, "kpp_interp_"//trim(types(n)), [character(len=60) :: 'INTERP_TYPE = "'//trim(types(n))//'"'], &
+    call setup(fx, "kpp_interp_"//trim(types(n)), ([character(len=60) :: 'INTERP_TYPE = "'//trim(types(n))//'"']), &
                CS, st, 0.01)
     call uniform_forcing(fx, 0.05, 0.0, ustar, bf)
     call run_bld(fx, CS, st, ustar, bf, BLD)
@@ -945,8 +945,8 @@ subroutine test_profile(error)
   us = 0.05
   depths = [22.0, 29.8, 36.0]
   do n=1,3
-    call setup(fx, "kpp_profile", [character(len=60) :: 'FIXED_OBLDEPTH = True', &
-        'FIXED_OBLDEPTH_VALUE = '//trim(real_string(depths(n)))], CS, st, 0.01)
+    call setup(fx, "kpp_profile", ([character(len=60) :: 'FIXED_OBLDEPTH = True', &
+        'FIXED_OBLDEPTH_VALUE = '//trim(real_string(depths(n)))]), CS, st, 0.01)
     call uniform_forcing(fx, us, 0.0, ustar, bf)
     call run_bld(fx, CS, st, ustar, bf, BLD)
     call run_calc(fx, CS, st, ustar, bf, res)
@@ -1070,8 +1070,8 @@ subroutine test_nlt_shapes(error)
   cs2 = 6.32739901508
   i = 0 ; j = 0
   do n=1,4
-    call setup(fx, "kpp_nlt_"//trim(shapes(n)), [character(len=60) :: 'FIXED_OBLDEPTH = True', &
-        'FIXED_OBLDEPTH_VALUE = 29.8', 'NLT_SHAPE = "'//trim(shapes(n))//'"'], CS, st, 0.01)
+    call setup(fx, "kpp_nlt_"//trim(shapes(n)), ([character(len=60) :: 'FIXED_OBLDEPTH = True', &
+        'FIXED_OBLDEPTH_VALUE = 29.8', 'NLT_SHAPE = "'//trim(shapes(n))//'"']), CS, st, 0.01)
     i = fx%G%isc ; j = fx%G%jsc
     call uniform_forcing(fx, 0.05, -1.0e-5, ustar, bf)
     call run_bld(fx, CS, st, ustar, bf, BLD)
@@ -1168,8 +1168,8 @@ subroutine test_sw_methods(error)
   ! The base is at level 3.75, so the flux at interface 4 is subtracted by MXL_SW, and that at interface 2 by LV1_SW
   B_use = [-4.0e-5, -4.0e-5 + 2.0e-5, -4.0e-5 + 3.0e-5]
   do n=1,3
-    call setup(fx, "kpp_sw_"//trim(methods(n)), [character(len=60) :: 'FIXED_OBLDEPTH = True', &
-        'FIXED_OBLDEPTH_VALUE = 29.8', 'KPP_SHORTWAVE_METHOD = "'//trim(methods(n))//'"'], CS, st, 0.01)
+    call setup(fx, "kpp_sw_"//trim(methods(n)), ([character(len=60) :: 'FIXED_OBLDEPTH = True', &
+        'FIXED_OBLDEPTH_VALUE = 29.8', 'KPP_SHORTWAVE_METHOD = "'//trim(methods(n))//'"']), CS, st, 0.01)
     i = fx%G%isc ; j = fx%G%jsc
     call uniform_forcing(fx, 0.05, 0.0, ustar, bf)
     bf(:,:,1) = -4.0e-5 ; bf(:,:,2) = -3.0e-5 ; bf(:,:,3) = -2.5e-5 ; bf(:,:,4) = -2.0e-5
@@ -1255,7 +1255,7 @@ subroutine test_modes(error)
   call check_profile(error, res%Kv(i,j,:), K_in + K_e, "additive viscosity", 1.0e-9)
   call KPP_end(CS) ; call test_fixture_end(fx)
 
-  call setup(fx, "kpp_mode_replace", [character(len=60) :: fixed, 'KPP_IS_ADDITIVE = False'], CS, st, 0.01)
+  call setup(fx, "kpp_mode_replace", ([character(len=60) :: fixed, 'KPP_IS_ADDITIVE = False']), CS, st, 0.01)
   call run_bld(fx, CS, st, ustar, bf, BLD)
   call run_calc(fx, CS, st, ustar, bf, res, K0=K0)
   call check_profile(error, res%Kt(i,j,:), merge(K_e, K_in, K_e /= 0.0), "replacing diffusivity", 1.0e-9)
@@ -1263,7 +1263,7 @@ subroutine test_modes(error)
   call check_profile(error, res%Kv(i,j,:), merge(K_e, K_in, K_e /= 0.0), "replacing viscosity", 1.0e-9)
   call KPP_end(CS) ; call test_fixture_end(fx)
 
-  call setup(fx, "kpp_mode_zero", [character(len=60) :: fixed, 'KPP_ZERO_DIFFUSIVITY = True'], CS, st, 0.01)
+  call setup(fx, "kpp_mode_zero", ([character(len=60) :: fixed, 'KPP_ZERO_DIFFUSIVITY = True']), CS, st, 0.01)
   call run_bld(fx, CS, st, ustar, bf, BLD)
   call uniform_forcing(fx, 0.05, -1.0e-4, ustar, bf)
   call run_calc(fx, CS, st, ustar, bf, res, K0=K0)
@@ -1272,7 +1272,7 @@ subroutine test_modes(error)
   call check(error, maxval(res%NLTt(i,j,:)) > 0.0, more="the non-local transport is still computed when zeroed")
   call KPP_end(CS) ; call test_fixture_end(fx)
 
-  call setup(fx, "kpp_mode_passive", [character(len=60) :: fixed, 'PASSIVE = True'], CS, st, 0.01)
+  call setup(fx, "kpp_mode_passive", ([character(len=60) :: fixed, 'PASSIVE = True']), CS, st, 0.01)
   call uniform_forcing(fx, 0.05, 0.0, ustar, bf)
   call run_bld(fx, CS, st, ustar, bf, BLD)
   call run_calc(fx, CS, st, ustar, bf, res, K0=K0)
@@ -1411,8 +1411,8 @@ subroutine test_smoothing(error)
 
   allocate(prev, source=B0) ; allocate(expect, source=B0)
   do s=1,2
-    call setup(fx, "kpp_smooth"//to_string(s), [character(len=60) :: 'INTERP_TYPE = "linear"', &
-        'N_SMOOTH = '//to_string(s)], CS, st, 0.01)
+    call setup(fx, "kpp_smooth"//to_string(s), ([character(len=60) :: 'INTERP_TYPE = "linear"', &
+        'N_SMOOTH = '//to_string(s)]), CS, st, 0.01)
     call run_bld(fx, CS, st, ustar, bf, B1)
     ! The stencil is applied s times, with zero weight for the points outside the domain, where the mask is zero
     prev(:,:) = B0(:,:)
@@ -1518,8 +1518,8 @@ subroutine test_vanished_layer(error)
 
   hcol = [10.0, 10.0, 0.0, 10.0, 10.0]
   do n=1,2
-    call setup(fx, "kpp_vanish"//to_string(n), [character(len=60) :: 'FIXED_OBLDEPTH = True', &
-        'FIXED_OBLDEPTH_VALUE = 25.0', 'CVMix_ZERO_H_WORK_AROUND = '//merge('0.5', '0.0', n == 2)], CS, st, 0.01)
+    call setup(fx, "kpp_vanish"//to_string(n), ([character(len=60) :: 'FIXED_OBLDEPTH = True', &
+        'FIXED_OBLDEPTH_VALUE = 25.0', 'CVMix_ZERO_H_WORK_AROUND = '//merge('0.5', '0.0', n == 2)]), CS, st, 0.01)
     i = fx%G%isc ; j = fx%G%jsc
     call uniform_forcing(fx, 0.05, -1.0e-5, ustar, bf)
     call run_bld(fx, CS, st, ustar, bf, BLD)

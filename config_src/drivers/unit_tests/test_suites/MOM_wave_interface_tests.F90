@@ -103,7 +103,7 @@ subroutine setup_waves(fx, name, lines, CS)
   character(len=*),        intent(in)  :: lines(:) !< The parameters of the test, as lines of MOM_input
   type(wave_parameters_CS), pointer    :: CS !< The wave control structure, which is allocated
 
-  call test_fixture_init(fx, name, [ character(len=80) :: 'USE_WAVES = True', lines ])
+  call test_fixture_init(fx, name, ([ character(len=80) :: 'USE_WAVES = True', lines ]))
   allocate(CS)
   call MOM_wave_interface_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, CS, fx%diag)
 end subroutine setup_waves
@@ -117,9 +117,9 @@ subroutine setup_bands(fx, name, CS, extra)
   character(len=*), optional, intent(in) :: extra(:) !< Further parameters of the test
 
   if (present(extra)) then
-    call setup_waves(fx, name, [ character(len=80) :: 'WAVE_METHOD = "SURFACE_BANDS"', &
+    call setup_waves(fx, name, ([ character(len=80) :: 'WAVE_METHOD = "SURFACE_BANDS"', &
         'SURFBAND_SOURCE = "INPUT"', 'SURFBAND_NB = 2', 'SURFBAND_WAVENUMBERS = 0.05, 0.4', &
-        'SURFBAND_STOKES_X = 0.08, 0.04', 'SURFBAND_STOKES_Y = 0.02, 0.01', extra ], CS)
+        'SURFBAND_STOKES_X = 0.08, 0.04', 'SURFBAND_STOKES_Y = 0.02, 0.01', extra ]), CS)
   else
     call setup_waves(fx, name, [ character(len=80) :: 'WAVE_METHOD = "SURFACE_BANDS"', &
         'SURFBAND_SOURCE = "INPUT"', 'SURFBAND_NB = 2', 'SURFBAND_WAVENUMBERS = 0.05, 0.4', &
@@ -1073,8 +1073,8 @@ subroutine setup_pgf(fx, name, CS, extra)
   character(len=*), optional, intent(in) :: extra !< A further parameter of the test
 
   if (present(extra)) then
-    call setup_waves(fx, name, [ character(len=80) :: 'WAVE_METHOD = "SURFACE_BANDS"', &
-        'SURFBAND_SOURCE = "INPUT"', 'SURFBAND_NB = 1', 'SURFBAND_WAVENUMBERS = 0.1', 'STOKES_PGF = True', extra ], CS)
+    call setup_waves(fx, name, ([ character(len=80) :: 'WAVE_METHOD = "SURFACE_BANDS"', &
+        'SURFBAND_SOURCE = "INPUT"', 'SURFBAND_NB = 1', 'SURFBAND_WAVENUMBERS = 0.1', 'STOKES_PGF = True', extra ]), CS)
   else
     call setup_waves(fx, name, [ character(len=80) :: 'WAVE_METHOD = "SURFACE_BANDS"', &
         'SURFBAND_SOURCE = "INPUT"', 'SURFBAND_NB = 1', 'SURFBAND_WAVENUMBERS = 0.1', 'STOKES_PGF = True' ], CS)

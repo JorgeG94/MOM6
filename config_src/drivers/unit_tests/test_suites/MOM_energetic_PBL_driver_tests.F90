@@ -329,7 +329,7 @@ subroutine test_no_forcing(error)
   type(driver_result) :: res ! The result
   integer :: i, j
 
-  call test_fixture_init(fx, "epbl_no_forcing", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4'])
+  call test_fixture_init(fx, "epbl_no_forcing", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   call uniform_2d(fx, 0.0, us) ; call uniform_2d(fx, 0.0, bf)
   call run_driver(fx, CS, tv, us, bf, res)
@@ -358,7 +358,7 @@ subroutine test_wind(error)
   real, parameter :: ustars(5) = [0.0, 0.003, 0.006, 0.012, 0.024] ! The friction velocities [m s-1]
   integer :: n, K, i0, j0
 
-  call test_fixture_init(fx, "epbl_wind", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4'])
+  call test_fixture_init(fx, "epbl_wind", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   i0 = fx%G%isc ; j0 = fx%G%jsc
   call uniform_2d(fx, 0.0, bf)
@@ -398,7 +398,7 @@ subroutine test_cooling(error)
   type(driver_result) :: calm, cool, cooler, flux_only ! The results
   integer :: i0, j0
 
-  call test_fixture_init(fx, "epbl_cooling", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4'])
+  call test_fixture_init(fx, "epbl_cooling", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   i0 = fx%G%isc ; j0 = fx%G%jsc
   call uniform_2d(fx, 0.006, us) ; call uniform_2d(fx, -1.0e-7, bf)
@@ -438,8 +438,8 @@ subroutine test_driver_vs_column(error)
   do n=1,2
     ! The second pass uses the conversion of mean kinetic energy to TKE, which makes the solver use its general
     ! iterative form and the velocity shear.
-    call test_fixture_init(fx, "epbl_vs_column"//trim(merge("_mke", "    ", n==2)), [character(len=60) :: &
-                           eos_lines, 'F_0 = 1.0e-4', merge('MKE_TO_TKE_EFFIC = 0.1', 'MKE_TO_TKE_EFFIC = 0.0', n==2)])
+    call test_fixture_init(fx, "epbl_vs_column"//trim(merge("_mke", "    ", n==2)), ([character(len=60) :: &
+                           eos_lines, 'F_0 = 1.0e-4', merge('MKE_TO_TKE_EFFIC = 0.1', 'MKE_TO_TKE_EFFIC = 0.0', n==2)]))
     call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
     call uniform_2d(fx, 0.0, us) ; call uniform_2d(fx, 0.0, bf) ; call uniform_2d(fx, 0.0, E)
     do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
@@ -475,7 +475,7 @@ subroutine test_uniform_and_get_mld(error)
   type(driver_result) :: res ! The result
   integer :: i, j, i0, j0
 
-  call test_fixture_init(fx, "epbl_uniform", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4'])
+  call test_fixture_init(fx, "epbl_uniform", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   i0 = fx%G%isc ; j0 = fx%G%jsc
   call uniform_2d(fx, 0.012, us) ; call uniform_2d(fx, 0.0, bf)
@@ -509,7 +509,7 @@ subroutine test_land(error)
   type(driver_result) :: ocean, land ! The results without and with a land point
   integer :: i, j, il, jl
 
-  call test_fixture_init(fx, "epbl_land", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4'])
+  call test_fixture_init(fx, "epbl_land", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   call uniform_2d(fx, 0.012, us) ; call uniform_2d(fx, 0.0, bf)
   call run_driver(fx, CS, tv, us, bf, ocean)
@@ -545,7 +545,7 @@ subroutine test_stress_and_shelf(error)
   real :: Kd(nz+1), MLD ! The column result [m2 s-1] and [m]
   integer :: i, j, i0, j0
 
-  call test_fixture_init(fx, "epbl_stress_shelf", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4'])
+  call test_fixture_init(fx, "epbl_stress_shelf", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   i0 = fx%G%isc ; j0 = fx%G%jsc
   call uniform_2d(fx, 0.012, us) ; call uniform_2d(fx, 0.0, bf)
@@ -594,7 +594,7 @@ subroutine test_omega_frac(error)
 
   do n=1,3
     write(line, '("ML_OMEGA_FRAC = ",f4.2)') fracs(n)
-    call test_fixture_init(fx, "epbl_omega"//char(48+n), [character(len=60) :: eos_lines, 'F_0 = 1.0e-4', line])
+    call test_fixture_init(fx, "epbl_omega"//char(48+n), ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4', line]))
     call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
     i0 = fx%G%isc ; j0 = fx%G%jsc
     call uniform_2d(fx, 0.012, us) ; call uniform_2d(fx, 0.0, bf)
@@ -626,7 +626,7 @@ subroutine test_stochastic(error)
   type(driver_result) :: base, ones, more_gen, less_gen, no_diss ! The results
   integer :: i0, j0
 
-  call test_fixture_init(fx, "epbl_stochastic", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4'])
+  call test_fixture_init(fx, "epbl_stochastic", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   i0 = fx%G%isc ; j0 = fx%G%jsc
   call uniform_2d(fx, 0.008, us) ; call uniform_2d(fx, 0.0, bf)
@@ -693,7 +693,7 @@ subroutine run_with(name, lines, res, ref_diff, ustar, E, BBL_ustar, BBL_loss, d
   real :: B_mks ! The surface buoyancy flux [m2 s-3]
   integer :: i0, j0
 
-  call test_fixture_init(fx, name, [character(len=80) :: eos_lines, 'F_0 = 1.0e-4', lines])
+  call test_fixture_init(fx, name, ([character(len=80) :: eos_lines, 'F_0 = 1.0e-4', lines]))
   dT = 0.05 ; if (present(dTdk)) dT = dTdk
   call set_up_state(fx, CS, EOS, tv, T3, S3, dT)
   i0 = fx%G%isc ; j0 = fx%G%jsc
@@ -819,8 +819,8 @@ subroutine test_mld_guess(error)
   type(driver_result) :: first, second, third ! The results of successive calls
   real :: Kd(nz+1), MLD ! The column result [m2 s-1] and [m]
 
-  call test_fixture_init(fx, "epbl_mld_guess", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4', &
-                         'MLD_ITERATION_GUESS = True'])
+  call test_fixture_init(fx, "epbl_mld_guess", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4', &
+                         'MLD_ITERATION_GUESS = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   call uniform_2d(fx, 0.012, us) ; call uniform_2d(fx, 0.0, bf) ; call uniform_2d(fx, 0.5, E)
   call run_driver(fx, CS, tv, us, bf, first, tke1=E)
@@ -948,7 +948,7 @@ subroutine test_bbl_options(error)
 
   call run_with("epbl_bo_base", ['EPBL_BBL_EFFIC = 0.2'], base, rd, 0.0, 0.0, BBL_ustar=0.005, BBL_loss=4.0e-5)
   do n=1,10
-    call run_with("epbl_bo"//char(64+n), [character(len=60) :: 'EPBL_BBL_EFFIC = 0.2', opts(n)], r, rd, 0.0, 0.0, &
+    call run_with("epbl_bo"//char(64+n), ([character(len=60) :: 'EPBL_BBL_EFFIC = 0.2', opts(n)]), r, rd, 0.0, 0.0, &
                   BBL_ustar=0.005, BBL_loss=4.0e-5)
     call check(error, kd_valid(r%Kd1) .and. (r%BBLD1 > 0.0), .true., more="valid result with "//trim(opts(n)))
     call check(error, maxval(abs(r%Kd1 - base%Kd1)) > 1.0e-6, .true., &
@@ -965,8 +965,8 @@ subroutine test_bbl_options(error)
                 BBL_ustar=0.005, BBL_loss=4.0e-5)
   call check_real_array(error, r%Kd1, base%Kd1, thr=0.0, more="debugging output does not change the result")
   do n=1,5
-    call run_with("epbl_bo_diff"//char(48+n), [character(len=60) :: 'EPBL_BBL_EFFIC = 0.2', &
-                  'EPBL_OPTIONS_DIFF = '//char(48+n)], r, rd, 0.012, 0.5, BBL_ustar=0.005, BBL_loss=4.0e-5)
+    call run_with("epbl_bo_diff"//char(48+n), ([character(len=60) :: 'EPBL_BBL_EFFIC = 0.2', &
+                  'EPBL_OPTIONS_DIFF = '//char(48+n)]), r, rd, 0.012, 0.5, BBL_ustar=0.005, BBL_loss=4.0e-5)
     call run_with("epbl_bo_diffb"//char(48+n), [character(len=60) :: 'EPBL_BBL_EFFIC = 0.2'], base, rd, 0.012, 0.5, &
                   BBL_ustar=0.005, BBL_loss=4.0e-5)
     call check_real_array(error, r%Kd1, base%Kd1, thr=0.0, more="EPBL_OPTIONS_DIFF is a diagnostic only, option " &
@@ -981,7 +981,7 @@ subroutine init_only(fx, name, lines, CS)
   character(len=*),        intent(in)  :: lines(:) !< Lines of parameters for the test
   type(energetic_PBL_CS),  intent(inout) :: CS     !< The ePBL control structure
 
-  call test_fixture_init(fx, name, [character(len=80) :: 'F_0 = 1.0e-4', lines])
+  call test_fixture_init(fx, name, ([character(len=80) :: 'F_0 = 1.0e-4', lines]))
   call energetic_PBL_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS)
 end subroutine init_only
 
@@ -1220,12 +1220,12 @@ subroutine test_init_legacy(error)
 
   do n=1,3
     write(line, '("MSTAR_MODE = ",i1)') legacy(n)
-    call init_only(fx, "epbl_init_mstar_mode"//char(48+n), [character(len=80) :: line], CS)
+    call init_only(fx, "epbl_init_mstar_mode"//char(48+n), ([character(len=80) :: line]), CS)
     call check(error, CS%mstar_scheme, schemes(n), more="archaic "//trim(line))
     call energetic_PBL_end(CS)
     call test_fixture_end(fx)
     write(line, '("LT_ENHANCE = ",i1)') legacy(n)
-    call init_only(fx, "epbl_init_lt_mode"//char(48+n), [character(len=80) :: 'EPBL_LT = True', line], CS)
+    call init_only(fx, "epbl_init_lt_mode"//char(48+n), ([character(len=80) :: 'EPBL_LT = True', line]), CS)
     call check(error, CS%LT_enhance_form, lt_forms(n), more="archaic "//trim(line))
     call energetic_PBL_end(CS)
     call test_fixture_end(fx)
@@ -1425,10 +1425,10 @@ subroutine test_eqdisc_driver(error)
   do n=1,5
     bar = index(opts(n), '|')
     if (bar > 0) then
-      call run_with("epbl_eqd_drv"//char(48+n), [character(len=80) :: opts(n)(1:bar-1), opts(n)(bar+1:)], r, rd, &
+      call run_with("epbl_eqd_drv"//char(48+n), ([character(len=80) :: opts(n)(1:bar-1), opts(n)(bar+1:)]), r, rd, &
                     0.012, 0.5, bflux=-2.0e-8)
     else
-      call run_with("epbl_eqd_drv"//char(48+n), [character(len=80) :: opts(n)], r, rd, 0.012, 0.5, bflux=-2.0e-8)
+      call run_with("epbl_eqd_drv"//char(48+n), ([character(len=80) :: opts(n)]), r, rd, 0.012, 0.5, bflux=-2.0e-8)
     endif
     call check_real(error, rd, 0.0, more="equation discovery, driver vs column solver: "//trim(opts(n)), thr=1.0e-12)
     call check(error, kd_valid(r%Kd1), .true., more="valid diffusivities: "//trim(opts(n)))

@@ -113,9 +113,9 @@ subroutine test_layer_ddiff(error)
   integer :: k, n, is, js
 
   do n=1,3
-    call begin(fx, c, "dia_lddiff"//char(48+n), lay_params([character(len=60) :: 'KD = 1.0e-5', 'KD_MIN = 1.0e-5', &
+    call begin(fx, c, "dia_lddiff"//char(48+n), lay_params(([character(len=60) :: 'KD = 1.0e-5', 'KD_MIN = 1.0e-5', &
                'DOUBLE_DIFFUSION = '//merge('False', 'True ', n == 2), &
-               'MIX_BOUNDARY_TRACERS = '//merge('False', 'True ', n == 3)]), ALE=.false.)
+               'MIX_BOUNDARY_TRACERS = '//merge('False', 'True ', n == 3)])), ALE=.false.)
     call layer_state(fx, c, 0)
     is = fx%G%isc ; js = fx%G%jsc
     do k=1,5

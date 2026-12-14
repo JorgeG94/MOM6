@@ -99,8 +99,8 @@ subroutine setup(fx, st, name, nzd, scale_h, lines)
   character(len=*),        intent(in)    :: lines(:) !< Additional parameter lines
   integer :: k ! A layer index
 
-  call test_fixture_init(fx, name, [ character(len=80) :: 'ODA_INCUPD = True', 'DT = 600.0', 'DT_THERM = 600.0', &
-                         'ODA_REMAPPING_SCHEME = "PCM"', lines ])
+  call test_fixture_init(fx, name, ([ character(len=80) :: 'ODA_INCUPD = True', 'DT = 600.0', 'DT_THERM = 600.0', &
+                         'ODA_REMAPPING_SCHEME = "PCM"', lines ]))
   call restart_init(fx%PF, st%restart_CS)
   associate (G => fx%G, GV => fx%GV, US => fx%US)
     st%nzd = nzd
@@ -437,8 +437,8 @@ subroutine test_ncount(error)
 
   do q=1,2
     reset_line = merge('ODA_INCUPD_RESET_NCOUNT = True ', 'ODA_INCUPD_RESET_NCOUNT = False', q==2)
-    call setup(fx, st, "oda_ncount", 1, 1.0, [ character(len=80) :: 'ODA_INCUPD_NHOURS = 1.0', &
-                                              'ODA_INCUPD_UV = False', reset_line ])
+    call setup(fx, st, "oda_ncount", 1, 1.0, ([ character(len=80) :: 'ODA_INCUPD_NHOURS = 1.0', &
+                                              'ODA_INCUPD_UV = False', reset_line ]))
     nk = fx%GV%ke
     call set_increments(fx, st, [5.0], [0.0])
     dt = dt_s * fx%US%s_to_T

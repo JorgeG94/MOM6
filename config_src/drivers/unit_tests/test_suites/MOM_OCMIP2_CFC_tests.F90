@@ -65,7 +65,7 @@ subroutine test_OCMIP2(error)
   call pkg_end(p)
 
   ! With no file the tracers start at zero, and a point on land has the land value
-  call pkg_setup(p, "pkg_OCMIP2_zero", [character(len=60) :: 'USE_OCMIP2_CFC = True', coef, coef2])
+  call pkg_setup(p, "pkg_OCMIP2_zero", ([character(len=60) :: 'USE_OCMIP2_CFC = True', coef, coef2]))
   call check(error, p%tr_Reg%ntr, 2, more="two OCMIP2 CFC tracers are registered")
   i0 = p%fx%G%isc ; j0 = p%fx%G%jsc
   tr = pkg_get(p, "CFC11")
@@ -85,8 +85,8 @@ subroutine test_OCMIP2(error)
   call pkg_end(p)
 
   ! With a file the tracers are read from the layers of the file
-  call pkg_setup(p, "pkg_OCMIP2_file", [character(len=60) :: 'USE_OCMIP2_CFC = True', 'CFC_IC_FILE = "ocmip2_ic.nc"', &
-                 coef, coef2])
+  call pkg_setup(p, "pkg_OCMIP2_file", ([character(len=60) :: 'USE_OCMIP2_CFC = True', 'CFC_IC_FILE = "ocmip2_ic.nc"', &
+                 coef, coef2]))
   call check_ic(error, p, "CFC11", 1)
   call check_ic(error, p, "CFC12", 2)
 
@@ -158,8 +158,8 @@ subroutine test_OCMIP2(error)
   zdata(:,:,:,1) = 0.5 ; zdata(:,:,:,2) = 0.75
   call write_lonlatz_file("ocmip2_zic.nc", [50., 150., 250., 350.], [-100., 0., 100.], [0., 500., 1000., 1500.], &
                           [character(len=8) :: "CFC11", "CFC12"], zdata, -1.0e34)
-  call pkg_setup(p, "pkg_OCMIP2_zfile", [character(len=60) :: 'USE_OCMIP2_CFC = True', &
-                 'CFC_IC_FILE = "ocmip2_zic.nc"', 'CFC_IC_FILE_IS_Z = True', coef, coef2])
+  call pkg_setup(p, "pkg_OCMIP2_zfile", ([character(len=60) :: 'USE_OCMIP2_CFC = True', &
+                 'CFC_IC_FILE = "ocmip2_zic.nc"', 'CFC_IC_FILE_IS_Z = True', coef, coef2]))
   expected(:,:,:) = 0.5
   call pkg_check(error, p, pkg_get(p, "CFC11"), expected, more="CFC11 is read from a file in depth space", thr=1.0e-12)
   expected(:,:,:) = 0.75

@@ -137,7 +137,7 @@ subroutine make_state(fx, name, lines, st, T, S, h_m, u)
   ! Local variables
   integer :: k, isd, ied, jsd, jed
 
-  call test_fixture_init(fx, name, [character(len=80) :: 'EQN_OF_STATE = "LINEAR"', lines])
+  call test_fixture_init(fx, name, ([character(len=80) :: 'EQN_OF_STATE = "LINEAR"', lines]))
   call EOS_init(fx%PF, st%EOS, fx%US)
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed
   if (allocated(st%T3)) deallocate(st%T3, st%S3, st%h3, st%u3, st%v3)
@@ -421,8 +421,8 @@ subroutine test_shear_smoothing(error)
   call CVMix_shear_end(CS)
   call test_fixture_end(fx)
   do n=1,3
-    call run_shear(fx, "shear_smooth", [character(len=80) :: 'USE_LMD94 = True', &
-                   'N_SMOOTH_RI = '//to_string(n)], CS, st, 0.3, kd1, kv1)
+    call run_shear(fx, "shear_smooth", ([character(len=80) :: 'USE_LMD94 = True', &
+                   'N_SMOOTH_RI = '//to_string(n)]), CS, st, 0.3, kd1, kv1)
     call check_real_array(error, kd1(i,j,:), kd0(i,j,:), more="smoothing a uniform Richardson number, diffusivity", &
                           thr=1.0e-9 * 5.0e-3)
     call check_real_array(error, kv1(i,j,:), kv0(i,j,:), more="smoothing a uniform Richardson number, viscosity", &
@@ -826,8 +826,8 @@ subroutine test_ddiff_diffusive(error)
   do m=1,2 ; do n=1,size(case_dT)
     dT = case_dT(n) ; dS = case_dS(n)
     T(:) = [(20.0 - dT * real(k-1), k=1,nz)] ; S(:) = [(35.0 - dS * real(k-1), k=1,nz)]
-    call make_state(fx, "ddiff_diffusive", [character(len=80) :: 'USE_CVMIX_DDIFF = True', 'CVMIX_DDIFF%', &
-                    'DIFF_CONV_TYPE = "'//trim(conv_type(m))//'"', '%CVMIX_DDIFF'], st, T, S)
+    call make_state(fx, "ddiff_diffusive", ([character(len=80) :: 'USE_CVMIX_DDIFF = True', 'CVMIX_DDIFF%', &
+                    'DIFF_CONV_TYPE = "'//trim(conv_type(m))//'"', '%CVMIX_DDIFF']), st, T, S)
     call check(error, CVMix_ddiff_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS), .true., &
                more="double diffusion is used")
     call run_ddiff(fx, CS, st, kdt, kds, rrho, 0.0)

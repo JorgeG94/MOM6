@@ -125,8 +125,8 @@ subroutine test_gprime(error)
   real :: g, gint, rho0 ! The gravitational acceleration, the reduced gravity and the reference density [m s-2, kg m-3]
   integer :: k
 
-  call test_fixture_init(fx, "coord_gprime", [character(len=60) :: eos_params, 'COORD_CONFIG = "gprime"', &
-                         'GFS = 8.5', 'GINT = 0.02', 'LIGHTEST_DENSITY = 1020.0'])
+  call test_fixture_init(fx, "coord_gprime", ([character(len=60) :: eos_params, 'COORD_CONFIG = "gprime"', &
+                         'GFS = 8.5', 'GINT = 0.02', 'LIGHTEST_DENSITY = 1020.0']))
   call save_shared_grid(fx, copy)
   call init_coord(fx, EOS)
   g = fx%GV%g_Earth * (fx%US%L_T_to_m_s**2 * fx%US%m_to_Z) ; gint = 0.02 ; rho0 = fx%GV%Rho0 * fx%US%R_to_kg_m3
@@ -159,8 +159,8 @@ subroutine test_layer_ref(error)
   real :: rlay(5) ! The expected layer densities [kg m-3]
   integer :: k
 
-  call test_fixture_init(fx, "coord_layer_ref", [character(len=60) :: eos_params, 'COORD_CONFIG = "layer_ref"', &
-                         'GFS = 7.5', 'LIGHTEST_DENSITY = 1021.0', 'DENSITY_RANGE = 3.0'])
+  call test_fixture_init(fx, "coord_layer_ref", ([character(len=60) :: eos_params, 'COORD_CONFIG = "layer_ref"', &
+                         'GFS = 7.5', 'LIGHTEST_DENSITY = 1021.0', 'DENSITY_RANGE = 3.0']))
   call save_shared_grid(fx, copy)
   call init_coord(fx, EOS)
   do k=1,5 ; rlay(k) = 1021.0 + 3.0 * real(k-1) / 4.0 ; enddo
@@ -179,8 +179,8 @@ subroutine test_linear(error)
   real :: rlay(5) ! The expected layer densities [kg m-3]
   integer :: k
 
-  call test_fixture_init(fx, "coord_linear", [character(len=60) :: eos_params, 'COORD_CONFIG = "linear"', &
-                         'GFS = 6.5', 'LIGHTEST_DENSITY = 1022.0', 'DENSITY_RANGE = 5.0'])
+  call test_fixture_init(fx, "coord_linear", ([character(len=60) :: eos_params, 'COORD_CONFIG = "linear"', &
+                         'GFS = 6.5', 'LIGHTEST_DENSITY = 1022.0', 'DENSITY_RANGE = 5.0']))
   call save_shared_grid(fx, copy)
   call init_coord(fx, EOS)
   do k=1,5 ; rlay(k) = 1022.0 + 5.0 * (real(k) - 0.5) / 5.0 ; enddo
@@ -201,8 +201,8 @@ subroutine test_ts_ref(error)
   real :: g, gint, rho0 ! The gravitational acceleration, the reduced gravity and the reference density [m s-2, kg m-3]
   integer :: k
 
-  call test_fixture_init(fx, "coord_ts_ref", [character(len=60) :: eos_params, 'COORD_CONFIG = "ts_ref"', &
-                         'T_REF = 12.0', 'S_REF = 34.0', 'GINT = 0.015'])
+  call test_fixture_init(fx, "coord_ts_ref", ([character(len=60) :: eos_params, 'COORD_CONFIG = "ts_ref"', &
+                         'T_REF = 12.0', 'S_REF = 34.0', 'GINT = 0.015']))
   call save_shared_grid(fx, copy)
   call init_coord(fx, EOS)
   g = fx%GV%g_Earth * (fx%US%L_T_to_m_s**2 * fx%US%m_to_Z) ; gint = 0.015 ; rho0 = fx%GV%Rho0 * fx%US%R_to_kg_m3
@@ -234,9 +234,9 @@ subroutine test_ts_range(error)
   integer :: k, nkml, k_light
 
   do nkml=0,2,2
-    call test_fixture_init(fx, "coord_ts_range", [character(len=60) :: eos_params, 'COORD_CONFIG = "ts_range"', &
+    call test_fixture_init(fx, "coord_ts_range", ([character(len=60) :: eos_params, 'COORD_CONFIG = "ts_range"', &
                            'TS_RANGE_T_LIGHT = 22.0', 'TS_RANGE_T_DENSE = 2.0', 'TS_RANGE_S_LIGHT = 34.0', &
-                           'TS_RANGE_S_DENSE = 35.0', 'TS_RANGE_RESOLN_RATIO = 2.0', 'GFS = 9.0'])
+                           'TS_RANGE_S_DENSE = 35.0', 'TS_RANGE_RESOLN_RATIO = 2.0', 'GFS = 9.0']))
     call save_shared_grid(fx, copy)
     fx%GV%nk_rho_varies = nkml
     k_light = nkml + 1
@@ -270,8 +270,8 @@ subroutine test_ts_profile(error)
   call remove_files(["coord_ts_profile.nc"])
   prof(:,1) = [20.0, 15.0, 10.0, 6.0, 3.0] ; prof(:,2) = [34.2, 34.4, 34.7, 34.9, 35.0]
   call write_profile_file("coord_ts_profile.nc", [1.0, 2.0, 3.0, 4.0, 5.0], [character(len=8) :: "PTEMP", "SALT"], prof)
-  call test_fixture_init(fx, "coord_ts_profile", [character(len=60) :: eos_params, 'COORD_CONFIG = "ts_profile"', &
-                         'COORD_FILE = "coord_ts_profile.nc"', 'GFS = 9.5'])
+  call test_fixture_init(fx, "coord_ts_profile", ([character(len=60) :: eos_params, 'COORD_CONFIG = "ts_profile"', &
+                         'COORD_FILE = "coord_ts_profile.nc"', 'GFS = 9.5']))
   call save_shared_grid(fx, copy)
   call init_coord(fx, EOS)
   do k=1,5 ; rlay(k) = (1000.0 - 0.2*prof(k,1)) + 0.8*prof(k,2) ; enddo
@@ -293,8 +293,8 @@ subroutine test_file(error)
   call remove_files(["coord_density.nc"])
   dens(:,1) = [1023.0, 1024.5, 1025.5, 1026.0, 1027.2] ; rlay = dens(:,1)
   call write_profile_file("coord_density.nc", [1.0, 2.0, 3.0, 4.0, 5.0], [character(len=8) :: "Layer"], dens)
-  call test_fixture_init(fx, "coord_file", [character(len=60) :: eos_params, 'COORD_CONFIG = "file"', &
-                         'COORD_FILE = "coord_density.nc"', 'GFS = 9.25'])
+  call test_fixture_init(fx, "coord_file", ([character(len=60) :: eos_params, 'COORD_CONFIG = "file"', &
+                         'COORD_FILE = "coord_density.nc"', 'GFS = 9.25']))
   call save_shared_grid(fx, copy)
   call init_coord(fx, EOS)
   call check_coord(error, fx, rlay, 9.25, "file")
@@ -316,8 +316,8 @@ subroutine test_BFB(error)
   real :: g ! The gravitational acceleration [m s-2]
   integer :: k
 
-  call test_fixture_init(fx, "coord_BFB", [character(len=60) :: eos_params, 'COORD_CONFIG = "BFB"', &
-                         'SST_S = 18.0', 'T_BOT = 4.0', 'S_REF = 35.0'])
+  call test_fixture_init(fx, "coord_BFB", ([character(len=60) :: eos_params, 'COORD_CONFIG = "BFB"', &
+                         'SST_S = 18.0', 'T_BOT = 4.0', 'S_REF = 35.0']))
   call save_shared_grid(fx, copy)
   call init_coord(fx, EOS)
   g = fx%GV%g_Earth * (fx%US%L_T_to_m_s**2 * fx%US%m_to_Z)
@@ -336,7 +336,7 @@ subroutine test_none(error)
   type(EOS_type), target :: EOS ! The equation of state
   integer :: k
 
-  call test_fixture_init(fx, "coord_none", [character(len=60) :: eos_params, 'COORD_CONFIG = "ALE"'])
+  call test_fixture_init(fx, "coord_none", ([character(len=60) :: eos_params, 'COORD_CONFIG = "ALE"']))
   call save_shared_grid(fx, copy)
   call init_coord(fx, EOS)
   do k=1,5

@@ -62,7 +62,7 @@ subroutine write_coefs(fx, with_tensor)
     vars(n) = var_desc(trim(names(n)), "m s-1", "A drag coefficient for the unit tests", &
                        hor_grid=merge('u', 'v', (mod(n,2) == 1)), z_grid='1', t_grid='1')
   enddo
-  call remove_files([character(len=40) :: drag_file])
+  call remove_files(([character(len=40) :: drag_file]))
   call create_MOM_file(io, drag_file, vars, nv, fields, SINGLE_FILE, G=fx%G, GV=fx%GV)
   do n=1,nv
     if (mod(n-1,4) < 2) then
@@ -186,7 +186,7 @@ subroutine test_diagonal(error)
   call wave_drag_init(fx%PF, drag_file, fx%G, fx%GV, fx%US, CS)
   call drag_checks(error, fx, CS, 0.0, .false., "diagonal")
   call test_fixture_end(fx)
-  call remove_files([character(len=40) :: drag_file])
+  call remove_files(([character(len=40) :: drag_file]))
 end subroutine test_diagonal
 
 !> The off-diagonal terms add to the drag of a filter that has them, and a second filter has none.
@@ -202,7 +202,7 @@ subroutine test_tensor(error)
   call wave_drag_init(fx%PF, drag_file, fx%G, fx%GV, fx%US, CS)
   call drag_checks(error, fx, CS, 2.0, .true., "tensor")
   call test_fixture_end(fx)
-  call remove_files([character(len=40) :: drag_file])
+  call remove_files(([character(len=40) :: drag_file]))
 end subroutine test_tensor
 
 !> With no file of coefficients, the drag is zero.

@@ -148,7 +148,7 @@ subroutine test_diffusion(error)
     opt = 'TRACER_TRIDIAG = False'
     if (mode == 2) opt = 'TRACER_TRIDIAG = True'
     if (mode == 3) opt = 'MIX_BOUNDARY_TRACERS = False'
-    call begin(fx, c, "dia_lay_diff", lay_params([character(len=60) :: 'KD = 1.0e-3', 'KD_MIN = 1.0e-3', opt]), &
+    call begin(fx, c, "dia_lay_diff", lay_params(([character(len=60) :: 'KD = 1.0e-3', 'KD_MIN = 1.0e-3', opt])), &
                ALE=.false.)
     call lean_fluxes(fx, c)
     call set_layered_state(fx, c, 0)
@@ -275,8 +275,8 @@ subroutine test_bml_first(error)
     opt = 'ML_MIX_FIRST = 1.0'
     if (mode == 2) opt = 'ML_MIX_FIRST = 0.5'
     if (mode == 3) opt = 'MASSLESS_MATCH_TARGETS = False'
-    call begin(fx, c, "dia_lay_bml_first", lay_params([character(len=60) :: 'KD = 1.0e-4', 'KD_MIN = 1.0e-4', &
-               'BULK_RI_ML = 0.05', opt]), ALE=.false., nkml=1, nkbl=2)
+    call begin(fx, c, "dia_lay_bml_first", lay_params(([character(len=60) :: 'KD = 1.0e-4', 'KD_MIN = 1.0e-4', &
+               'BULK_RI_ML = 0.05', opt])), ALE=.false., nkml=1, nkbl=2)
     call set_layered_state(fx, c, 3)
     is = fx%G%isc ; js = fx%G%jsc
     c%fluxes%ustar(:,:) = 0.01 * (fx%US%m_to_Z * fx%US%T_to_s)

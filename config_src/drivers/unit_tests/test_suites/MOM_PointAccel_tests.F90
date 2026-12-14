@@ -254,7 +254,7 @@ subroutine test_u_full(error)
   character(len=*), parameter :: fname = "pointaccel_u.txt" ! The output file
 
   call remove_file(fname)
-  call test_fixture_init(fx, "pointaccel_u", [character(len=60) :: 'U_TRUNC_FILE = '//fname])
+  call test_fixture_init(fx, "pointaccel_u", ([character(len=60) :: 'U_TRUNC_FILE = '//fname]))
   call set_calendar_type(NOLEAP) ! The reports contain the date
   call fill_state(fx, st)
   call point_to_state(st, MIS, ADp, CDp, with_prev=.true., all_terms=.true.)
@@ -375,7 +375,7 @@ subroutine test_v_full(error)
   character(len=*), parameter :: fname = "pointaccel_v.txt" ! The output file
 
   call remove_file(fname)
-  call test_fixture_init(fx, "pointaccel_v", [character(len=60) :: 'V_TRUNC_FILE = '//fname])
+  call test_fixture_init(fx, "pointaccel_v", ([character(len=60) :: 'V_TRUNC_FILE = '//fname]))
   call set_calendar_type(NOLEAP) ! The reports contain the date
   call fill_state(fx, st)
   call point_to_state(st, MIS, ADp, CDp, with_prev=.true., all_terms=.true.)
@@ -485,8 +485,8 @@ subroutine test_minimal(error)
 
   call remove_file(fu) ; call remove_file(fv) ; call remove_file(fu2)
   call set_calendar_type(NOLEAP) ! The reports contain the date
-  call test_fixture_init(fx, "pointaccel_min", [character(len=60) :: 'U_TRUNC_FILE = '//fu, &
-                         'V_TRUNC_FILE = '//fv, 'DEBUG_FULL_COLUMN = True'])
+  call test_fixture_init(fx, "pointaccel_min", ([character(len=60) :: 'U_TRUNC_FILE = '//fu, &
+                         'V_TRUNC_FILE = '//fv, 'DEBUG_FULL_COLUMN = True']))
   call fill_state(fx, st)
   call point_to_state(st, MIS, ADp, CDp, with_prev=.false., all_terms=.false.)
   nullify(MIS%u_av) ; nullify(MIS%v_av)
@@ -524,7 +524,7 @@ subroutine test_minimal(error)
 
   ! If no velocity reaches the threshold, the range of layers is not set, and that is noted.  The default is to
   ! list the layers with mass, which is all layers 1, 2, 4 and 5.
-  call test_fixture_init(fx, "pointaccel_min2", [character(len=60) :: 'U_TRUNC_FILE = '//fu2])
+  call test_fixture_init(fx, "pointaccel_min2", ([character(len=60) :: 'U_TRUNC_FILE = '//fu2]))
   nullify(CS)
   call PointAccel_init(MIS, fx%Time, fx%G, fx%PF, fx%diag, dirs, CS)
   call write_u_accel(fx%G%isc, fx%G%jsc+1, st%u, st%h, ADp, CDp, dt, fx%G, fx%GV, fx%US, CS, 100.0*vel_rpt)
@@ -553,8 +553,8 @@ subroutine test_limits(error)
   character(len=*), parameter :: fu = "pointaccel_lim_u.txt" ! The output file
 
   call remove_file(fu)
-  call test_fixture_init(fx, "pointaccel_lim", [character(len=60) :: 'U_TRUNC_FILE = '//fu, &
-                         'MAX_TRUNC_FILE_SIZE_PER_PE = 2'])
+  call test_fixture_init(fx, "pointaccel_lim", ([character(len=60) :: 'U_TRUNC_FILE = '//fu, &
+                         'MAX_TRUNC_FILE_SIZE_PER_PE = 2']))
   call set_calendar_type(NOLEAP) ! The reports contain the date
   call fill_state(fx, st)
   call point_to_state(st, MIS, ADp, CDp, with_prev=.true., all_terms=.false.)

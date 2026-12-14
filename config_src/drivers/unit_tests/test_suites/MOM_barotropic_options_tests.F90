@@ -139,8 +139,8 @@ subroutine test_wind_stress(error)
 
   do mode=1,2
     nl = 'BT_NONLIN_STRESS = False' ; if (mode == 2) nl = 'BT_NONLIN_STRESS = True'
-    call setup_uniform(fx, st, "bt_wind_stress", [character(len=60) :: nl, 'BT_PROJECT_VELOCITY = True', &
-                       'BEBT = 0.2'], 0.0)
+    call setup_uniform(fx, st, "bt_wind_stress", ([character(len=60) :: nl, 'BT_PROJECT_VELOCITY = True', &
+                       'BEBT = 0.2']), 0.0)
     is = fx%G%isc ; js = fx%G%jsc
     call set_eta(fx, st, 3)
     st%forces%taux(:,:) = 0.1 * fx%US%Pa_to_RLZ_T2
@@ -176,9 +176,9 @@ subroutine test_corr_bound(error)
 
   do mode=1,2
     integ = 'INTEGRAL_BT_CONTINUITY = False' ; if (mode == 2) integ = 'INTEGRAL_BT_CONTINUITY = True'
-    call init_bt(fx, st, "bt_corr_bound", [character(len=60) :: 'USE_BT_CONT_TYPE = True', &
+    call init_bt(fx, st, "bt_corr_bound", ([character(len=60) :: 'USE_BT_CONT_TYPE = True', &
                  'BT_THICK_SCHEME = FROM_BT_CONT', integ, 'BOUND_BT_CORRECTION = True', &
-                 'BT_CONT_CORR_BOUNDS = True', 'MAXCFL_BT_CONT = 1.0e-4', 'DT_BT_FILTER = 0.0', 'DTBT = 300.0'])
+                 'BT_CONT_CORR_BOUNDS = True', 'MAXCFL_BT_CONT = 1.0e-4', 'DT_BT_FILTER = 0.0', 'DTBT = 300.0']))
     call start_bt(fx, st)
     is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
     call fill_BT_cont(fx, st, .false.)
@@ -247,14 +247,14 @@ subroutine test_obc_variants(error)
 
   opts = [character(len=60) :: 'OBC_PROJECTION_BUG = False', 'LINEARIZED_BT_CORIOLIS = False', &
           'NONLIN_BT_COR_INDEX_BUG = False', 'BT_PROJECT_VELOCITY = False']
-  call obc_specified(error, "bt_obc_pv_u", 1, [character(len=60) :: 'USE_BT_CONT_TYPE = False', &
-                     'BT_THICK_SCHEME = ARITHMETIC', opts], 0)
-  call obc_specified(error, "bt_obc_pv_v", 2, [character(len=60) :: 'USE_BT_CONT_TYPE = False', &
-                     'BT_THICK_SCHEME = ARITHMETIC', opts], 0)
-  call obc_rest(error, "bt_obc_pv_flather_u", 3, [character(len=60) :: 'USE_BT_CONT_TYPE = False', &
-                'BT_THICK_SCHEME = ARITHMETIC', 'DTBT = 300.0', opts], 0)
-  call obc_rest(error, "bt_obc_pv_flather_v", 4, [character(len=60) :: 'USE_BT_CONT_TYPE = False', &
-                'BT_THICK_SCHEME = ARITHMETIC', 'DTBT = 300.0', opts], 0)
+  call obc_specified(error, "bt_obc_pv_u", 1, ([character(len=60) :: 'USE_BT_CONT_TYPE = False', &
+                     'BT_THICK_SCHEME = ARITHMETIC', opts]), 0)
+  call obc_specified(error, "bt_obc_pv_v", 2, ([character(len=60) :: 'USE_BT_CONT_TYPE = False', &
+                     'BT_THICK_SCHEME = ARITHMETIC', opts]), 0)
+  call obc_rest(error, "bt_obc_pv_flather_u", 3, ([character(len=60) :: 'USE_BT_CONT_TYPE = False', &
+                'BT_THICK_SCHEME = ARITHMETIC', 'DTBT = 300.0', opts]), 0)
+  call obc_rest(error, "bt_obc_pv_flather_v", 4, ([character(len=60) :: 'USE_BT_CONT_TYPE = False', &
+                'BT_THICK_SCHEME = ARITHMETIC', 'DTBT = 300.0', opts]), 0)
   call obc_rest(error, "bt_obc_flather_v_cont", 4, [character(len=60) :: 'USE_BT_CONT_TYPE = True', &
                 'BT_THICK_SCHEME = FROM_BT_CONT', 'DTBT = 300.0'], 1)
   call obc_rest(error, "bt_obc_flather_u_int", 3, [character(len=60) :: 'USE_BT_CONT_TYPE = True', &

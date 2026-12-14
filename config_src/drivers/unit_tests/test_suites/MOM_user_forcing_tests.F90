@@ -340,9 +340,9 @@ subroutine test_hurricane_drag(error)
       lines = [character(len=60) :: 'IDL_HURR_TRAN_SPEED = 0.0', 'IDL_HURR_RAD_MAX_WIND = 10000.0', &
                'IDL_HURR_RAD_EDGE = 3.0', 'IDL_HURR_RAD_AMBIENT = 5.0', 'IDL_HURR_TAU_CURR_REL = True']
       if (m == 2) lines(5) = 'IDL_HURR_TAU_CURR_REL = False'
-      call test_fixture_init(fx, "user_forcing_hurr_drag", [character(len=60) :: lines, &
+      call test_fixture_init(fx, "user_forcing_hurr_drag", ([character(len=60) :: lines, &
                              merge('IDL_HURR_CD_CONTINUOUS = True ', 'IDL_HURR_CD_CONTINUOUS = False', m == 3), &
-                             merge('IDL_HURR_ANSWER_DATE = 20180101', 'IDL_HURR_ANSWER_DATE = 20240501', m == 4)])
+                             merge('IDL_HURR_ANSWER_DATE = 20180101', 'IDL_HURR_ANSWER_DATE = 20240501', m == 4)]))
       call set_currents(fx%G, sfc, speeds(n)*fx%US%m_s_to_L_T, 0.0)
       call run_hurricane(fx, sfc, forces, CS, 0)
       to_pa = fx%US%RLZ_T2_to_Pa
@@ -395,10 +395,10 @@ subroutine test_hurricane_dates(error)
       case (2) ; date_line = 'IDL_HURR_ANSWER_DATE = 20230101'
       case default ; date_line = 'IDL_HURR_ANSWER_DATE = 20240501'
     end select
-    call test_fixture_init(fx, "user_forcing_hurr_dates", [character(len=60) :: date_line, &
+    call test_fixture_init(fx, "user_forcing_hurr_dates", ([character(len=60) :: date_line, &
                            'IDL_HURR_CD_WINDY_SPEED = 11.0', 'IDL_HURR_RAD_EDGE = 2.0', 'IDL_HURR_RAD_AMBIENT = 4.0', &
                            'IDL_HURR_TRAN_SPEED = 8.0', 'IDL_HURR_TRAN_DIR = 45.0', 'IDL_HURR_X0 = 20000.0', &
-                           'IDL_HURR_Y0 = -30000.0'])
+                           'IDL_HURR_Y0 = -30000.0']))
     allocate(f_old, source=fx%G%CoriolisBu)
     fx%G%CoriolisBu(:,:) = 0.8e-4 * fx%US%T_to_s
     call set_currents(fx%G, sfc, 0.0, 0.0)
@@ -613,10 +613,10 @@ subroutine test_dumbbell_forcing(error)
   integer :: i, j, n, nd
 
   do n=1,2
-    call test_fixture_init(fx, "user_forcing_dumbbell", [character(len=60) :: 'RESTOREBUOY = True', &
+    call test_fixture_init(fx, "user_forcing_dumbbell", ([character(len=60) :: 'RESTOREBUOY = True', &
                            'FLUXCONST = 0.5', 'INITIAL_SSS = 34.0', 'INITIAL_S_RANGE = 2.0', &
                            'DUMBBELL_SLP_AMP = 5000.0', &
-                           merge('DUMBBELL_ROTATION = True ', 'DUMBBELL_ROTATION = False', n == 2)])
+                           merge('DUMBBELL_ROTATION = True ', 'DUMBBELL_ROTATION = False', n == 2)]))
     CS => NULL()
     allocate(sfc%SSS(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=34.0*fx%US%ppt_to_S)
     call dumbbell_surface_forcing_init(fx%Time, fx%G, fx%US, fx%PF, fx%diag, CS)

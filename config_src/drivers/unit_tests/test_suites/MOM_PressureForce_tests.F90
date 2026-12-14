@@ -329,7 +329,7 @@ subroutine test_rest(error)
 
   do n=1,2 ; do m=0,1
     label = merge("finite volume", "Montgomery   ", n==1)
-    call init_pf(fx, st, "pf_rest", [ character(len=60) :: pgf_lines(n==1), eos_lines ])
+    call init_pf(fx, st, "pf_rest", ([ character(len=60) :: pgf_lines(n==1), eos_lines ]))
     if (m == 1) call set_eos_state(fx, st, 0.0, 0.0)
     call run_pf(fx, st)
     call check_real(error, err_u(fx, st, uniform_expect(fx, [0.0, 0.0, 0.0, 0.0, 0.0]), 1.0e-4), 0.0, thr=1.0e-10, &
@@ -351,7 +351,7 @@ subroutine test_tilt(error)
   integer :: n, m, i, k
 
   do n=1,2 ; do m=0,1
-    call init_pf(fx, st, "pf_tilt", [ character(len=60) :: pgf_lines(n==1), eos_lines ])
+    call init_pf(fx, st, "pf_tilt", ([ character(len=60) :: pgf_lines(n==1), eos_lines ]))
     if (m == 1) call set_eos_state(fx, st, 0.0, 0.0)
     do i=fx%G%isd,fx%G%ied
       st%h(i,:,1) = st%h(i,:,1) * (1.0 + dh_frac*real(i - fx%G%isc))
@@ -385,7 +385,7 @@ subroutine test_p_atm(error)
   integer :: n, m, i, k
 
   do n=1,2 ; do m=0,1
-    call init_pf(fx, st, "pf_patm", [ character(len=60) :: pgf_lines(n==1), eos_lines ])
+    call init_pf(fx, st, "pf_patm", ([ character(len=60) :: pgf_lines(n==1), eos_lines ]))
     ! The Montgomery potential form of the Boussinesq equations reads RHO_0 with the scale factor
     ! US%R_to_kg_m3 where US%kg_m3_to_R is needed (MOM_PressureForce_Montgomery.F90, in
     ! PressureForce_Mont_init), so its atmospheric pressure term is wrong with dimensional rescaling of density.
@@ -451,7 +451,7 @@ subroutine test_density_gradient(error)
   integer :: n
 
   do n=1,2
-    call init_pf(fx, st, "pf_density", [ character(len=60) :: pgf_lines(n==1), eos_lines ])
+    call init_pf(fx, st, "pf_density", ([ character(len=60) :: pgf_lines(n==1), eos_lines ]))
     call set_eos_state(fx, st, dS_dcell, 0.0)
     expect = density_expect(fx)
     call run_pf(fx, st)
@@ -474,7 +474,7 @@ subroutine test_options(error)
   integer :: n
 
   do n=1,n_opt
-    call init_pf(fx, st, "pf_options", [ character(len=60) :: opt_lines(n), eos_lines ])
+    call init_pf(fx, st, "pf_options", ([ character(len=60) :: opt_lines(n), eos_lines ]))
     call set_eos_state(fx, st, dS_dcell, 0.0)
     expect = density_expect(fx)
     call run_pf(fx, st)
@@ -497,7 +497,7 @@ subroutine test_options_tilt(error)
   integer :: n, i
 
   do n=1,n_opt
-    call init_pf(fx, st, "pf_options_tilt", [ character(len=60) :: opt_lines(n), eos_lines ])
+    call init_pf(fx, st, "pf_options_tilt", ([ character(len=60) :: opt_lines(n), eos_lines ]))
     call set_eos_state(fx, st, dS_dcell, 0.0)
     allocate(st%p_atm(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed))
     ! The atmospheric pressure is chosen to be like that of a floating ice shelf, for which the corrections act.
@@ -538,10 +538,10 @@ subroutine test_rho_ref(error)
   ! reference density, and the third recovers the bug.  The state has a tilted top layer and a density gradient.
   do n=1,3
     select case (n)
-      case (1) ; call init_pf(fx, st, "pf_rhoref", [ character(len=60) :: eos_lines ])
-      case (2) ; call init_pf(fx, st, "pf_rhoref_1000", [ character(len=60) :: eos_lines, 'RHO_PGF_REF = 1000.0' ])
-      case (3) ; call init_pf(fx, st, "pf_rhoref_bug", [ character(len=60) :: eos_lines, 'RHO_PGF_REF = 1000.0', &
-                                                         'RHO_PGF_REF_BUG = True' ])
+      case (1) ; call init_pf(fx, st, "pf_rhoref", ([ character(len=60) :: eos_lines ]))
+      case (2) ; call init_pf(fx, st, "pf_rhoref_1000", ([ character(len=60) :: eos_lines, 'RHO_PGF_REF = 1000.0' ]))
+      case (3) ; call init_pf(fx, st, "pf_rhoref_bug", ([ character(len=60) :: eos_lines, 'RHO_PGF_REF = 1000.0', &
+                                                         'RHO_PGF_REF_BUG = True' ]))
     end select
     call set_eos_state(fx, st, dS_dcell, 0.0)
     do i=fx%G%isd,fx%G%ied
@@ -577,7 +577,7 @@ subroutine test_reduced_gravity(error)
 
   gfs = 0.5
   do n=1,2
-    call init_pf(fx, st, "pf_gfs", [ character(len=60) :: 'DEBUG = False', pgf_lines(n==1) ], gfs=gfs)
+    call init_pf(fx, st, "pf_gfs", ([ character(len=60) :: 'DEBUG = False', pgf_lines(n==1) ]), gfs=gfs)
     do i=fx%G%isd,fx%G%ied
       st%h(i,:,1) = st%h(i,:,1) * (1.0 + dh_frac*real(i - fx%G%isc))
     enddo
@@ -615,7 +615,7 @@ subroutine test_pbce_eta(error)
   logical :: ok
 
   do n=1,2 ; do m=0,1
-    call init_pf(fx, st, "pf_pbce", [ character(len=60) :: pgf_lines(n==1), eos_lines ])
+    call init_pf(fx, st, "pf_pbce", ([ character(len=60) :: pgf_lines(n==1), eos_lines ]))
     dsal = 0.1
     if (m == 1) call set_eos_state(fx, st, 0.0, dsal)
     call run_pf(fx, st)
@@ -693,9 +693,9 @@ subroutine test_sal(error)
 
   sal_scalar = 0.1
   do n=1,3
-    call init_pf(fx, st, "pf_sal", [ character(len=60) :: 'CALCULATE_SAL = True', 'SAL_SCALAR_APPROX = True', &
+    call init_pf(fx, st, "pf_sal", ([ character(len=60) :: 'CALCULATE_SAL = True', 'SAL_SCALAR_APPROX = True', &
                  'SAL_SCALAR_VALUE = 0.1', pgf_lines(n<3), merge('BOUSSINESQ_SAL_TIDES = True ', &
-                 'BOUSSINESQ_SAL_TIDES = False', n==1) ], use_sal=.true.)
+                 'BOUSSINESQ_SAL_TIDES = False', n==1) ]), use_sal=.true.)
     if ((n == 2) .and. (.not.fx%GV%Boussinesq)) then
       call finish_pf(fx, st)
       cycle
@@ -740,8 +740,8 @@ subroutine test_sal_eos(error)
   integer :: n, i, k
 
   do n=1,2
-    call init_pf(fx, st, "pf_sal_eos", [ character(len=60) :: 'CALCULATE_SAL = '//merge('True ', 'False', n == 2), &
-                 'SAL_SCALAR_APPROX = True', 'SAL_SCALAR_VALUE = 0.1', pgf_lines(.false.), eos_lines ], &
+    call init_pf(fx, st, "pf_sal_eos", ([ character(len=60) :: 'CALCULATE_SAL = '//merge('True ', 'False', n == 2), &
+                 'SAL_SCALAR_APPROX = True', 'SAL_SCALAR_VALUE = 0.1', pgf_lines(.false.), eos_lines ]), &
                  use_sal=(n == 2))
     call set_eos_state(fx, st, dS_dcell, 0.0)
     call run_pf(fx, st)
@@ -780,8 +780,8 @@ subroutine test_tides_mont(error)
                                    ! ratio of the layer density to the reference density [nondim]
   integer :: s, k
 
-  call init_pf(fx, st, "pf_mont_tides", [ character(len=60) :: 'TIDES = True', 'TIDE_M2 = True', 'TIDE_K1 = True', &
-               'CALCULATE_SAL = False', pgf_lines(.false.) ], use_tides=.true.)
+  call init_pf(fx, st, "pf_mont_tides", ([ character(len=60) :: 'TIDES = True', 'TIDE_M2 = True', 'TIDE_K1 = True', &
+               'CALCULATE_SAL = False', pgf_lines(.false.) ]), use_tides=.true.)
   allocate(e_eq(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), e_sal(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed))
   call calc_tidal_forcing(fx%Time, e_eq, e_sal, fx%G, fx%US, st%tides)
   do k=1,5 ; do s=0,4
@@ -814,11 +814,11 @@ subroutine test_ale(error)
   integer :: n, m
 
   do n=1,4 ; do m=1,2
-    call init_pf(fx, st, "pf_ale", [ character(len=60) :: eos_lines, 'RECONSTRUCT_FOR_PRESSURE = True', &
+    call init_pf(fx, st, "pf_ale", ([ character(len=60) :: eos_lines, 'RECONSTRUCT_FOR_PRESSURE = True', &
                  'PRESSURE_RECONSTRUCTION_SCHEME = '//char(ichar('0') + scheme(n)), &
                  merge('BOUNDARY_EXTRAPOLATION_PRESSURE = False', 'BOUNDARY_EXTRAPOLATION_PRESSURE = True ', &
                        n==4), &
-                 'REGRIDDING_COORDINATE_MODE = "ZSTAR"', 'ALE_COORDINATE_CONFIG = "UNIFORM"' ])
+                 'REGRIDDING_COORDINATE_MODE = "ZSTAR"', 'ALE_COORDINATE_CONFIG = "UNIFORM"' ]))
     ! PPM reconstruction is not available without the Boussinesq approximation, where it is a fatal error.
     if ((scheme(n) == 2) .and. (.not.fx%GV%Boussinesq)) then
       call finish_pf(fx, st)
@@ -854,7 +854,7 @@ subroutine test_mixed_layer(error)
   integer :: nkmb_save, m, n
 
   do n=1,2 ; do m=0,1
-    call init_pf(fx, st, "pf_nkmb", [ character(len=60) :: pgf_lines(n==1), eos_lines ])
+    call init_pf(fx, st, "pf_nkmb", ([ character(len=60) :: pgf_lines(n==1), eos_lines ]))
     nkmb_save = fx%GV%nk_rho_varies ; Rlay_save(:) = fx%GV%Rlay(1:5)
     fx%GV%nk_rho_varies = 2
     if (m == 1) fx%GV%Rlay(3:5) = 1000.0 * fx%US%kg_m3_to_R

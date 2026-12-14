@@ -167,7 +167,7 @@ subroutine test_isomip_layer(error)
   real :: ang ! One Angstrom [m]
   integer :: j
 
-  call test_fixture_init(fx, "user_init2_isomip_l", [character(len=60) :: eos_params])
+  call test_fixture_init(fx, "user_init2_isomip_l", ([character(len=60) :: eos_params]))
   call EOS_init(fx%PF, EOS, fx%US) ; tv%eqn_of_state => EOS
   ang = fx%GV%Angstrom_Z * fx%US%Z_to_m
   call set_rlay(fx, 1027.42 + 0.6*[0.1, 0.3, 0.5, 0.7, 0.9], rlay_old)
@@ -234,8 +234,8 @@ subroutine test_isomip_ts_layer(error)
   z_mid = [100.0, 300.0, 500.0, 700.0, 900.0]
   do n=1,2
     fit_param = 'FIT_SALINITY = False' ; if (n == 2) fit_param = 'FIT_SALINITY = True'
-    call test_fixture_init(fx, "user_init2_isomip_tsl", [character(len=60) :: eos_params, fit_param, &
-                           'T_REF = 0.0', 'ISOMIP_T_BOT = -1.0', 'ISOMIP_S_BOT = 34.6'])
+    call test_fixture_init(fx, "user_init2_isomip_tsl", ([character(len=60) :: eos_params, fit_param, &
+                           'T_REF = 0.0', 'ISOMIP_T_BOT = -1.0', 'ISOMIP_S_BOT = 34.6']))
     call EOS_init(fx%PF, EOS, fx%US)
     call set_rlay(fx, rlay, rlay_old)
     call alloc3(fx%G, fx%GV, h, 200.0*fx%US%m_to_Z) ; call alloc3(fx%G, fx%GV, T, unset)
@@ -277,7 +277,7 @@ subroutine test_benchmark_ts(error)
   real :: rho, sst ! A density [R ~> kg m-3] and the sea surface temperature [degC]
   integer :: k, j, nk_old
 
-  call test_fixture_init(fx, "user_init2_bench_ts", [character(len=60) :: eos_params, 'BENCHMARK_T_LIGHT = 25.0'])
+  call test_fixture_init(fx, "user_init2_bench_ts", ([character(len=60) :: eos_params, 'BENCHMARK_T_LIGHT = 25.0']))
   call EOS_init(fx%PF, EOS, fx%US)
   ! Densities for T = 29, 27, 25, 23, 21 at a salinity of 35: 1000 - 0.2 T + 28.  The third layer, the lightest one
   ! whose density varies, has a temperature of BENCHMARK_T_LIGHT = 25.
@@ -331,7 +331,7 @@ subroutine test_benchmark_thickness(error)
   integer :: i, j, k, nk_old, itt, n_clipped ! Indices, the saved nk_rho_varies, and the number of clipped interfaces
 
   n_clipped = 0
-  call test_fixture_init(fx, "user_init2_bench_h", [character(len=60) :: eos_params, 'BENCHMARK_T_LIGHT = 25.0'])
+  call test_fixture_init(fx, "user_init2_bench_h", ([character(len=60) :: eos_params, 'BENCHMARK_T_LIGHT = 25.0']))
   call EOS_init(fx%PF, EOS, fx%US)
   ang = fx%GV%Angstrom_Z * fx%US%Z_to_m
   call set_rlay(fx, [1023.0, 1023.4, 1023.8, 1024.2, 1024.6], rlay_old)

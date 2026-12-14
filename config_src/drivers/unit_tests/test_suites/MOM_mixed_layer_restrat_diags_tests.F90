@@ -86,8 +86,8 @@ subroutine test_om4(error)
   integer :: i, j
   logical :: used
 
-  call test_fixture_init(fx, "mlr_diag_om4", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+  call test_fixture_init(fx, "mlr_diag_om4", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   call init_restrat(fx, CS, restart_CS, used)
   call check(error, (CS%id_uhml > 0) .and. (CS%id_vhml > 0), more="uhml and vhml are registered")
   call check(error, (CS%id_urestrat_time > 0) .and. (CS%id_vrestrat_time > 0), more="the timescales are registered")
@@ -125,8 +125,8 @@ subroutine test_bml(error)
   integer :: i, j
   logical :: used
 
-  call test_fixture_init(fx, "mlr_diag_bml", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01'])
+  call test_fixture_init(fx, "mlr_diag_bml", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'FOX_KEMPER_ML_RESTRAT_COEF = 0.01']))
   fx%GV%nkml = 2
   call init_restrat(fx, CS, restart_CS, used)
   call check(error, (CS%id_uhml > 0) .and. (CS%id_vhml > 0), more="uhml and vhml are registered")
@@ -157,8 +157,8 @@ subroutine test_bodner(error)
   integer :: i, j, k
   logical :: used
 
-  call test_fixture_init(fx, "mlr_diag_bod", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1'])
+  call test_fixture_init(fx, "mlr_diag_bod", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1']))
   call init_restrat(fx, CS, restart_CS, used)
   call check(error, (CS%id_wpup > 0) .and. (CS%id_ustar > 0) .and. (CS%id_bflux > 0), &
              more="the momentum flux, friction velocity and buoyancy flux are registered")
@@ -193,8 +193,8 @@ subroutine test_bodner_nonbous(error)
   integer :: i, j, k
   logical :: used
 
-  call test_fixture_init(fx, "mlr_diag_bodnb", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1'])
+  call test_fixture_init(fx, "mlr_diag_bodnb", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1']))
   call init_restrat(fx, CS, restart_CS, used)
   call check(error, CS%id_lfbod > 0, more="the Bodner front length is registered")
   call set_up_state(fx, st, 2, 0.1, 40.0)
@@ -228,8 +228,8 @@ subroutine test_zhang(error)
   logical :: used
 
   alpha = 1.0e-5
-  call test_fixture_init(fx, "mlr_diag_zh", [character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0', 'ZHANG23%B_Z = 4.0'])
+  call test_fixture_init(fx, "mlr_diag_zh", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0', 'ZHANG23%B_Z = 4.0']))
   call init_restrat(fx, CS, restart_CS, used)
   call check(error, (CS%id_sh_xx > 0) .and. (CS%id_sh_xy > 0) .and. (CS%id_MSR > 0), &
              more="the strain rate diagnostics are registered")

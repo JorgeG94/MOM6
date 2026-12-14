@@ -105,7 +105,7 @@ subroutine run_diags(error, extra, name, nkbl)
   logical :: two_calls ! If true, the diagnostics are accumulated over two calls
   character(len=60) :: label ! A description of the case
 
-  call test_fixture_init(fx, name, [ character(len=60) :: base_lines, extra ])
+  call test_fixture_init(fx, name, ([ character(len=60) :: base_lines, extra ]))
   call set_up_case(fx, bc, 2, nkbl)
   optp => bc%optics
   is = fx%G%isc ; js = fx%G%jsc

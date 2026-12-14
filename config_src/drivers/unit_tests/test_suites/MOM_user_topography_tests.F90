@@ -594,8 +594,8 @@ subroutine one_piece(fx, name, func, pars, dG, D)
   type(dyn_horgrid_type),  pointer       :: dG      !< The horizontal grid that is built
   real, allocatable,       intent(out)   :: D(:,:)  !< The depth [m]
 
-  call begin_case(fx, name, [character(len=100) :: 'BBUILDER_N = 1', 'BBUILDER_001_FUNC = "'//func//'"', &
-                  'BBUILDER_001_PARS = '//pars], dG)
+  call begin_case(fx, name, ([character(len=100) :: 'BBUILDER_N = 1', 'BBUILDER_001_FUNC = "'//func//'"', &
+                  'BBUILDER_001_PARS = '//pars]), dG)
   allocate(D(dG%isd:dG%ied, dG%jsd:dG%jed), source=-1.0)
   call basin_builder_topography(D, dG, fx%PF, 1000.0)
 end subroutine one_piece

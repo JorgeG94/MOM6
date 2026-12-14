@@ -87,9 +87,9 @@ subroutine test_change_diff(error)
   real :: rho(5), lat_fn, rho_fn, want, to_mks ! Densities [kg m-3], weights and an expected diffusivity [m2 s-1]
   integer :: i, j, k
 
-  call test_fixture_init(fx, "user_ctrl_kd", [character(len=60) :: eos_params, 'USER_KD_ADD = 0.5', &
+  call test_fixture_init(fx, "user_ctrl_kd", ([character(len=60) :: eos_params, 'USER_KD_ADD = 0.5', &
                          'USER_KD_ADD_LAT_RANGE = -120.0, -80.0, 20.0, 80.0', &
-                         'USER_KD_ADD_RHO_RANGE = 1019.5, 1021.5, 1026.5, 1028.5'])
+                         'USER_KD_ADD_RHO_RANGE = 1019.5, 1021.5, 1026.5, 1028.5']))
   call EOS_init(fx%PF, EOS, fx%US) ; tv%eqn_of_state => EOS ; tv%P_Ref = 0.0
   allocate(T(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 5), S(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 5))
   do k=1,5 ; T(:,:,k) = (40.0 - 10.0*real(k-1)) * fx%US%degC_to_C ; enddo
@@ -165,9 +165,9 @@ subroutine test_change_diff_abs(error)
   real :: rho(5), want ! Densities [kg m-3] and an expected diffusivity [m2 s-1]
   integer :: j, k
 
-  call test_fixture_init(fx, "user_ctrl_kd_abs", [character(len=60) :: eos_params, 'USER_KD_ADD = 0.5', &
+  call test_fixture_init(fx, "user_ctrl_kd_abs", ([character(len=60) :: eos_params, 'USER_KD_ADD = 0.5', &
                          'USER_KD_ADD_LAT_RANGE = 50.0, 80.0, 120.0, 150.0', 'USER_KD_ADD_USE_ABS_LAT = True', &
-                         'USER_KD_ADD_RHO_RANGE = 1019.5, 1021.5, 1026.5, 1028.5'])
+                         'USER_KD_ADD_RHO_RANGE = 1019.5, 1021.5, 1026.5, 1028.5']))
   call EOS_init(fx%PF, EOS, fx%US) ; tv%eqn_of_state => EOS ; tv%P_Ref = 0.0
   allocate(T(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 5), S(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 5))
   allocate(Tf(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 5))
@@ -268,11 +268,11 @@ subroutine setup_integrated(fx, name, CS, restart_CS, smooth_len, nstep_cycle)
   write(smooth_line, '("CTRL_FORCE_SMOOTH_LENGTH = ",ES12.5)') smooth_len
   write(cycle_line, '("CTRL_FORCE_NUM_CYCLE = ",I0)') nstep_cycle
   int_line = 'CTRL_FORCE_INTEGRATED = True' ; if (nstep_cycle > 0) int_line = 'CTRL_FORCE_INTEGRATED = False'
-  call test_fixture_init(fx, name, [character(len=60) :: 'CONTROLLED_FORCING = True', int_line, cycle_line, &
+  call test_fixture_init(fx, name, ([character(len=60) :: 'CONTROLLED_FORCING = True', int_line, cycle_line, &
                          smooth_line, 'CTRL_FORCE_HEAT_INT_RATE = 1.0e-6', 'CTRL_FORCE_PREC_INT_RATE = 2.0e-6', &
                          'CTRL_FORCE_HEAT_CYC_RATE = 2.0e-7', 'CTRL_FORCE_PREC_CYC_RATE = 3.0e-7', &
                          'CTRL_FORCE_LAMDA_HEAT = 20.0', 'CTRL_FORCE_LAMDA_PREC = 1.0e-4', &
-                         'CTRL_FORCE_LAMDA_CYC_HEAT = 10.0', 'CTRL_FORCE_LAMDA_CYC_PREC = 1.0e-4'])
+                         'CTRL_FORCE_LAMDA_CYC_HEAT = 10.0', 'CTRL_FORCE_LAMDA_CYC_PREC = 1.0e-4']))
   CS => NULL() ; restart_CS => NULL()
   call restart_init(fx%PF, restart_CS)
   call register_ctrl_forcing_restarts(fx%G, fx%US, fx%PF, CS, restart_CS)

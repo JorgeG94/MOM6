@@ -104,8 +104,8 @@ subroutine test_thickness_file(error)
     stress_line = 'LEN_SIDE_STRESS = 0.0'
     if (pass == 2) stress_line = 'LEN_SIDE_STRESS = 140.0'
     call remove_files([character(len=40) :: "iinit_file_thick.nc"])
-    call test_fixture_init(fx, "iinit_file", [character(len=60) :: 'ICE_PROFILE_CONFIG = "FILE"', &
-        'ICE_THICKNESS_FILE = "iinit_file_thick.nc"', stress_line])
+    call test_fixture_init(fx, "iinit_file", ([character(len=60) :: 'ICE_PROFILE_CONFIG = "FILE"', &
+        'ICE_THICKNESS_FILE = "iinit_file_thick.nc"', stress_line]))
     allocate(h(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), a(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
     allocate(m(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), mm(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
     allocate(data(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,3), source=0.0)

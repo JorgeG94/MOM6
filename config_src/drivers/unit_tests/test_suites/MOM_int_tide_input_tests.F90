@@ -143,11 +143,11 @@ subroutine begin(fx, c, name, params, h2_base, h2_di, use_EOS, amp_base, amp_di,
 
   ! KD_SMOOTH is zero in the tests, so that the temperatures are not smoothed, unless the test sets it.
   if (any(index(params, 'KD_SMOOTH') == 1)) then
-    call test_fixture_init(fx, name, [character(len=60) :: 'EQN_OF_STATE = "LINEAR"', 'INTERNAL_TIDE_FREQS = 2', &
-                                      'H2_FILE = "'//name//'_h2.nc"', params])
+    call test_fixture_init(fx, name, ([character(len=60) :: 'EQN_OF_STATE = "LINEAR"', 'INTERNAL_TIDE_FREQS = 2', &
+                                      'H2_FILE = "'//name//'_h2.nc"', params]))
   else
-    call test_fixture_init(fx, name, [character(len=60) :: 'EQN_OF_STATE = "LINEAR"', 'INTERNAL_TIDE_FREQS = 2', &
-                                      'H2_FILE = "'//name//'_h2.nc"', 'KD_SMOOTH = 0.0', params])
+    call test_fixture_init(fx, name, ([character(len=60) :: 'EQN_OF_STATE = "LINEAR"', 'INTERNAL_TIDE_FREQS = 2', &
+                                      'H2_FILE = "'//name//'_h2.nc"', 'KD_SMOOTH = 0.0', params]))
   endif
   call write_fields_file(fx, name//"_h2.nc", ["h2"], "m2", [h2_base], [h2_di], [0.0])
   if (present(amp_base)) call write_fields_file(fx, name//"_u.nc", ["uA", "uB"], "m s-1", amp_base, amp_di, amp_dj)

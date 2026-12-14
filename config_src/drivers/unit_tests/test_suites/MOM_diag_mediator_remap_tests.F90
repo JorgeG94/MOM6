@@ -128,14 +128,14 @@ subroutine build_model()
   allocate(lines(0))
   if (allocated(extra_params)) lines = [ lines, extra_params ]
   write(ni_str, '(i0)') ni_grid ; write(ds_str, '(i0)') dsamp_fac
-  lines = [ lines, [ character(len=200) :: 'NIGLOBAL = '//trim(ni_str), 'NJGLOBAL = '//trim(ni_str), 'NK = 5', &
+  lines = [ character(len=200) :: lines, 'NIGLOBAL = '//trim(ni_str), 'NJGLOBAL = '//trim(ni_str), 'NK = 5', &
       'NIHALO = '//trim(ds_str), 'NJHALO = '//trim(ds_str), &
       'GRID_CONFIG = "cartesian"', 'AXIS_UNITS = "k"', 'SOUTHLAT = 0.0', 'LENLAT = 400.0', 'WESTLON = 0.0', &
       'LENLON = 400.0', 'TOPO_CONFIG = "flat"', 'MAXIMUM_DEPTH = 1000.0', 'ROTATION = "beta"', &
       'DOCUMENT_FILE = ""', 'NUM_DIAG_COORDS = 3', &
       'DIAG_COORDS = "z Z ZSTAR", "sigma SIGMA SIGMA", "zu ZU ZSTAR"', &
       'NUM_DIAG_DOWNSAMP_LEV = 1', 'DIAG_DOWNSAMP_LEVS = '//trim(ds_str), &
-      'DIAG_COORD_DEF_Z = "UNIFORM:3"', 'DIAG_COORD_DEF_SIGMA = "UNIFORM:4"', 'DIAG_COORD_DEF_ZU = "UNIFORM:2"' ] ]
+      'DIAG_COORD_DEF_Z = "UNIFORM:3"', 'DIAG_COORD_DEF_SIGMA = "UNIFORM:4"', 'DIAG_COORD_DEF_ZU = "UNIFORM:2"' ]
   open(newunit=unit, file='remap_grid_input', status='replace', action='write')
   do n=1,size(lines) ; write(unit, '(a)') trim(lines(n)) ; enddo
   close(unit)

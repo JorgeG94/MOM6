@@ -77,8 +77,8 @@ subroutine test_detrain_options(error)
     do nkml=1,2 ; do nkbl=1,2
       write(lab, '("options ",i1,", nkml=",i1,", nkbl=",i1)') opt, nkml, nkbl
       call test_fixture_init(fx, "bml_more_sweep_"//to_string(opt)//to_string(nkml)//to_string(nkbl), &
-                             [ character(len=60) :: base_lines, lines(:,opt), 'ABSORB_ALL_SW = True', &
-                               'ML_PRESORT_NK_CONV_ADJ = 1' ])
+                             ([ character(len=60) :: base_lines, lines(:,opt), 'ABSORB_ALL_SW = True', &
+                               'ML_PRESORT_NK_CONV_ADJ = 1' ]))
       call set_up_case(fx, bc, nkml, nkbl)
       is = fx%G%isc ; js = fx%G%jsc
       n_neg = 0
@@ -136,8 +136,8 @@ subroutine test_random_options(error)
     do nkml=1,2 ; do nkbl=2,2
       write(lab, '("random options ",i1,", nkml=",i1,", nkbl=",i1)') opt, nkml, nkbl
       call test_fixture_init(fx, "bml_more_rand_"//to_string(opt)//to_string(nkml)//to_string(nkbl), &
-                             [ character(len=60) :: base_lines, lines(:,opt), 'ABSORB_ALL_SW = True', &
-                               'ML_PRESORT_NK_CONV_ADJ = 1' ])
+                             ([ character(len=60) :: base_lines, lines(:,opt), 'ABSORB_ALL_SW = True', &
+                               'ML_PRESORT_NK_CONV_ADJ = 1' ]))
       call set_up_case(fx, bc, nkml, nkbl)
       is = fx%G%isc
       do pass=1,16
@@ -208,11 +208,11 @@ subroutine test_rivermix_nonbous(error)
   runoff = 0.04 ; ustar = 0.02
   do pass=1,2
     if (pass == 1) then
-      call test_fixture_init(fx, "bml_rmnb_with", [ character(len=60) :: base_lines, 'DO_RIVERMIX = True', &
-          'RIVERMIX_DEPTH = 10.0', 'BML_NONBOUSINESQ = True' ])
+      call test_fixture_init(fx, "bml_rmnb_with", ([ character(len=60) :: base_lines, 'DO_RIVERMIX = True', &
+          'RIVERMIX_DEPTH = 10.0', 'BML_NONBOUSINESQ = True' ]))
     else
-      call test_fixture_init(fx, "bml_rmnb_without", [ character(len=60) :: base_lines, &
-          'BML_NONBOUSINESQ = True' ])
+      call test_fixture_init(fx, "bml_rmnb_without", ([ character(len=60) :: base_lines, &
+          'BML_NONBOUSINESQ = True' ]))
     endif
     call set_up_case(fx, bc, 1, 1)
     g = g_mks(fx)
@@ -278,8 +278,8 @@ subroutine test_ekman_shelf(error)
 
   f0 = 1.0e-4 ; frac = [0.0, 0.5, 1.0, 0.25] ; u_ocn = 0.01 ; u_shelf = 0.03
   do pass=1,2
-    call test_fixture_init(fx, "bml_ekman_shelf"//to_string(pass), [ character(len=60) :: base_lines, &
-        'RESOLVE_EKMAN = True', 'ML_OMEGA_FRAC = 0.5' ])
+    call test_fixture_init(fx, "bml_ekman_shelf"//to_string(pass), ([ character(len=60) :: base_lines, &
+        'RESOLVE_EKMAN = True', 'ML_OMEGA_FRAC = 0.5' ]))
     call set_up_case(fx, bc, 2, 1, shelf=.true.)
     is = fx%G%isc ; js = fx%G%jsc
     if (pass == 2) then

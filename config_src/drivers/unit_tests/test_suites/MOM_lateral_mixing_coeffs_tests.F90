@@ -303,10 +303,10 @@ subroutine test_init_visbeck(error)
   type(vm_state), target :: st
   integer :: i, j
 
-  call test_fixture_init(fx, "varmix_visbeck", [ character(len=60) :: eos_lines, &
+  call test_fixture_init(fx, "varmix_visbeck", ([ character(len=60) :: eos_lines, &
       'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', 'USE_SIMPLER_EADY_GROWTH_RATE = True', &
       'VISBECK_L_SCALE = 2.0e4', 'VISBECK_MAX_SLOPE = 0.01', 'EADY_GROWTH_RATE_D_SCALE = 300.0', &
-      'EADY_GROWTH_RATE_CROPPING_DISTANCE = 50.0', 'KD_SMOOTH = 2.0e-6' ])
+      'EADY_GROWTH_RATE_CROPPING_DISTANCE = 50.0', 'KD_SMOOTH = 2.0e-6' ]))
   call set_state(fx, st, 0.5, 0.0)
   call init_varmix(fx, st)
   call check(error, st%CS%use_variable_mixing, .true., more="Visbeck mixing enables variable mixing")
@@ -329,8 +329,8 @@ subroutine test_init_visbeck(error)
   call test_fixture_end(fx)
 
   ! A negative length scale is a factor that multiplies the grid cell area
-  call test_fixture_init(fx, "varmix_visbeck_area", [ character(len=60) :: eos_lines, &
-      'KHTR_SLOPE_CFF = 0.1', 'VISBECK_L_SCALE = -0.5' ])
+  call test_fixture_init(fx, "varmix_visbeck_area", ([ character(len=60) :: eos_lines, &
+      'KHTR_SLOPE_CFF = 0.1', 'VISBECK_L_SCALE = -0.5' ]))
   call set_state(fx, st, 0.5, 0.0)
   call init_varmix(fx, st)
   call check(error, st%CS%use_stored_slopes .or. st%CS%use_simpler_Eady_growth_rate, .false., &
@@ -356,10 +356,10 @@ subroutine test_init_resoln(error)
                                 ! the expected beta term [m s-1]
   integer :: i, j
 
-  call test_fixture_init(fx, "varmix_resoln", [ character(len=60) :: eos_lines, &
+  call test_fixture_init(fx, "varmix_resoln", ([ character(len=60) :: eos_lines, &
       'RESOLN_SCALED_KH = True', 'RESOLN_SCALED_KHTH = True', 'KH_RES_SCALE_COEF = 2.0', 'KH_RES_FN_POWER = 4', &
       'GILL_EQUATORIAL_LD = False', 'VISC_RES_SCALE_COEF = 3.0', 'VISC_RES_FN_POWER = 6', &
-      'VERY_SMALL_FREQUENCY = 1.0e-9' ])
+      'VERY_SMALL_FREQUENCY = 1.0e-9' ]))
   call set_state(fx, st, 0.5, 0.0)
   call init_varmix(fx, st)
   call check(error, st%CS%Resoln_scaling_used .and. st%CS%calculate_res_fns .and. st%CS%calculate_Rd_dx .and. &
@@ -413,8 +413,8 @@ subroutine test_init_resoln(error)
 
   ! With the Gill equatorial deformation radius the beta term is doubled, and with interpolation the
   ! viscosity parameters must match those for the thickness diffusivity.
-  call test_fixture_init(fx, "varmix_resoln_gill", [ character(len=60) :: eos_lines, &
-      'RESOLN_SCALED_KHTR = True', 'GILL_EQUATORIAL_LD = True', 'INTERPOLATE_RES_FN = True' ])
+  call test_fixture_init(fx, "varmix_resoln_gill", ([ character(len=60) :: eos_lines, &
+      'RESOLN_SCALED_KHTR = True', 'GILL_EQUATORIAL_LD = True', 'INTERPOLATE_RES_FN = True' ]))
   call set_state(fx, st, 0.5, 0.0)
   call init_varmix(fx, st)
   call check(error, st%CS%interpolate_Res_fn, .true., more="INTERPOLATE_RES_FN is read")
@@ -451,9 +451,9 @@ subroutine resoln_case(error, name, coef, power, interp)
   integer :: i, j, ii
 
   lab = trim(name)//" coef="//to_string(coef)//" p="//to_string(power)//" interp="//merge("T", "F", interp)
-  call test_fixture_init(fx, name, [ character(len=60) :: eos_lines, 'RESOLN_SCALED_KH = True', &
+  call test_fixture_init(fx, name, ([ character(len=60) :: eos_lines, 'RESOLN_SCALED_KH = True', &
       'KH_RES_SCALE_COEF = '//to_string(coef), 'KH_RES_FN_POWER = '//to_string(power), &
-      flag('INTERPOLATE_RES_FN', interp), 'INTERNAL_WAVE_SPEED_TOL = 1.0e-9' ])
+      flag('INTERPOLATE_RES_FN', interp), 'INTERNAL_WAVE_SPEED_TOL = 1.0e-9' ]))
   call set_state(fx, st, 0.0, 0.0, drho=[0.0, 1.0, 0.0, 0.0])
   call init_varmix(fx, st)
   call calc_resoln_function(st%h, st%tv, fx%G, fx%GV, fx%US, st%CS, st%MEKE, OBC, 0.0)
@@ -541,10 +541,10 @@ subroutine test_ebt_struct(error)
 
   do iuse=1,2
     lab = merge("RESOLN_USE_EBT true ", "RESOLN_USE_EBT false", iuse == 2)
-    call test_fixture_init(fx, "varmix_ebt"//to_string(iuse), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_ebt"//to_string(iuse), ([ character(len=60) :: eos_lines, &
         'KHTH_USE_EBT_STRUCT = True', 'KHTR_USE_EBT_STRUCT = True', 'KD_GL90_USE_EBT_STRUCT = True', &
         'BACKSCAT_EBT_POWER = 2.0', 'RESOLN_SCALED_KH = True', 'INTERNAL_WAVE_SPEED_TOL = 1.0e-9', &
-        flag('RESOLN_USE_EBT', iuse == 2) ])
+        flag('RESOLN_USE_EBT', iuse == 2) ]))
     call set_state(fx, st, 0.0, 0.0, drho=[1.0, 1.0, 1.0, 1.0])
     call init_varmix(fx, st)
     call check(error, allocated(st%CS%ebt_struct) .and. allocated(st%CS%khth_struct) .and. &
@@ -646,10 +646,10 @@ subroutine test_sqg_struct(error)
     end select
     expo = 1.5 ; if (icase == 3) expo = 0.0 ; if (icase == 5) expo = 0.5
     all_users = (icase /= 5)
-    call test_fixture_init(fx, "varmix_sqg"//to_string(icase), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_sqg"//to_string(icase), ([ character(len=60) :: eos_lines, &
         flag('KHTH_USE_SQG_STRUCT', all_users), flag('KHTR_USE_SQG_STRUCT', all_users), &
         flag('KD_GL90_USE_SQG_STRUCT', all_users), flag('BS_USE_SQG_STRUCT', icase == 1 .or. icase == 5), &
-        'SQG_EXPO = '//to_string(expo) ])
+        'SQG_EXPO = '//to_string(expo) ]))
     call set_state(fx, st, 0.0, 0.0, use_EOS=(icase /= 4))
     Le_m = sqrt(fx%G%areaT(fx%G%isc,fx%G%jsc)) * fx%US%L_to_m
     if (icase == 2) then
@@ -715,8 +715,8 @@ subroutine test_sqg_interpolated(error)
   real :: Le_m ! The eddy length scale [m]
   integer :: i, j, k
 
-  call test_fixture_init(fx, "varmix_sqg_interp", [ character(len=60) :: eos_lines, &
-      'KHTH_USE_SQG_STRUCT = True', 'INTERPOLATED_SQG_STRUCTURE = True', 'SQG_EXPO = 1.0', 'KD_SMOOTH = 0.0' ])
+  call test_fixture_init(fx, "varmix_sqg_interp", ([ character(len=60) :: eos_lines, &
+      'KHTH_USE_SQG_STRUCT = True', 'INTERPOLATED_SQG_STRUCTURE = True', 'SQG_EXPO = 1.0', 'KD_SMOOTH = 0.0' ]))
   call set_state(fx, st, 0.0, 0.0)
   call init_varmix(fx, st)
   call check(error, allocated(st%CS%slope_x) .and. allocated(st%CS%slope_y), .true., &
@@ -752,10 +752,10 @@ subroutine test_flat_isopycnals(error)
       case (2) ; lab = "old Visbeck coefficients"
       case (3) ; lab = "growth rate from interfaces"
     end select
-    call test_fixture_init(fx, "varmix_flat"//to_string(icase), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_flat"//to_string(icase), ([ character(len=60) :: eos_lines, &
         'KHTH_SLOPE_CFF = 0.1', 'VISBECK_L_SCALE = 1.0e4', &
         flag('USE_STORED_SLOPES', icase <= 2), &
-        flag('USE_SIMPLER_EADY_GROWTH_RATE', icase == 1) ])
+        flag('USE_SIMPLER_EADY_GROWTH_RATE', icase == 1) ]))
     call set_state(fx, st, 0.0, 0.0)
     call init_varmix(fx, st)
     call calc_slope_functions(st%h, st%tv, 0.0, fx%G, fx%GV, fx%US, st%CS, OBC)
@@ -793,11 +793,11 @@ subroutine test_eady_simpler(error)
       case (2) ; lab = "with a land point"
       case (3) ; lab = "Stanley with no variance"
     end select
-    call test_fixture_init(fx, "varmix_eady"//to_string(icase), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_eady"//to_string(icase), ([ character(len=60) :: eos_lines, &
         'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', 'USE_SIMPLER_EADY_GROWTH_RATE = True', &
         'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4', &
         flag('USE_STANLEY_ISO', icase == 3), &
-        flag('STOCH_EOS', icase == 3) ])
+        flag('STOCH_EOS', icase == 3) ]))
     call set_state(fx, st, gx, gy)
     if (icase == 3) st%tv%varT => st%varT
     call init_varmix(fx, st)
@@ -871,9 +871,9 @@ subroutine test_eady_weights(error)
         w = [1.0, 1.0, 1.0, 1.0]
     end select
     do ipass=1,2
-      call test_fixture_init(fx, "varmix_eady_w"//to_string(icase)//to_string(ipass), [ character(len=60) :: &
+      call test_fixture_init(fx, "varmix_eady_w"//to_string(icase)//to_string(ipass), ([ character(len=60) :: &
           eos_lines, 'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', 'USE_SIMPLER_EADY_GROWTH_RATE = True', &
-          'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4', dline, cline ])
+          'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4', dline, cline ]))
       if (ipass == 1) then
         call set_state(fx, st, gx, 0.0)
       else
@@ -914,10 +914,10 @@ subroutine test_visbeck_old(error)
 
   do icase=1,2
     lab = merge("with a slope limit", "no slope limit    ", icase == 2)
-    call test_fixture_init(fx, "varmix_visbeck_old"//to_string(icase), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_visbeck_old"//to_string(icase), ([ character(len=60) :: eos_lines, &
         'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', 'USE_SIMPLER_EADY_GROWTH_RATE = False', &
         'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4', &
-        'VISBECK_MAX_SLOPE = '//merge('0.0   ', '1.0e-3', icase == 2) ])
+        'VISBECK_MAX_SLOPE = '//merge('0.0   ', '1.0e-3', icase == 2) ]))
     call set_state(fx, st, gx, gy)
     call init_varmix(fx, st)
     call calc_slope_functions(st%h, st%tv, 0.0, fx%G, fx%GV, fx%US, st%CS, OBC)
@@ -984,10 +984,10 @@ subroutine test_just_e(error)
       case (3) ; lab = "tilt of interface 2, VARMIX_KTOP=3"
       case (4) ; lab = "tilt of interface 3, one shallow cell"
     end select
-    call test_fixture_init(fx, "varmix_just_e"//to_string(icase), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_just_e"//to_string(icase), ([ character(len=60) :: eos_lines, &
         'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = False', 'VISBECK_L_SCALE = 1.0e4', &
         'VARMIX_KTOP = '//merge('3', '2', icase == 3), &
-        flag('FULL_DEPTH_EADY_GROWTH_RATE', icase == 2) ])
+        flag('FULL_DEPTH_EADY_GROWTH_RATE', icase == 2) ]))
     call set_state(fx, st, 0.0, 0.0)
     io = fx%G%isc + 2
     ! Move interface 3 (or 2) up by tilt_m * (i - io) in each column, taking the thickness from the layer below
@@ -1085,9 +1085,9 @@ subroutine test_obc_resoln(error)
   do icase=1,2
     interp = (icase == 2)
     lab = merge("interpolated    ", "not interpolated", interp)
-    call test_fixture_init(fx, "varmix_obc_resoln"//to_string(icase), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_obc_resoln"//to_string(icase), ([ character(len=60) :: eos_lines, &
         'RESOLN_SCALED_KH = True', 'KH_RES_SCALE_COEF = '//to_string(coef), 'KH_RES_FN_POWER = 2', &
-        flag('INTERPOLATE_RES_FN', interp), 'RESOLN_FUNCTION_OBC_BUG = False', 'INTERNAL_WAVE_SPEED_TOL = 1.0e-9' ])
+        flag('INTERPOLATE_RES_FN', interp), 'RESOLN_FUNCTION_OBC_BUG = False', 'INTERNAL_WAVE_SPEED_TOL = 1.0e-9' ]))
     call set_state(fx, st, 0.0, 0.0, drho=[0.0, 1.0, 0.0, 0.0], dstep=dstep)
     call init_varmix(fx, st)
     call set_up_obc(fx, OBCt)
@@ -1151,8 +1151,8 @@ subroutine test_obc_visbeck(error)
   real, allocatable :: SNu(:,:), SNv(:,:)
   integer :: i, j
 
-  call test_fixture_init(fx, "varmix_obc_visbeck", [ character(len=60) :: eos_lines, &
-      'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', 'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4' ])
+  call test_fixture_init(fx, "varmix_obc_visbeck", ([ character(len=60) :: eos_lines, &
+      'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', 'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4' ]))
   call set_state(fx, st, 0.5, 0.3)
   call init_varmix(fx, st)
   call check(error, st%CS%OBC_friendly, .true., more="the open boundary friendly calculation is the default")
@@ -1189,8 +1189,8 @@ subroutine test_depth_function(error)
   real :: ratio ! The ratio of the mean depth to the reference depth [nondim]
   integer :: ic, jc
 
-  call test_fixture_init(fx, "varmix_depth", [ character(len=60) :: eos_lines, 'DEPTH_SCALED_KHTH = True', &
-      'DEPTH_SCALED_KHTH_H0 = 2000.0', 'DEPTH_SCALED_KHTH_EXP = 2.0' ])
+  call test_fixture_init(fx, "varmix_depth", ([ character(len=60) :: eos_lines, 'DEPTH_SCALED_KHTH = True', &
+      'DEPTH_SCALED_KHTH_H0 = 2000.0', 'DEPTH_SCALED_KHTH_EXP = 2.0' ]))
   call set_state(fx, st, 0.0, 0.0)
   call init_varmix(fx, st)
   call check(error, st%CS%calculate_depth_fns .and. allocated(st%CS%Depth_fn_u) .and. allocated(st%CS%Depth_fn_v), &
@@ -1223,8 +1223,8 @@ subroutine test_depth_function(error)
   call test_fixture_end(fx)
 
   ! A reference depth that is less than the depth gives a function of 1
-  call test_fixture_init(fx, "varmix_depth_deep", [ character(len=60) :: eos_lines, 'DEPTH_SCALED_KHTH = True', &
-      'DEPTH_SCALED_KHTH_H0 = 500.0' ])
+  call test_fixture_init(fx, "varmix_depth_deep", ([ character(len=60) :: eos_lines, 'DEPTH_SCALED_KHTH = True', &
+      'DEPTH_SCALED_KHTH_H0 = 500.0' ]))
   call set_state(fx, st, 0.0, 0.0)
   call init_varmix(fx, st)
   call check_real(error, st%CS%depth_scaled_khth_exp, 3.0, thr=0.0, more="the default exponent is 3")
@@ -1250,8 +1250,8 @@ subroutine test_qg_slopes(error)
   real :: dxm ! The grid spacing [m]
   integer :: i, j, k
 
-  call test_fixture_init(fx, "varmix_qg_slopes", [ character(len=60) :: eos_lines, 'USE_QG_LEITH_GM = True', &
-      'USE_STORED_SLOPES = True', 'KD_SMOOTH = 0.0' ])
+  call test_fixture_init(fx, "varmix_qg_slopes", ([ character(len=60) :: eos_lines, 'USE_QG_LEITH_GM = True', &
+      'USE_STORED_SLOPES = True', 'KD_SMOOTH = 0.0' ]))
   call set_state(fx, st, gx, gy)
   call init_varmix(fx, st)
   allocate(slope_x(fx%G%IsdB:fx%G%IedB, fx%G%jsd:fx%G%jed, fx%GV%ke+1), source=0.0)
@@ -1298,9 +1298,9 @@ subroutine test_qg_leith(error)
       case (2) ; lab = "beta limit" ; vy = 2.0e-7 ; dv = 3.0e-7
       case (3) ; lab = "beta limit not reached" ; vy = 1.0e-12 ; dv = 1.5e-12
     end select
-    call test_fixture_init(fx, "varmix_leith"//to_string(icase), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_leith"//to_string(icase), ([ character(len=60) :: eos_lines, &
         'USE_QG_LEITH_GM = True', 'USE_STORED_SLOPES = True', 'KD_SMOOTH = 0.0', &
-        'LEITH_LAP_CONST = '//to_string(leith), flag('USE_BETA_IN_LEITH', icase /= 1) ])
+        'LEITH_LAP_CONST = '//to_string(leith), flag('USE_BETA_IN_LEITH', icase /= 1) ]))
     call set_state(fx, st, 0.0, 0.0)
     call init_varmix(fx, st)
     associate (G => fx%G, US => fx%US)
@@ -1412,11 +1412,11 @@ subroutine test_diagnostics(error)
   real :: dxm ! The grid spacing [m]
   integer :: ipass, k
 
-  call test_fixture_init(fx, "varmix_diags", [ character(len=60) :: eos_lines, &
+  call test_fixture_init(fx, "varmix_diags", ([ character(len=60) :: eos_lines, &
       'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', 'USE_SIMPLER_EADY_GROWTH_RATE = True', 'KD_SMOOTH = 0.0', &
       'VISBECK_L_SCALE = 1.0e4', 'RESOLN_SCALED_KH = True', 'USE_QG_LEITH_GM = True', 'LEITH_LAP_CONST = 0.5', &
       'KHTH_USE_SQG_STRUCT = True', 'KHTR_USE_SQG_STRUCT = True', 'KD_GL90_USE_SQG_STRUCT = True', &
-      'BS_USE_SQG_STRUCT = True', 'INTERPOLATED_SQG_STRUCTURE = True' ])
+      'BS_USE_SQG_STRUCT = True', 'INTERPOLATED_SQG_STRUCTURE = True' ]))
   call set_state(fx, st, gx, gy)
   call init_varmix(fx, st)
   associate (CS => st%CS)
@@ -1541,10 +1541,10 @@ contains
     character(len=*),       intent(in)    :: debug_line !< The line that sets the DEBUG parameter
     type(vm_state), target, intent(out)   :: st   !< The state and results
 
-    call test_fixture_init(fx, name, [ character(len=60) :: eos_lines, 'KHTH_SLOPE_CFF = 0.1', &
+    call test_fixture_init(fx, name, ([ character(len=60) :: eos_lines, 'KHTH_SLOPE_CFF = 0.1', &
         'USE_STORED_SLOPES = True', 'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4', &
         flag('USE_SIMPLER_EADY_GROWTH_RATE', kind == 1), &
-        flag('RESOLN_SCALED_KH', kind == 3), debug_line ])
+        flag('RESOLN_SCALED_KH', kind == 3), debug_line ]))
     call set_state(fx, st, 0.5, 0.3)
     call init_varmix(fx, st)
     if (kind <= 2) then

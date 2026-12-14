@@ -136,7 +136,7 @@ subroutine vf_setup(fx, st, name, lines, fpmix, accel)
   all_lines = [ character(len=100) :: lines ]
   do n=1,size(default_lines)
     if (.not.sets_key(lines, default_lines(n)(1:index(default_lines(n), ' ')-1))) &
-      all_lines = [ all_lines, [ character(len=100) :: default_lines(n) ] ]
+      all_lines = [ character(len=100) :: all_lines, default_lines(n) ]
   enddo
   call test_fixture_init(fx, name, all_lines)
   allocate(st%ntrunc)
@@ -912,7 +912,7 @@ subroutine check_ml_coupling(error, name, extra, use_ml, use_floor, ustar, hml, 
   real, parameter :: vk = 0.41
 
   kv = 1.0e-4 ; dzm = 40.0
-  call vf_setup(fx, st, name, [ character(len=60) :: 'KV = 1.0e-4', 'HMIX_FIXED = 100.0', extra ])
+  call vf_setup(fx, st, name, ([ character(len=60) :: 'KV = 1.0e-4', 'HMIX_FIXED = 100.0', extra ]))
   call vf_fill(fx, st, [(dzm, K=1,5)])
   st%forces%ustar(:,:) = ustar * (fx%US%m_to_Z * fx%US%T_to_s)
   if (nint > 3) then ! A dynamic mixed layer, which is 3.5 layers thick
@@ -1057,7 +1057,7 @@ subroutine check_hvel(error, name, extra, harmonic, bl_scale, hbbl, label)
   integer :: i, j, k, n, ii, jj
   real, parameter :: u0 = 0.1
 
-  call vf_setup(fx, st, name, [ character(len=60) :: 'KV = 1.0e-3', extra ])
+  call vf_setup(fx, st, name, ([ character(len=60) :: 'KV = 1.0e-3', extra ]))
   i = fx%G%isc ; j = fx%G%jsc
   do k=1,5
     do jj=fx%G%jsd,fx%G%jed ; do ii=fx%G%isd,fx%G%ied

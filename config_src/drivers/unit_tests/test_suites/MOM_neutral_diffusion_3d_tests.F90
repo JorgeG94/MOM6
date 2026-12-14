@@ -142,7 +142,7 @@ subroutine case_init(nc, name, ic, extra, ok, underflow, diab)
   lines = [character(len=60) :: 'USE_NEUTRAL_DIFFUSION = True', 'EQN_OF_STATE = "LINEAR"', &
                                  'DRHO_DT = -0.2', 'DRHO_DS = 0.8']
   lines = [lines, config_lines(ic)]
-  if (present(extra)) lines = [lines, [character(len=60) :: extra]]
+  if (present(extra)) lines = [character(len=60) :: lines, extra]
   write(full_name, '(a,"_",i0)') trim(name), ic
   call test_fixture_init(nc%fx, trim(full_name), lines)
   call EOS_init(nc%fx%PF, nc%EOS, nc%fx%US)
@@ -670,7 +670,7 @@ subroutine test_delta_rho_form(error)
   form = [character(len=14) :: "full", "local_pressure"]
   do n = 1, 2 ; do ic = 1, n_cfg
     what = config_name(ic)//", "//trim(form(n))
-    call case_init(nc, "ndiff_drho", ic, [character(len=60) :: 'DELTA_RHO_FORM = "'//trim(form(n))//'"'], ok)
+    call case_init(nc, "ndiff_drho", ic, ([character(len=60) :: 'DELTA_RHO_FORM = "'//trim(form(n))//'"']), ok)
     call set_state(nc, 1, 2)
     nc%tr(nc%fx%G%isc+1, nc%fx%G%jsc+1, 3) = 1.0
     expected = nc%tr + bump_change(nc, 3, [4, 2, 3, 3])

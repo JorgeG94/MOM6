@@ -116,8 +116,8 @@ subroutine test_any_interface(error)
 
   do n=0,1
     ht_scale = real(n)
-    call test_fixture_init(fx, "er_deep_any", [character(len=60) :: 'EQN_OF_STATE = "LINEAR"', &
-                           'ENERGY_REQ_COL_HT_SCALING = '//merge('1.0', '0.0', n == 1)])
+    call test_fixture_init(fx, "er_deep_any", ([character(len=60) :: 'EQN_OF_STATE = "LINEAR"', &
+                           'ENERGY_REQ_COL_HT_SCALING = '//merge('1.0', '0.0', n == 1)]))
     nullify(CS)
     call diapyc_energy_req_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS)
     call EOS_init(fx%PF, EOS, fx%US)

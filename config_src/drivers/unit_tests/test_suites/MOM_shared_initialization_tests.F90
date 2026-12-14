@@ -723,9 +723,9 @@ subroutine test_face_lengths_straits(error)
     write(lat_line, '("SOUTHLAT = ",f0.4)') south(n)
     write(lon_line, '("WESTLON = ",f0.4)') west(n)
     write(label, '("strait case ",i0)') n
-    call test_fixture_init(fx, "strait", [character(len=60) :: 'GRID_CONFIG = "spherical"', 'AXIS_UNITS = "degrees"', &
+    call test_fixture_init(fx, "strait", ([character(len=60) :: 'GRID_CONFIG = "spherical"', 'AXIS_UNITS = "degrees"', &
                            lat_line, lon_line, 'LENLAT = 3.0', 'LENLON = 4.0', 'ROTATION = "2omegasinlat"', &
-                           'CHANNEL_CONFIG = "global_1deg"'])
+                           'CHANNEL_CONFIG = "global_1deg"']))
     call build_dyn_grid(fx, dG)
     i0 = dG%isc - 1 ; j0 = dG%jsc - 1
     do j=dG%jsc,dG%jec ; do i=dG%isc-1,dG%iec

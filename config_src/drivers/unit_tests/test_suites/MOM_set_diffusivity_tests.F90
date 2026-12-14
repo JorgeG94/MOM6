@@ -151,10 +151,10 @@ subroutine begin(fx, c, name, params, physical_OBL, int_tides)
 
   ! KV and KD have defaults for the tests, unless the test sets them.
   if (any(index(params, 'KD =') == 1)) then
-    call test_fixture_init(fx, name, [character(len=60) :: 'KV = 1.0e-4', 'EQN_OF_STATE = "LINEAR"', params])
+    call test_fixture_init(fx, name, ([character(len=60) :: 'KV = 1.0e-4', 'EQN_OF_STATE = "LINEAR"', params]))
   else
-    call test_fixture_init(fx, name, [character(len=60) :: 'KV = 1.0e-4', 'EQN_OF_STATE = "LINEAR"', &
-                                      'KD = 2.0e-5', params])
+    call test_fixture_init(fx, name, ([character(len=60) :: 'KV = 1.0e-4', 'EQN_OF_STATE = "LINEAR"', &
+                                      'KD = 2.0e-5', params]))
   endif
   phys_OBL = .true. ; if (present(physical_OBL)) phys_OBL = physical_OBL
   nullify(c%CS) ; nullify(c%itCS) ; nullify(c%restart)
@@ -1284,9 +1284,9 @@ subroutine test_ml_rad(error)
 
   ustar = 0.01
   do n=1,2
-    call begin(fx, c, "sd_ml_rad"//to_str(n), [character(len=60) :: 'BOTTOMDRAGLAW = False', 'ML_RADIATION = True', &
+    call begin(fx, c, "sd_ml_rad"//to_str(n), ([character(len=60) :: 'BOTTOMDRAGLAW = False', 'ML_RADIATION = True', &
                                                'SIMPLE_TKE_TO_KD = True', 'KD_MAX = 1.0', &
-                                               merge('ML_RAD_KD_MAX = 1.0e-4', 'ML_RAD_KD_MAX = 1.0e-1', n == 1)])
+                                               merge('ML_RAD_KD_MAX = 1.0e-4', 'ML_RAD_KD_MAX = 1.0e-1', n == 1)]))
   nz = fx%GV%ke
     if (n == 1) call check(error, fx%GV%nkml, 0, more="the grid of the fixture has no mixed layers")
     call set_stratified(fx, c, N2_ref)
@@ -1340,9 +1340,9 @@ subroutine test_ml_rad_deep(error)
     lines(5) = 'ML_RAD_BUG = False'
     if (n == 4) lines(5) = 'ML_RAD_APPLY_TKE_DECAY = False'
     if (n == 5) lines(5) = 'ML_RAD_BUG = True'
-    call begin(fx, c, "sd_ml_rad_deep"//to_str(n), [character(len=60) :: lines, &
+    call begin(fx, c, "sd_ml_rad_deep"//to_str(n), ([character(len=60) :: lines, &
                                                    'ML_OMEGA_FRAC = '//to_real(frac(n)), &
-                                                   'ML_RAD_KD_MAX = '//to_real(kdmax(n))])
+                                                   'ML_RAD_KD_MAX = '//to_real(kdmax(n))]))
     nz = fx%GV%ke
     nkml_save = fx%GV%nkml ; nkmb_save = fx%GV%nk_rho_varies
     fx%GV%nkml = 2 ; fx%GV%nk_rho_varies = 3

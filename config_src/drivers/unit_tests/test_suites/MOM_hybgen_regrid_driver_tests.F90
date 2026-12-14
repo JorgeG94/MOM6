@@ -144,7 +144,7 @@ subroutine test_params(error)
   real :: dp0k(5), ds0k(5), target_density(5) ! Parameters that are profiles
   integer :: nk, nsigma ! Parameters that are integers
 
-  call test_fixture_init(fx, "hybgen_params", [character(len=60) :: base_params, match_line])
+  call test_fixture_init(fx, "hybgen_params", ([character(len=60) :: base_params, match_line]))
   call save_shared_grid(fx, gcopy)
   call set_Rlay(fx)
   call init_hybgen_regrid(CS, fx%GV, fx%US, fx%PF)
@@ -227,8 +227,8 @@ subroutine test_equilibrium(error)
   type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
   integer :: i, j ! Grid indices
 
-  call test_fixture_init(fx, "hybgen_equilibrium", [character(len=60) :: 'EQN_OF_STATE = "LINEAR"', &
-                         'HYBGEN_DEEP_DZ_PR0FILE = 200., 10., 10., 10., 10.', match_line])
+  call test_fixture_init(fx, "hybgen_equilibrium", ([character(len=60) :: 'EQN_OF_STATE = "LINEAR"', &
+                         'HYBGEN_DEEP_DZ_PR0FILE = 200., 10., 10., 10., 10.', match_line]))
   call save_shared_grid(fx, gcopy)
   call set_Rlay(fx)
   call init_hybgen_regrid(CS, fx%GV, fx%US, fx%PF)
@@ -314,8 +314,8 @@ subroutine test_driver_vs_column(error)
   ! In cases 4 and 5 the nominal depth is so large or small that the target grid is dilated by the minimum or maximum
   nomd = [depth_m, depth_m, depth_m, 4.0*depth_m, 0.3*depth_m]
   do n = 1, 5
-    call test_fixture_init(fx, "hybgen_driver"//to_string(n), [character(len=60) :: base_params, sigma_line(n), &
-                           match(n)])
+    call test_fixture_init(fx, "hybgen_driver"//to_string(n), ([character(len=60) :: base_params, sigma_line(n), &
+                           match(n)]))
     call save_shared_grid(fx, gcopy)
   call set_Rlay(fx)
     call init_hybgen_regrid(CS, fx%GV, fx%US, fx%PF)
@@ -401,8 +401,8 @@ subroutine test_layer_counts(error)
   real :: h10(10), S10(10) ! The thicknesses [m] and salinities [ppt] of a column with ten layers
   integer :: k
 
-  call test_fixture_init(fx, "hybgen_counts", [character(len=60) :: base_params, match_line, &
-                         'HYBGEN_N_SIGMA = 0'])
+  call test_fixture_init(fx, "hybgen_counts", ([character(len=60) :: base_params, match_line, &
+                         'HYBGEN_N_SIGMA = 0']))
   call save_shared_grid(fx, gcopy)
   call set_Rlay(fx)
   call init_hybgen_regrid(CS, fx%GV, fx%US, fx%PF)
@@ -451,7 +451,7 @@ subroutine test_land(error)
   type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
   integer :: il, jl ! The indices of the land point
 
-  call test_fixture_init(fx, "hybgen_land", [character(len=60) :: base_params, match_line])
+  call test_fixture_init(fx, "hybgen_land", ([character(len=60) :: base_params, match_line]))
   call save_shared_grid(fx, gcopy)
   call set_Rlay(fx)
   call init_hybgen_regrid(CS, fx%GV, fx%US, fx%PF)
@@ -492,8 +492,8 @@ subroutine test_regridding_main(error)
   integer :: nk_shared ! The number of layers of the shared control structure
   integer :: i, j, k ! Grid indices
 
-  call test_fixture_init(fx, "hybgen_main", [character(len=60) :: base_params, match_line, &
-                         'USE_HYBGEN_UNMIX = True'])
+  call test_fixture_init(fx, "hybgen_main", ([character(len=60) :: base_params, match_line, &
+                         'USE_HYBGEN_UNMIX = True']))
   call save_shared_grid(fx, gcopy)
   call set_Rlay(fx)
   call initialize_regridding(CS, fx%G, fx%GV, fx%US, fx%G%max_depth, fx%PF, mdl, "HYBGEN", "", "")
@@ -575,8 +575,8 @@ subroutine test_coord_file(error)
   call write_coord_file(fx, coord_file, [100., 150., 200., 250., 300.], [10., 20., 30., 40., 50.], rho_tgt)
   call test_fixture_end(fx)
 
-  call test_fixture_init(fx, "hybgen_file_read", [character(len=60) :: 'HYBGEN_COORD_FILE = "'//coord_file//'"', &
-                         'HYBGEN_TGT_DENSITY_VAR = "Rho_tgt"', 'HYBGEN_MIN_THICKNESS = 120.'])
+  call test_fixture_init(fx, "hybgen_file_read", ([character(len=60) :: 'HYBGEN_COORD_FILE = "'//coord_file//'"', &
+                         'HYBGEN_TGT_DENSITY_VAR = "Rho_tgt"', 'HYBGEN_MIN_THICKNESS = 120.']))
   call save_shared_grid(fx, gcopy)
   fx%GV%Rlay(:) = 0.0 ! The vertical grid has no information on the target densities
   call init_hybgen_regrid(CS, fx%GV, fx%US, fx%PF)

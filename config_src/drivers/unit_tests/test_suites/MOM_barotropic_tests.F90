@@ -1654,9 +1654,9 @@ subroutine test_clip(error)
     sgn = 1.0 ; if (modulo(pass,2) == 0) sgn = -1.0
     cfac_u = 0.95 ; bug_line = 'ASYMMETRIC_CLIP_BT_BUG = True'
     if (pass > 2) then ; cfac_u = 0.9 ; bug_line = 'ASYMMETRIC_CLIP_BT_BUG = False' ; endif
-    call init_bt(fx, st, "bt_clip", [character(len=60) :: 'USE_BT_CONT_TYPE = False', &
+    call init_bt(fx, st, "bt_clip", ([character(len=60) :: 'USE_BT_CONT_TYPE = False', &
                  'BT_THICK_SCHEME = ARITHMETIC', 'DTBT = 300.0', 'CLIP_BT_VELOCITY = True', 'CFL_TRUNCATE = 0.5', &
-                 'DT_BT_FILTER = 0.0', bug_line])
+                 'DT_BT_FILTER = 0.0', bug_line]))
     call start_bt(fx, st)
     is = fx%G%isc ; js = fx%G%jsc
     do k=1,fx%GV%ke

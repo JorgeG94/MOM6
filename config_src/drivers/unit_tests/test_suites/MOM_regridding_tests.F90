@@ -229,9 +229,9 @@ subroutine check_config(error, name, mode, config, expected, extra)
   type(regridding_CS) :: CS ! The regridding control structure
 
   if (present(extra)) then
-    call init_regrid(fx, CS, name, mode, [character(len=100) :: 'ALE_COORDINATE_CONFIG = "'//config//'"', extra])
+    call init_regrid(fx, CS, name, mode, ([character(len=100) :: 'ALE_COORDINATE_CONFIG = "'//config//'"', extra]))
   else
-    call init_regrid(fx, CS, name, mode, [character(len=100) :: 'ALE_COORDINATE_CONFIG = "'//config//'"'])
+    call init_regrid(fx, CS, name, mode, ([character(len=100) :: 'ALE_COORDINATE_CONFIG = "'//config//'"']))
   endif
   call check(error, get_regrid_size(CS), size(expected), more=config//": number of layers")
   if (get_regrid_size(CS) == size(expected)) &
@@ -327,7 +327,7 @@ subroutine test_zstar_other_nk(error)
   nk_target = [4, 7]
   do n = 1, 2
     call init_regrid(fx, CS, "zstar_nk"//to_string(nk_target(n)), "ZSTAR", &
-                     [character(len=60) :: 'ALE_COORDINATE_CONFIG = "UNIFORM:'//to_string(nk_target(n))//'"'])
+                     ([character(len=60) :: 'ALE_COORDINATE_CONFIG = "UNIFORM:'//to_string(nk_target(n))//'"']))
     call check(error, get_regrid_size(CS), nk_target(n), more="number of layers of the target grid")
     call set_layers(fx, h)
     call regrid_state(fx, CS, remapCS, h, tv, h_new, dzI)
@@ -876,9 +876,9 @@ subroutine test_hycom1(error)
   do n = 1, 2
     ! The column thickness changes in the regridding in the first case, which keeps the original bug, and
     ! cannot in the second, where the thickness is conserved exactly.
-    call init_regrid(fx, CS, "hycom1_main"//to_string(n), "HYCOM1", [character(len=100) :: &
+    call init_regrid(fx, CS, "hycom1_main"//to_string(n), "HYCOM1", ([character(len=100) :: &
                      'EQN_OF_STATE = "LINEAR"', 'ALE_COORDINATE_CONFIG = "HYBRID:./hycom1_regrid_test.nc,rho,dz"', &
-                     'HYCOM1_REGRID_CONSERVATION_BUG = '//merge("True ", "False", n==1)])
+                     'HYCOM1_REGRID_CONSERVATION_BUG = '//merge("True ", "False", n==1)]))
     call check(error, get_regrid_size(CS), 5, more="HyCOM1 layers")
     call check_real_array(error, getCoordinateInterfaces(CS, undo_scaling=.true.), &
                           [0., 100., 250., 500., 800., 1000.], more="HyCOM1 nominal interfaces", thr=1.0e-9)
@@ -969,8 +969,8 @@ subroutine test_hycom1_3d(error)
   config_1d(2) = 'ALE_COORDINATE_CONFIG = "HYBRID:./hycom1_1d_test.nc,rho,FNC1:2,1000.0,1.0,0.01"'
   config_3d(2) = 'ALE_COORDINATE_CONFIG = "HYBRID_3D:./hycom1_3d_test.nc,rho3d,FNC1:2,1000.0,1.0,0.01"'
   do n = 1, 2
-    call init_regrid(fx, CS, "hycom1_1d"//to_string(n), "HYCOM1", [character(len=100) :: &
-                     'EQN_OF_STATE = "LINEAR"', 'HYCOM1_REGRID_CONSERVATION_BUG = False', config_1d(n)])
+    call init_regrid(fx, CS, "hycom1_1d"//to_string(n), "HYCOM1", ([character(len=100) :: &
+                     'EQN_OF_STATE = "LINEAR"', 'HYCOM1_REGRID_CONSERVATION_BUG = False', config_1d(n)]))
     call set_layers(fx, h)
     call set_linear_state(fx, h, EOS, tv)
     call initialize_remapping(remapCS, "PLM", answer_date=99991231)
@@ -978,8 +978,8 @@ subroutine test_hycom1_3d(error)
     call end_regridding(CS)
     call test_fixture_end(fx)
 
-    call init_regrid(fx, CS, "hycom1_3d"//to_string(n), "HYCOM1", [character(len=100) :: &
-                     'EQN_OF_STATE = "LINEAR"', 'HYCOM1_REGRID_CONSERVATION_BUG = False', config_3d(n)])
+    call init_regrid(fx, CS, "hycom1_3d"//to_string(n), "HYCOM1", ([character(len=100) :: &
+                     'EQN_OF_STATE = "LINEAR"', 'HYCOM1_REGRID_CONSERVATION_BUG = False', config_3d(n)]))
     call check_real_array(error, getCoordinateResolution(CS, undo_scaling=.true.), &
                           res_nominal(:,n), &
                           more="nominal 1-d resolution of the 3-d coordinate", thr=1.0e-9)
@@ -1020,9 +1020,9 @@ subroutine test_hycom1_shallow(error)
   shallow(1) = 'SHALLOW_ALE_RESOLUTION = 250., 250., 250., 250., 250.'
   shallow(2) = 'SHALLOW_ALE_RESOLUTION = 50., 50., 50., 50., 50.'
   do n = 1, 2
-    call init_regrid(fx, CS, "hycom1_shallow"//to_string(n), "HYCOM1", [character(len=100) :: &
+    call init_regrid(fx, CS, "hycom1_shallow"//to_string(n), "HYCOM1", ([character(len=100) :: &
                      'EQN_OF_STATE = "LINEAR"', 'HYCOM1_REGRID_CONSERVATION_BUG = False', &
-                     'ALE_COORDINATE_CONFIG = "HYBRID:./hycom1_shallow_test.nc,rho,dz"', trim(shallow(n))])
+                     'ALE_COORDINATE_CONFIG = "HYBRID:./hycom1_shallow_test.nc,rho,dz"', trim(shallow(n))]))
     call set_layers(fx, h)
     call set_linear_state(fx, h, EOS, tv)
     call initialize_remapping(remapCS, "PLM", answer_date=99991231)
@@ -1088,12 +1088,12 @@ subroutine round_trip(error, mode, file, res_line)
   type(test_fixture_type) :: fx ! The test fixture
   type(regridding_CS) :: CS, CS2 ! The regridding control structures that are written and read
 
-  call init_regrid(fx, CS, "round_trip_write_"//mode, mode, [character(len=60) :: 'ALE_COORDINATE_CONFIG = "PARAM"', &
-                   res_line])
+  call init_regrid(fx, CS, "round_trip_write_"//mode, mode, ([character(len=60) :: 'ALE_COORDINATE_CONFIG = "PARAM"', &
+                   res_line]))
   call write_regrid_file(CS, fx%GV, "./"//file)
   call test_fixture_end(fx)
   call init_regrid(fx, CS2, "round_trip_read_"//mode, mode, &
-                   [character(len=60) :: 'ALE_COORDINATE_CONFIG = "FILE:./'//file//',ds"'])
+                   ([character(len=60) :: 'ALE_COORDINATE_CONFIG = "FILE:./'//file//',ds"']))
   call check(error, get_regrid_size(CS2), get_regrid_size(CS), more=mode//": layers read from the file")
   call check_real_array(error, getCoordinateResolution(CS2, undo_scaling=.true.), &
                         getCoordinateResolution(CS, undo_scaling=.true.), &
@@ -1137,10 +1137,10 @@ subroutine test_max_depths(error)
   z_lim(:,1) = [80., 200., 400., 700.] ; z_lim(:,2) = [2., 103., 303., 602.] ; z_lim(:,3) = z_lim(:,1)
   z_lim(:,4) = z_lim(:,1)
   do n = 1, 4
-    call init_regrid(fx, CS, "max_depths"//to_string(n), "HYCOM1", [character(len=90) :: &
+    call init_regrid(fx, CS, "max_depths"//to_string(n), "HYCOM1", ([character(len=90) :: &
                      'EQN_OF_STATE = "LINEAR"', 'ALE_COORDINATE_CONFIG = "HYBRID:./max_depths_test.nc,rho,dz"', &
                      'MAXIMUM_INTERFACE_DEPTHS = 0., 80., 200., 400., 700., 1000.', &
-                     'HYCOM1_REGRID_CONSERVATION_BUG = False', trim(depth_cfg(n))])
+                     'HYCOM1_REGRID_CONSERVATION_BUG = False', trim(depth_cfg(n))]))
     call set_layers(fx, h)
     call set_linear_state(fx, h, EOS, tv)
     call initialize_remapping(remapCS, "PLM", answer_date=99991231)
@@ -1171,10 +1171,10 @@ subroutine test_max_depths(error)
   h_lim(:,1) = [220., 220., 220., 220., 1000.] ; h_lim(:,2) = h_lim(:,1) ; h_lim(:,3) = [100., 150., 200., 250., 300.]
   h_lim(:,4) = h_lim(:,1)
   do n = 1, 4
-    call init_regrid(fx, CS, "max_thickness"//to_string(n), "HYCOM1", [character(len=90) :: &
+    call init_regrid(fx, CS, "max_thickness"//to_string(n), "HYCOM1", ([character(len=90) :: &
                      'EQN_OF_STATE = "LINEAR"', 'ALE_COORDINATE_CONFIG = "HYBRID:./max_depths_test.nc,rho,dz"', &
                      'MAX_LAYER_THICKNESS = 220., 220., 220., 220., 1000.', &
-                     'HYCOM1_REGRID_CONSERVATION_BUG = False', trim(thick_cfg(n))])
+                     'HYCOM1_REGRID_CONSERVATION_BUG = False', trim(thick_cfg(n))]))
     call set_layers(fx, h)
     call set_linear_state(fx, h, EOS, tv)
     call initialize_remapping(remapCS, "PLM", answer_date=99991231)
@@ -1423,20 +1423,20 @@ subroutine test_woa_tables(error)
   integer :: n ! A table index
 
   do n=1,3
-    call test_fixture_init(fx, "woa_shallow"//to_string(n), [character(len=60) :: &
-                           'ALE_COORDINATE_CONFIG = "'//trim(cfg(n))//'"'])
+    call test_fixture_init(fx, "woa_shallow"//to_string(n), ([character(len=60) :: &
+                           'ALE_COORDINATE_CONFIG = "'//trim(cfg(n))//'"']))
     call initialize_regridding(CS, fx%G, fx%GV, fx%US, 1000.0*fx%US%m_to_Z, fx%PF, mdl, "ZSTAR", "", "")
     r_shallow = getCoordinateResolution(CS, undo_scaling=.true.)
     call end_regridding(CS)
     call test_fixture_end(fx)
-    call test_fixture_init(fx, "woa_deep"//to_string(n), [character(len=60) :: &
-                           'ALE_COORDINATE_CONFIG = "'//trim(cfg(n))//'"'])
+    call test_fixture_init(fx, "woa_deep"//to_string(n), ([character(len=60) :: &
+                           'ALE_COORDINATE_CONFIG = "'//trim(cfg(n))//'"']))
     call initialize_regridding(CS, fx%G, fx%GV, fx%US, 9500.0*fx%US%m_to_Z, fx%PF, mdl, "ZSTAR", "", "")
     r_deep = getCoordinateResolution(CS, undo_scaling=.true.)
     call end_regridding(CS)
     call test_fixture_end(fx)
-    call test_fixture_init(fx, "woa_ten"//to_string(n), [character(len=60) :: &
-                           'ALE_COORDINATE_CONFIG = "'//trim(cfg(n))//':10"'])
+    call test_fixture_init(fx, "woa_ten"//to_string(n), ([character(len=60) :: &
+                           'ALE_COORDINATE_CONFIG = "'//trim(cfg(n))//':10"']))
     call initialize_regridding(CS, fx%G, fx%GV, fx%US, 9500.0*fx%US%m_to_Z, fx%PF, mdl, "ZSTAR", "", "")
     r_ten = getCoordinateResolution(CS, undo_scaling=.true.)
     call end_regridding(CS)
@@ -1521,9 +1521,9 @@ subroutine test_hycom1_map(error)
   call set_layers(fx, h)
   call test_fixture_end(fx)
   do n=1,3
-    call init_regrid(fx, CS, "hycom1_map_ref"//to_string(n), "HYCOM1", [character(len=100) :: &
+    call init_regrid(fx, CS, "hycom1_map_ref"//to_string(n), "HYCOM1", ([character(len=100) :: &
                      'EQN_OF_STATE = "LINEAR"', 'HYCOM1_REGRID_CONSERVATION_BUG = False', &
-                     'ALE_COORDINATE_CONFIG = "HYBRID:./hycom1_map_ref'//to_string(n)//'.nc,rho,dz"'])
+                     'ALE_COORDINATE_CONFIG = "HYBRID:./hycom1_map_ref'//to_string(n)//'.nc,rho,dz"']))
     call set_linear_state(fx, h, EOS, tv)
     call initialize_remapping(remapCS, "PLM", answer_date=99991231)
     call regrid_state(fx, CS, remapCS, h, tv, h_new, dzI_ref)

@@ -120,7 +120,7 @@ function with_defaults(extra) result(lines)
     enddo
     if (.not.overridden) lines = [ lines, base_lines(n) ]
   enddo
-  do m=1,size(extra) ; lines = [ lines, [ character(len=100) :: extra(m) ] ] ; enddo
+  do m=1,size(extra) ; lines = [ character(len=100) :: lines, extra(m) ] ; enddo
 end function with_defaults
 
 !> The smooth concentration of the first tracer, which is periodic in x and has the same values in the halos at the
@@ -585,8 +585,8 @@ subroutine test_no_converge(error)
   ! The first pass has only one iteration, and the second has many but stops at once because the remaining transport
   ! is below the minimum residual, which is larger than any transport of the domain.
   do pass=1,2
-    call begin(o, "offline_no_converge", [character(len=100) :: merge('NUM_OFF_ITER = 1               ', &
-               'MIN_RESIDUAL_TRANSPORT = 1.0e30', pass == 1), 'PRINT_ADV_OFFLINE = True'])
+    call begin(o, "offline_no_converge", ([character(len=100) :: merge('NUM_OFF_ITER = 1               ', &
+               'MIN_RESIDUAL_TRANSPORT = 1.0e30', pass == 1), 'PRINT_ADV_OFFLINE = True']))
     associate (G => o%p%fx%G, GV => o%p%fx%GV, US => o%p%fx%US)
       call set_transports(o, 2.0)
       uh0 = o%uh ; vh0 = o%vh
@@ -626,8 +626,8 @@ subroutine test_redistribute(error)
   integer :: m, verb
 
   do m=1,4
-    call begin(o, "offline_redistribute", [character(len=100) :: 'NUM_OFF_ITER = 1', 'PRINT_ADV_OFFLINE = True', &
-               'REDISTRIBUTE_METHOD = "'//trim(methods(m))//'"'])
+    call begin(o, "offline_redistribute", ([character(len=100) :: 'NUM_OFF_ITER = 1', 'PRINT_ADV_OFFLINE = True', &
+               'REDISTRIBUTE_METHOD = "'//trim(methods(m))//'"']))
     ! The order of the horizontal directions differs between the methods, and the last one prints debugging output
     call insert_offline_main(o%off, x_before_y=(m /= 3 .and. m /= 4), debug=(m == 4))
     associate (G => o%p%fx%G, GV => o%p%fx%GV, US => o%p%fx%US)

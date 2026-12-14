@@ -58,7 +58,7 @@ subroutine test_topography_choices(error)
            'MINIMUM_DEPTH = 0.0', 'MINIMUM_DEPTH = 0.0', 'DUMBBELL_FRACTION = 0.5', &
            'DENSE_WATER_DOMAIN_PARAMS = 0.3, 0.2, 0.1, 0.2, 0.2', 'NL_ROUGHNESS_AMP = 0.0', 'MINIMUM_DEPTH = 0.0']
   do n=1,size(configs)
-    call test_fixture_init(fx, "topo_choice", [character(len=60) :: configs(n), extra(n), 'MAXIMUM_DEPTH = 1000.0'])
+    call test_fixture_init(fx, "topo_choice", ([character(len=60) :: configs(n), extra(n), 'MAXIMUM_DEPTH = 1000.0']))
     call build_dyn_grid(fx, dG)
     i0 = dG%isc - 1 ; j0 = dG%jsc - 1
     n_wet = 0
@@ -173,10 +173,10 @@ subroutine test_obc_masks(error)
   do n=1,2
     bug_line = 'OBC_PROJECTION_BUG = False'
     if (n == 2) bug_line = 'OBC_PROJECTION_BUG = True'
-    call test_fixture_init(fx, "fixed_obc", [character(len=60) :: 'TOPO_CONFIG = "file"', &
+    call test_fixture_init(fx, "fixed_obc", ([character(len=60) :: 'TOPO_CONFIG = "file"', &
                            'TOPO_FILE = "fixed_init_obc_topog.nc"', 'MAXIMUM_DEPTH = 1000.0', bug_line, &
                            'REENTRANT_X = False', 'OBC_NUMBER_OF_SEGMENTS = 1', &
-                           'OBC_SEGMENT_001 = "I=N,J=0:N,FLATHER"'])
+                           'OBC_SEGMENT_001 = "I=N,J=0:N,FLATHER"']))
     call build_dyn_grid(fx, dG, OBC=OBC)
     i0 = dG%isc - 1 ; j0 = dG%jsc - 1
     call check(error, associated(OBC), .true., more="open boundaries were set up")

@@ -181,14 +181,14 @@ subroutine open_test_params(PF, name, params)
 
   call test_infra_init()
   allocate(lines(0))
-  if (present(params)) lines = [ lines, [ character(len=200) :: params ] ]
+  if (present(params)) lines = [ character(len=200) :: lines, params ]
   if (allocated(grid_params)) then
     do n = 1, size(grid_params)
       if (.not.sets_param(lines, grid_params(n))) lines = [ lines, grid_params(n) ]
     enddo
   endif
   do n = 1, size(default_params)
-    if (.not.sets_param(lines, default_params(n))) lines = [ lines, [ character(len=200) :: default_params(n) ] ]
+    if (.not.sets_param(lines, default_params(n))) lines = [ character(len=200) :: lines, default_params(n) ]
   enddo
 
   filename = trim(name)//'_input'

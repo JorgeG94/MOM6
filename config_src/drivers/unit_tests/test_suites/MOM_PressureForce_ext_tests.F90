@@ -524,11 +524,11 @@ subroutine test_tides(error)
 
   do n=1,4 ; do bq=0,1 ; do sal=0,1
     label = "date "//trim(to_string(dates(n)))//", gradient form "//to_string(bq)//", SAL "//to_string(sal)
-    call init_pf(fx, st, "pf_ext_tides", [ character(len=60) :: 'TIDES = True', 'TIDE_M2 = True', 'TIDE_K1 = True', &
+    call init_pf(fx, st, "pf_ext_tides", ([ character(len=60) :: 'TIDES = True', 'TIDE_M2 = True', 'TIDE_K1 = True', &
                  'TIDES_ANSWER_DATE = '//trim(to_string(dates(n))), &
                  merge('BOUSSINESQ_SAL_TIDES = True ', 'BOUSSINESQ_SAL_TIDES = False', bq == 1), &
                  merge('CALCULATE_SAL = True ', 'CALCULATE_SAL = False', sal == 1), &
-                 'SAL_SCALAR_APPROX = True', 'SAL_SCALAR_VALUE = 0.1' ], use_sal=(sal == 1), use_tides=.true.)
+                 'SAL_SCALAR_APPROX = True', 'SAL_SCALAR_VALUE = 0.1' ]), use_sal=(sal == 1), use_tides=.true.)
     ! BOUSSINESQ_SAL_TIDES only applies to the Boussinesq equations and to answer dates after 20250131.  With earlier
     ! dates the code both shifts the interfaces by the tide and adds its gradient, so the cases are skipped.
     if ((bq == 1) .and. ((.not.fx%GV%Boussinesq) .or. (dates(n) <= 20250131))) then
@@ -648,11 +648,11 @@ subroutine test_stanley(error)
     ! Case 1: no Stanley correction, 2: Stanley with zero variance, 3: Stanley with variance of 0.5 degC2, and
     ! 4: Stanley with twice that variance
     if (m == 1) then
-      call open_opt(fx, st, "pf_ext_stanley", o, [ character(len=60) :: wright_lines, &
-                    'STOCH_EOS = True', merge('USE_STANLEY_PGF = False', 'USE_STANLEY_PGF = True ', n==1)], .false.)
+      call open_opt(fx, st, "pf_ext_stanley", o, ([ character(len=60) :: wright_lines, &
+                    'STOCH_EOS = True', merge('USE_STANLEY_PGF = False', 'USE_STANLEY_PGF = True ', n==1)]), .false.)
     else
-      call open_opt(fx, st, "pf_ext_stanley", o, [ character(len=60) :: linear_lines, &
-                    'STOCH_EOS = True', merge('USE_STANLEY_PGF = False', 'USE_STANLEY_PGF = True ', n==1)], .false.)
+      call open_opt(fx, st, "pf_ext_stanley", o, ([ character(len=60) :: linear_lines, &
+                    'STOCH_EOS = True', merge('USE_STANLEY_PGF = False', 'USE_STANLEY_PGF = True ', n==1)]), .false.)
     endif
     bous = fx%GV%Boussinesq
     if (.not.bous) then
@@ -709,7 +709,7 @@ subroutine test_gfs_eos(error)
 
   gfs = 0.5
   do n=1,2
-    call init_pf(fx, st, "pf_ext_gfs", [ character(len=60) :: linear_lines ], gfs=gfs)
+    call init_pf(fx, st, "pf_ext_gfs", ([ character(len=60) :: linear_lines ]), gfs=gfs)
     call set_eos_state(fx, st, 0.0, 0.4)
     sc%dh1 = 0.01 ; sc%dS_k = 0.4
     dp = 0.0

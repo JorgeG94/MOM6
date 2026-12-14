@@ -67,12 +67,12 @@ subroutine run_shear(name, extra, mode, res, no_shear, fingers)
     case ("ale")
       call begin(fx, c, name, extra)
     case ("legacy")
-      call begin(fx, c, name, [character(len=60) :: 'USE_LEGACY_DIABATIC_DRIVER = True', extra])
+      call begin(fx, c, name, ([character(len=60) :: 'USE_LEGACY_DIABATIC_DRIVER = True', extra]))
     case ("layered")
-      call begin(fx, c, name, lay_params([character(len=60) :: 'KD = 1.0e-5', 'KD_MIN = 1.0e-5', extra]), ALE=.false.)
+      call begin(fx, c, name, lay_params(([character(len=60) :: 'KD = 1.0e-5', 'KD_MIN = 1.0e-5', extra])), ALE=.false.)
     case default
-      call begin(fx, c, name, lay_params([character(len=60) :: 'KD = 1.0e-5', 'KD_MIN = 1.0e-5', &
-                 'BULK_RI_ML = 0.05', 'ML_MIX_FIRST = 0.5', extra]), ALE=.false., nkml=1, nkbl=2)
+      call begin(fx, c, name, lay_params(([character(len=60) :: 'KD = 1.0e-5', 'KD_MIN = 1.0e-5', &
+                 'BULK_RI_ML = 0.05', 'ML_MIX_FIRST = 0.5', extra])), ALE=.false., nkml=1, nkbl=2)
   end select
   is = fx%G%isc ; js = fx%G%jsc
   if (mode(1:3) == "lay") then
@@ -119,7 +119,7 @@ subroutine test_kappa_shear_ale(error)
   call run_shear("dsh_ref", [character(len=60) :: 'KV = 1.0e-4'], "ale", ref)
   call run_shear("dsh_ks", ks_params(), "ale", ks)
   call run_shear("dsh_ks_calm", ks_params(), "ale", calm, no_shear=.true.)
-  call run_shear("dsh_ks_geo", [character(len=60) :: ks_params(), 'DO_GEOTHERMAL = True', 'GEOTHERMAL_SCALE = 0.1'], &
+  call run_shear("dsh_ks_geo", ([character(len=60) :: ks_params(), 'DO_GEOTHERMAL = True', 'GEOTHERMAL_SCALE = 0.1']), &
                  "ale", geo)
   call check_real(error, ks%heat, 0.0, thr=1.0e-9 * 4.0e14, more="kappa shear conserves heat [J m-2]")
   call check_real(error, ks%salt, 0.0, thr=1.0e-12, more="kappa shear conserves salt (relative)")
@@ -142,10 +142,10 @@ subroutine test_kappa_shear_legacy(error)
 
   call run_shear("dsh_lks_std", ks_params(), "ale", std)
   call run_shear("dsh_lks_leg", ks_params(), "legacy", leg)
-  call run_shear("dsh_lks_gstd", [character(len=60) :: ks_params(), 'DO_GEOTHERMAL = True', &
-                 'GEOTHERMAL_SCALE = 0.1'], "ale", geo_std)
-  call run_shear("dsh_lks_gleg", [character(len=60) :: ks_params(), 'DO_GEOTHERMAL = True', &
-                 'GEOTHERMAL_SCALE = 0.1'], "legacy", geo_leg)
+  call run_shear("dsh_lks_gstd", ([character(len=60) :: ks_params(), 'DO_GEOTHERMAL = True', &
+                 'GEOTHERMAL_SCALE = 0.1']), "ale", geo_std)
+  call run_shear("dsh_lks_gleg", ([character(len=60) :: ks_params(), 'DO_GEOTHERMAL = True', &
+                 'GEOTHERMAL_SCALE = 0.1']), "legacy", geo_leg)
   call check_real(error, leg%heat, 0.0, thr=1.0e-9 * 4.0e14, more="legacy kappa shear conserves heat [J m-2]")
   call check_real(error, leg%salt, 0.0, thr=1.0e-12, more="legacy kappa shear conserves salt (relative)")
   call check_real_array(error, leg%T, std%T, thr=1.0e-6, more="legacy kappa shear gives the temperature [degC]")
@@ -220,7 +220,7 @@ subroutine test_kpp_ddiff(error)
   call run_shear("dsh_dd_ref", [character(len=60) :: 'USE_KPP = True', 'KD = 1.0e-5'], "ale", ref, &
                  no_shear=.true., fingers=.true.)
   call run_shear("dsh_dd", kpp, "ale", dd, no_shear=.true., fingers=.true.)
-  call run_shear("dsh_dd_dbg", [character(len=60) :: kpp, 'DEBUG = True', 'DEBUG_CONSERVATION = True'], "ale", &
+  call run_shear("dsh_dd_dbg", ([character(len=60) :: kpp, 'DEBUG = True', 'DEBUG_CONSERVATION = True']), "ale", &
                  dd_dbg, no_shear=.true., fingers=.true.)
   call check_real(error, dd%heat, 0.0, thr=1.0e-9 * 4.0e14, more="KPP with double diffusion conserves heat [J m-2]")
   call check_real(error, dd%salt, 0.0, thr=1.0e-12, more="KPP with double diffusion conserves salt (relative)")

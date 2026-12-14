@@ -133,7 +133,7 @@ subroutine begin_case(fx, st, scheme, ntr, extra, tr2_scheme)
   allocate(lines(3))
   lines(1) = 'DT = 3000.' ; lines(2) = 'TRACER_ADVECTION_SCHEME = "'//trim(scheme)//'"'
   lines(3) = 'TRACER_ADVECT_RESIDUAL_BUG = False'
-  if (present(extra)) lines = [ lines, [ character(len=100) :: extra ] ]
+  if (present(extra)) lines = [ character(len=100) :: lines, extra ]
   call test_fixture_init(fx, "tracer_advect", lines)
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed ; nz = fx%GV%ke
   IsdB = fx%G%IsdB ; IedB = fx%G%IedB ; JsdB = fx%G%JsdB ; JedB = fx%G%JedB

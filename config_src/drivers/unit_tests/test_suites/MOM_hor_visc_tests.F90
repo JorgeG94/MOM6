@@ -165,7 +165,7 @@ subroutine hv_setup(fx, st, name, lines, ADp, opened)
   logical :: open_here ! True if the fixture is opened here
 
   open_here = .true. ; if (present(opened)) open_here = .not.opened
-  if (open_here) call test_fixture_init(fx, name, [ character(len=100) :: base_lines, lines ])
+  if (open_here) call test_fixture_init(fx, name, ([ character(len=100) :: base_lines, lines ]))
   call hor_visc_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, st%CS, ADp)
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed
   IsdB = fx%G%IsdB ; IedB = fx%G%IedB ; JsdB = fx%G%JsdB ; JedB = fx%G%JedB ; nz = fx%GV%ke
@@ -522,8 +522,8 @@ subroutine test_laplacian_modes(error)
   real :: dxm, dym, lx, ly, kw
   integer :: i, j, n, m
 
-  call hv_setup(fx, st, "hv_lapmodes", [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
-                                        'KH = '//to_string(kh)])
+  call hv_setup(fx, st, "hv_lapmodes", ([character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
+                                        'KH = '//to_string(kh)]))
   call grid_mks(fx, dxm, dym)
   lx = real(n_i(fx)) * dxm ; ly = real(n_j(fx)) * dym
   call alloc_u(fx, expu) ; call alloc_v(fx, expv)
@@ -562,8 +562,8 @@ subroutine test_biharmonic_modes(error)
   real :: dxm, dym, lx, ly, kw
   integer :: i, j, n, m
 
-  call hv_setup(fx, st, "hv_bihmodes", [character(len=60) :: 'LAPLACIAN = False', 'BIHARMONIC = True', &
-                                        'AH = '//to_string(ah)])
+  call hv_setup(fx, st, "hv_bihmodes", ([character(len=60) :: 'LAPLACIAN = False', 'BIHARMONIC = True', &
+                                        'AH = '//to_string(ah)]))
   call grid_mks(fx, dxm, dym)
   lx = real(n_i(fx)) * dxm ; ly = real(n_j(fx)) * dym
   call alloc_u(fx, expu) ; call alloc_v(fx, expv)
@@ -619,8 +619,8 @@ subroutine test_bounds(error)
                                                    'AH = 1.0e18'])
       case (5) ; call hv_setup(fx, st, "hv_bnd5", [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = True', &
                                                    'KH = 1.0e9', 'AH = 1.0e18'])
-      case (6) ; call hv_setup(fx, st, "hv_bnd6", [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = True', &
-                                                   'KH = '//to_string(0.5*kh_max), 'AH = 1.0e18'])
+      case (6) ; call hv_setup(fx, st, "hv_bnd6", ([character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = True', &
+                                                   'KH = '//to_string(0.5*kh_max), 'AH = 1.0e18']))
       case (7) ; call hv_setup(fx, st, "hv_bnd7", [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
                                                    'KH = 0.0', 'KH_BG_MIN = 2.0e3'])
     end select
@@ -790,11 +790,11 @@ subroutine test_leith(error)
   integer :: j, nj, icase, i, i0
 
   do icase=1,3
-    call hv_setup(fx, st, "hv_leith"//to_string(icase), [character(len=60) :: 'LAPLACIAN = True', &
+    call hv_setup(fx, st, "hv_leith"//to_string(icase), ([character(len=60) :: 'LAPLACIAN = True', &
                   'BIHARMONIC = False', &
                   'LEITH_KH = True', 'LEITH_LAP_CONST = 1.0', &
                   'USE_BETA_IN_LEITH = '//merge('False', 'True ', icase==2), &
-                  'USE_CIRCULATION_IN_HORVISC = '//merge('True ', 'False', icase==3)])
+                  'USE_CIRCULATION_IN_HORVISC = '//merge('True ', 'False', icase==3)]))
     call grid_mks(fx, dxm, dym) ; nj = n_j(fx)
     call check_real(error, fx%G%dF_dy(fx%G%isc,fx%G%jsc) * fx%US%m_to_L * fx%US%s_to_T, beta, thr=1.0e-18, &
                     more="the grid has the beta that the Leith viscosity uses")
@@ -1021,9 +1021,9 @@ subroutine test_noslip(error)
   integer :: icase, j, nj
 
   do icase=1,2
-    call hv_setup(fx, st, "hv_noslip"//to_string(icase), [character(len=60) :: 'LAPLACIAN = True', &
+    call hv_setup(fx, st, "hv_noslip"//to_string(icase), ([character(len=60) :: 'LAPLACIAN = True', &
                   'BIHARMONIC = False', &
-                  'KH = 1.0e4', 'NOSLIP = '//merge('True ', 'False', icase==1)])
+                  'KH = 1.0e4', 'NOSLIP = '//merge('True ', 'False', icase==1)]))
     call grid_mks(fx, dxm, dym) ; nj = n_j(fx)
     call alloc_u(fx, expu)
     st%vm(:,:) = 0.0 ; st%um(:,:) = 0.0
@@ -1191,8 +1191,8 @@ subroutine test_variants(error)
   extra(4) = 'USE_LAND_MASK_FOR_HVISC = False' ; extra(5) = 'BETTER_FRICTWORK = True'
   extra(6) = 'FRICTWORK_BUG = True' ; extra(7) = 'DEBUG = True'
   do icase=1,7
-    call hv_setup(fx, st, "hv_var"//to_string(icase), [character(len=60) :: lines, extra(icase), &
-                  'SMAGORINSKY_AH = True', 'SMAG_BI_CONST = 0.06'])
+    call hv_setup(fx, st, "hv_var"//to_string(icase), ([character(len=60) :: lines, extra(icase), &
+                  'SMAGORINSKY_AH = True', 'SMAG_BI_CONST = 0.06']))
     call alloc_meke_source(fx, st, .true.)
     call set_random_flow(fx, st, .true.)
     ! The flow and the layer thicknesses differ from layer to layer, so that an error in the index of a layer in
@@ -1313,9 +1313,9 @@ subroutine test_ebt_backscatter(error)
 
   do icase=1,4
     ah = 1.0e13 ; if (icase == 3) ah = 1.0e16
-    call hv_setup(fx, st, "hv_ebt"//to_string(icase), [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = True', &
+    call hv_setup(fx, st, "hv_ebt"//to_string(icase), ([character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = True', &
                   'USE_MEKE = True', 'EY24_EBT_BS = True', 'KH = 1.0e3', 'AH = '//to_string(ah), &
-                  'KILL_SWITCH_COEF = 0.5', 'KILL_SWITCH_TIMESCALE = 100.0'])
+                  'KILL_SWITCH_COEF = 0.5', 'KILL_SWITCH_TIMESCALE = 100.0']))
     call grid_mks(fx, dxm, dym)
     lx = real(n_i(fx)) * dxm ; ly = real(n_j(fx)) * dym
     lmy = lam(pi/ly, dym) ; lmx = lam(2.0*pi/lx, dxm)
@@ -1369,9 +1369,10 @@ subroutine test_cont_thick(error)
   integer :: icase, i, j
 
   do icase=1,2
-    call hv_setup(fx, st, "hv_cont"//to_string(icase), [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
+    call hv_setup(fx, st, "hv_cont"//to_string(icase), &
+        ([character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
                   'KH = 1.0e4', 'USE_CONT_THICKNESS = True', &
-                  'USE_CONT_THICKNESS_BUG = '//merge('True ', 'False', icase==1)])
+                  'USE_CONT_THICKNESS_BUG = '//merge('True ', 'False', icase==1)]))
     call grid_mks(fx, dxm, dym)
     lx = real(n_i(fx)) * dxm ; ly = real(n_j(fx)) * dym
     allocate(hu(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke), source=2.0*h_m*fx%GV%m_to_H)
@@ -1433,8 +1434,8 @@ subroutine test_smooth_gme(error)
 
   do icase=1,3
     nsmooth = 1 ; if (icase == 2) nsmooth = 2
-    call hv_setup(fx, st, "hv_gme"//to_string(icase), [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
-                  'USE_GME = True', 'GME_NUM_SMOOTHINGS = '//to_string(nsmooth)])
+    call hv_setup(fx, st, "hv_gme"//to_string(icase), ([character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
+                  'USE_GME = True', 'GME_NUM_SMOOTHINGS = '//to_string(nsmooth)]))
     allocate(flux_h(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
     allocate(flux_q(fx%G%IsdB:fx%G%IedB,fx%G%JsdB:fx%G%JedB), source=0.0)
     i0 = fx%G%isc + 2

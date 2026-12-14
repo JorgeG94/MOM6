@@ -60,8 +60,8 @@ subroutine write_offline_files(fx, prefix, h, uh, vh, temp, salt, Kd, mout, min_
   integer :: nt, it
 
   nt = size(h, 4)
-  call remove_files([character(len=100) :: trim(prefix)//"_sum.nc", trim(prefix)//"_snap.nc", &
-                     trim(prefix)//"_mean.nc", trim(prefix)//"_surf.nc"])
+  call remove_files(([character(len=100) :: trim(prefix)//"_sum.nc", trim(prefix)//"_snap.nc", &
+                     trim(prefix)//"_mean.nc", trim(prefix)//"_surf.nc"]))
 
   vars(1) = var_desc("uhtr_sum", units="kg", longname="Zonal mass transport", hor_grid='u', z_grid='L')
   vars(2) = var_desc("vhtr_sum", units="kg", longname="Meridional mass transport", hor_grid='v', z_grid='L')

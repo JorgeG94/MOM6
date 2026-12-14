@@ -514,10 +514,10 @@ subroutine init_kernel_optics(fx, name, nbands, extra, CS, optics)
   type(optics_type),       intent(inout) :: optics !< The optics
 
   if (nbands == 2) then
-    call test_fixture_init(fx, name, [character(len=60) :: 'EXP_OPACITY_SCHEME = "DOUBLE_EXP"', &
-        'PEN_SW_SCALE = 10.0', 'PEN_SW_SCALE_2ND = 50.0', 'SW_1ST_EXP_RATIO = 0.5', 'PEN_SW_NBANDS = 2', extra])
+    call test_fixture_init(fx, name, ([character(len=60) :: 'EXP_OPACITY_SCHEME = "DOUBLE_EXP"', &
+        'PEN_SW_SCALE = 10.0', 'PEN_SW_SCALE_2ND = 50.0', 'SW_1ST_EXP_RATIO = 0.5', 'PEN_SW_NBANDS = 2', extra]))
   else
-    call test_fixture_init(fx, name, [character(len=60) :: 'PEN_SW_SCALE = 10.0', 'PEN_SW_NBANDS = 1', extra])
+    call test_fixture_init(fx, name, ([character(len=60) :: 'PEN_SW_SCALE = 10.0', 'PEN_SW_NBANDS = 1', extra]))
   endif
   call opacity_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS, optics)
 end subroutine init_kernel_optics

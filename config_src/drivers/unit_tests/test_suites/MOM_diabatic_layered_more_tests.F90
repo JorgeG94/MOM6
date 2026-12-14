@@ -168,8 +168,8 @@ subroutine run_bml(name, extra, res)
   real :: heat0, depth0 ! The initial heat [J m-2] and depth [m] of the column
   integer :: is, js
 
-  call begin(fx, c, name, lay_params([character(len=60) :: 'KD = 1.0e-4', 'KD_MIN = 1.0e-4', 'BULK_RI_ML = 0.05', &
-             extra]), ALE=.false., nkml=1, nkbl=2)
+  call begin(fx, c, name, lay_params(([character(len=60) :: 'KD = 1.0e-4', 'KD_MIN = 1.0e-4', 'BULK_RI_ML = 0.05', &
+             extra])), ALE=.false., nkml=1, nkbl=2)
   call set_state(fx, c, 3)
   is = fx%G%isc ; js = fx%G%jsc
   c%fluxes%ustar(:,:) = 0.01 * (fx%US%m_to_Z * fx%US%T_to_s)
@@ -214,8 +214,8 @@ subroutine run_kpp(name, extra, lamult, res)
   real :: heat0, depth0 ! The initial heat [J m-2] and depth [m] of the column
   integer :: is, js
 
-  call begin(fx, c, name, lay_params([character(len=60) :: 'USE_KPP = True', 'KD = 1.0e-5', 'KD_MIN = 1.0e-5', &
-             extra]), ALE=.false., lamult=lamult)
+  call begin(fx, c, name, lay_params(([character(len=60) :: 'USE_KPP = True', 'KD = 1.0e-5', 'KD_MIN = 1.0e-5', &
+             extra])), ALE=.false., lamult=lamult)
   call lean_fluxes(fx, c, lamult=lamult)
   call set_state(fx, c, 0)
   is = fx%G%isc ; js = fx%G%jsc

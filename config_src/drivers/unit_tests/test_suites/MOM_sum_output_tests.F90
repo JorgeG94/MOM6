@@ -133,7 +133,7 @@ subroutine setup(fx, name, params, h_m, u, v, h, CS, tfc, ntrunc)
   integer, target,         intent(inout) :: ntrunc !< The number of truncations of the velocity
   integer :: i, j, k
 
-  call test_fixture_init(fx, name, [character(len=60) :: 'DT = 600.', 'ENERGYFILE = '//name, params])
+  call test_fixture_init(fx, name, ([character(len=60) :: 'DT = 600.', 'ENERGYFILE = '//name, params]))
   allocate(u(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)
   allocate(v(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,fx%GV%ke), source=0.0)
   allocate(h(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)

@@ -375,7 +375,7 @@ subroutine test_stencil(error)
   ! The WENO schemes need a wider halo of vorticity points: 4 points for 7th order, 3 for 5th and 2 otherwise.
   do n=1,n_scheme
     call init_cor(fx, st, "cor_stencil_"//to_string(n), &
-                  [character(len=60) :: 'CORIOLIS_SCHEME = '//trim(scheme_names(n))])
+                  ([character(len=60) :: 'CORIOLIS_SCHEME = '//trim(scheme_names(n))]))
     select case (n)
       case (8) ; call check(error, CoriolisAdv_stencil(st%CS), 3, more="stencil of 5th order WENO")
       case (9) ; call check(error, CoriolisAdv_stencil(st%CS), 4, more="stencil of 7th order WENO")
@@ -395,8 +395,8 @@ subroutine test_rest(error)
   integer :: n ! A scheme index
 
   do n=1,n_scheme
-    call init_cor(fx, st, "cor_rest_"//to_string(n), [character(len=60) :: &
-        'CORIOLIS_SCHEME = '//trim(scheme_names(n)), 'PV_ADV_SCHEME = PV_ADV_UPWIND1'])
+    call init_cor(fx, st, "cor_rest_"//to_string(n), ([character(len=60) :: &
+        'CORIOLIS_SCHEME = '//trim(scheme_names(n)), 'PV_ADV_SCHEME = PV_ADV_UPWIND1']))
     call fill_fields(fx, st, 2, 0, 0)
     call run_cor(fx, st)
     call check_real(error, maxval(abs(st%CAu(fx%G%IscB:fx%G%IecB,fx%G%jsc:fx%G%jec,:))), 0.0, thr=1.0e-30, &
@@ -428,9 +428,9 @@ subroutine test_uniform_fplane(error)
     ! The pseudo-enstrophy scheme takes the thickness from the transport / velocity, which is within 2e-10 of the
     ! thickness because of the tiny velocity that it adds to the denominator.
     tol = 1.0e-9 ; if (n == 3) tol = 1.0e-8
-    call init_cor(fx, st, "cor_uniform_"//to_string(m)//"_"//to_string(n), [character(len=60) :: &
+    call init_cor(fx, st, "cor_uniform_"//to_string(m)//"_"//to_string(n), ([character(len=60) :: &
         'CORIOLIS_SCHEME = '//trim(scheme_names(n)), 'KE_SCHEME = '//trim(ke_list(m)), &
-        'PV_ADV_SCHEME = '//trim(pv_list(m))])
+        'PV_ADV_SCHEME = '//trim(pv_list(m))]))
     call save_shared_grid(fx, gcopy)
     call set_test_fplane(fx, 1.0e-4 * fx%US%T_to_s)
     f = 1.0e-4 * fx%US%T_to_s
@@ -509,8 +509,8 @@ subroutine test_beta_plane(error)
 
   do n=1,n_scheme-3
     do sign_v=1,2
-      call init_cor(fx, st, "cor_beta_"//to_string(n)//"_"//to_string(sign_v), [character(len=60) :: &
-          'CORIOLIS_SCHEME = '//trim(scheme_names(n)), 'PV_ADV_SCHEME = PV_ADV_UPWIND1'])
+      call init_cor(fx, st, "cor_beta_"//to_string(n)//"_"//to_string(sign_v), ([character(len=60) :: &
+          'CORIOLIS_SCHEME = '//trim(scheme_names(n)), 'PV_ADV_SCHEME = PV_ADV_UPWIND1']))
       ! Uniform meridional flow in uniform layers
       call fill_fields(fx, st, 1, 0, 1 + 2*(sign_v-1))
       call run_cor(fx, st)
@@ -552,8 +552,8 @@ subroutine test_ke_x(error)
                                        'KE_UP3', 'KE_UP3' ]
 
   do m=1,2 ; do n=1,5
-    call init_cor(fx, st, "cor_kex_"//to_string(m)//"_"//to_string(n), [character(len=60) :: &
-        'KE_SCHEME = '//trim(ke_names(n)), 'KE_USE_LIMITER = '//merge('True ', 'False', n == 4)])
+    call init_cor(fx, st, "cor_kex_"//to_string(m)//"_"//to_string(n), ([character(len=60) :: &
+        'KE_SCHEME = '//trim(ke_names(n)), 'KE_USE_LIMITER = '//merge('True ', 'False', n == 4)]))
     call save_shared_grid(fx, gcopy)
     call set_test_fplane(fx, 0.0 * fx%US%T_to_s)
     call alloc_gradKE(fx, st)
@@ -609,8 +609,8 @@ subroutine test_ke_y(error)
                                        'KE_UP3', 'KE_UP3' ]
 
   do m=1,2 ; do n=1,5
-    call init_cor(fx, st, "cor_key_"//to_string(m)//"_"//to_string(n), [character(len=60) :: &
-        'KE_SCHEME = '//trim(ke_names(n)), 'KE_USE_LIMITER = '//merge('True ', 'False', n == 4)])
+    call init_cor(fx, st, "cor_key_"//to_string(m)//"_"//to_string(n), ([character(len=60) :: &
+        'KE_SCHEME = '//trim(ke_names(n)), 'KE_USE_LIMITER = '//merge('True ', 'False', n == 4)]))
     call save_shared_grid(fx, gcopy)
     call set_test_fplane(fx, 0.0 * fx%US%T_to_s)
     call alloc_gradKE(fx, st)
@@ -667,8 +667,8 @@ subroutine test_energy(error)
   integer :: n, hk
 
   do hk=1,2 ; do n=1,6
-    call init_cor(fx, st, "cor_energy_"//to_string(hk)//"_"//to_string(n), [character(len=60) :: &
-        'CORIOLIS_SCHEME = '//trim(scheme_names(n))])
+    call init_cor(fx, st, "cor_energy_"//to_string(hk)//"_"//to_string(n), ([character(len=60) :: &
+        'CORIOLIS_SCHEME = '//trim(scheme_names(n))]))
     call alloc_gradKE(fx, st)
     call fill_fields(fx, st, hk, 2, 2)
     ! The transports are independent of the velocities, to show that the cancellation is a property of the
@@ -945,8 +945,8 @@ subroutine test_bound(error)
   integer :: n, k
 
   do n=1,3
-    call init_cor(fx, st, "cor_bound_"//to_string(n), [character(len=60) :: 'BOUND_CORIOLIS = True', &
-                  'CORIOLIS_SCHEME = '//trim(scheme_names(merge(1, 2, n < 3)))])
+    call init_cor(fx, st, "cor_bound_"//to_string(n), ([character(len=60) :: 'BOUND_CORIOLIS = True', &
+                  'CORIOLIS_SCHEME = '//trim(scheme_names(merge(1, 2, n < 3)))]))
     call save_shared_grid(fx, gcopy)
     call set_test_fplane(fx, 1.0e-4 * fx%US%T_to_s)
     f = 1.0e-4 * fx%US%T_to_s
@@ -990,8 +990,8 @@ subroutine test_shear(error)
 
   do n=1,2
     call init_cor(fx, st, "cor_shear_"//to_string(n), &
-                  [character(len=60) :: 'NOSLIP = '//merge('True ', 'False', n == 2), &
-                  'CORIOLIS_SCHEME = SADOURNY75_ENERGY'])
+                  ([character(len=60) :: 'NOSLIP = '//merge('True ', 'False', n == 2), &
+                  'CORIOLIS_SCHEME = SADOURNY75_ENERGY']))
     call save_shared_grid(fx, gcopy)
     call set_test_fplane(fx, 0.0 * fx%US%T_to_s)
     call alloc_gradKE(fx, st)
@@ -1042,8 +1042,8 @@ subroutine test_nkblock(error)
 
   do n=1,3
     call init_cor(fx, st, "cor_nkblock_"//to_string(n), &
-                  [character(len=60) :: 'CORIOLIS_ADV_NKBLOCK = '//to_string(nkb(n)), &
-                  'CORIOLIS_SCHEME = ARAKAWA_LAMB81'])
+                  ([character(len=60) :: 'CORIOLIS_ADV_NKBLOCK = '//to_string(nkb(n)), &
+                  'CORIOLIS_SCHEME = ARAKAWA_LAMB81']))
     call fill_fields(fx, st, 2, 2, 2)
     call run_cor(fx, st)
     if (n == 1) then
@@ -1152,8 +1152,8 @@ subroutine test_obc(error)
   character(len=12), parameter :: dir_names(4) = [ character(len=12) :: 'north', 'south', 'east', 'west' ]
 
   do ed=1,2 ; do dir=1,4 ; do config=1,4
-    call init_cor(fx, st, "cor_obc_"//to_string(ed)//to_string(dir)//to_string(config), [character(len=60) :: &
-        'CORIOLIS_SCHEME = SADOURNY75_ENERGY', 'CORIOLIS_EN_DIS = '//merge('True ', 'False', ed == 2)])
+    call init_cor(fx, st, "cor_obc_"//to_string(ed)//to_string(dir)//to_string(config), ([character(len=60) :: &
+        'CORIOLIS_SCHEME = SADOURNY75_ENERGY', 'CORIOLIS_EN_DIS = '//merge('True ', 'False', ed == 2)]))
     call save_shared_grid(fx, gcopy)
     call set_test_fplane(fx, 1.0e-4 * fx%US%T_to_s)
     call alloc_gradKE(fx, st)
@@ -1260,8 +1260,8 @@ subroutine test_weno(error)
   integer :: n, smooth, i, j, k, r, nj
 
   do smooth=0,1 ; do n=7,9
-    call init_cor(fx, st, "cor_weno_"//to_string(smooth)//"_"//to_string(n), [character(len=60) :: &
-        'CORIOLIS_SCHEME = '//trim(scheme_names(n)), 'WENO_VELOCITY_SMOOTH = '//merge('True ', 'False', smooth == 1)])
+    call init_cor(fx, st, "cor_weno_"//to_string(smooth)//"_"//to_string(n), ([character(len=60) :: &
+        'CORIOLIS_SCHEME = '//trim(scheme_names(n)), 'WENO_VELOCITY_SMOOTH = '//merge('True ', 'False', smooth == 1)]))
     nj = fx%G%jec - fx%G%jsc + 1
     call alloc_gradKE(fx, st)
     ! Uniform velocities, so that there is no relative vorticity, but transports that vary, so that the
@@ -1323,8 +1323,8 @@ subroutine test_weno_land(error)
   integer :: n, i, j, k, c, d, nseen(0:4) ! The scheme, indices, the land column and the distance to it
 
   do n=7,9
-    call init_cor(fx, st, "cor_weno_land_"//to_string(n), [character(len=60) :: &
-        'CORIOLIS_SCHEME = '//trim(scheme_names(n))])
+    call init_cor(fx, st, "cor_weno_land_"//to_string(n), ([character(len=60) :: &
+        'CORIOLIS_SCHEME = '//trim(scheme_names(n))]))
     call save_shared_grid(fx, gcopy)
     c = fx%G%isc + 3
     do j=fx%G%JsdB,fx%G%JedB ; do i=fx%G%IsdB,fx%G%IedB
