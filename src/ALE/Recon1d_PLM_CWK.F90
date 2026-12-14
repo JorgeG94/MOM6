@@ -32,7 +32,6 @@ public PLM_CWK
 !! - dfdx()                 -> recon1d_plm_cw.dfdx()
 !! - x()                    -> recon1d_plm_cw.x()
 !! - check_reconstruction() -> recon1d_plm.check_reconstruction()
-!! - unit_tests()           -> recon1d_plm_cw.unit_tests()
 !! - destroy()              -> recon1d_plm_cw.destroy()
 !! - remap_to_sub_grid()    -> recon1d_type.remap_to_sub_grid()
 !! - init_parent()          -> init()

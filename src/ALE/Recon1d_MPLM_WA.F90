@@ -13,7 +13,6 @@
 !! are referred to.
 module Recon1d_MPLM_WA
 
-use numerical_testing_type, only : testing
 use Recon1d_PLM_CW, only : PLM_CW
 
 implicit none ; private
@@ -29,7 +28,6 @@ public MPLM_WA
 !! - f()                    -> recon1d_plm_cw.f()
 !! - dfdx()                 -> recon1d_plm_cw.dfdx()
 !! - check_reconstruction() -> recon1d_plm.check_reconstruction()
-!! - unit_tests()              *locally defined
 !! - destroy()              -> recon1d_plm_cw.destroy()
 !! - remap_to_sub_grid()    -> recon1d_plm_cw           -> recon1d_type.remap_to_sub_grid()
 !! - init_parent()          -> recon1d_plm_cw.init()
@@ -41,8 +39,6 @@ contains
   procedure :: init => init
   !> Implementation of the MPLM_WA reconstruction
   procedure :: reconstruct => reconstruct
-  !> Implementation of unit tests for the MPLM_WA reconstruction
-  procedure :: unit_tests => unit_tests
 
   !> Duplicate interface to reconstruct()
   procedure :: reconstruct_parent => reconstruct
@@ -200,69 +196,6 @@ real elemental pure function PLM_monotonized_slope(u_l, u_c, u_r, s_l, s_c, s_r)
   PLM_monotonized_slope = sign( slp, s_c )
 
 end function PLM_monotonized_slope
-
-!> Runs PLM reconstruction unit tests and returns True for any fails, False otherwise
-logical function unit_tests(this, verbose, stdout, stderr)
-  class(MPLM_WA), intent(inout) :: this    !< This reconstruction
-  logical,        intent(in)    :: verbose !< True, if verbose
-  integer,        intent(in)    :: stdout  !< I/O channel for stdout
-  integer,        intent(in)    :: stderr  !< I/O channel for stderr
-  ! Local variables
-  real, allocatable :: ul(:), ur(:), um(:) ! test values [A]
-  real, allocatable :: ull(:), urr(:) ! test values [A]
-  real :: u5(5), um5(5) ! cell means and reconstructed cell averages for the conservation test [A]
-  type(testing) :: test ! convenience functions
-  integer :: k
-
-  call test%set( stdout=stdout ) ! Sets the stdout channel in test
-  call test%set( stderr=stderr ) ! Sets the stderr channel in test
-  call test%set( verbose=verbose ) ! Sets the verbosity flag in test
-
-  call this%init(3)
-  call test%test( this%n /= 3, 'Setting number of levels')
-  allocate( um(3), ul(3), ur(3), ull(3), urr(3) )
-
-  call this%reconstruct( (/2.,2.,2./), (/1.,3.,5./) )
-  call test%real_arr(3, this%u_mean, (/1.,3.,5./), 'Setting cell values')
-
-  do k = 1, 3
-    ul(k) = this%f(k, 0.)
-    um(k) = this%f(k, 0.5)
-    ur(k) = this%f(k, 1.)
-  enddo
-  call test%real_arr(3, ul, (/1.,2.,5./), 'Evaluation on left edge')
-  call test%real_arr(3, um, (/1.,3.,5./), 'Evaluation in center')
-  call test%real_arr(3, ur, (/1.,4.,5./), 'Evaluation on right edge')
-
-  do k = 1, 3
-    ul(k) = this%dfdx(k, 0.)
-    um(k) = this%dfdx(k, 0.5)
-    ur(k) = this%dfdx(k, 1.)
-  enddo
-  call test%real_arr(3, ul, (/0.,2.,0./), 'dfdx on left edge')
-  call test%real_arr(3, um, (/0.,2.,0./), 'dfdx in center')
-  call test%real_arr(3, ur, (/0.,2.,0./), 'dfdx on right edge')
-
-  do k = 1, 3
-    um(k) = this%average(k, 0.5, 0.75) ! Average from x=0.25 to 0.75 in each cell
-  enddo
-  call test%real_arr(3, um, (/1.,3.25,5./), 'Return interval average')
-
-  ! The average of the reconstruction over each cell must equal the cell mean (conservation).
-  ! In this column the slopes of the neighbours of cell 3 differ, so the bounds on its edge
-  ! values are active (see https://github.com/NOAA-GFDL/MOM6/issues/1239)
-  call this%destroy()
-  call this%init(5)
-  u5 = (/ 0., 1., 3., 4., 4. /)
-  call this%reconstruct( (/1.,1.,1.,1.,1./), u5 )
-  do k = 1, 5
-    um5(k) = this%average(k, 0., 1.)
-  enddo
-  call test%real_arr(5, um5, u5, 'Cell averages equal cell means', robits=4)
-
-  unit_tests = test%summarize('MPLM_WA:unit_tests')
-
-end function unit_tests
 
 !> \namespace recon1d_mplm_wa
 !!

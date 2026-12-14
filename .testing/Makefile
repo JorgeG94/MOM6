@@ -46,6 +46,7 @@
 #   FCFLAGS_OPT         Aggressive optimization compiler flags
 #   FCFLAGS_INIT        Variable initialization flags
 #   FCFLAGS_COVERAGE    Code coverage flags
+#   FCFLAGS_UNIT        Unit test flags (default: FCFLAGS_COVERAGE)
 #   FCFLAGS_FMS         FMS build flags (default: FCFLAGS_DEBUG)
 #
 #   LDFLAGS_COVERAGE    Linker coverage flags
@@ -108,6 +109,7 @@ FCFLAGS_REPRO ?= -g -O2
 FCFLAGS_OPT ?= -g -O3 -mavx -fno-omit-frame-pointer
 FCFLAGS_INIT ?=
 FCFLAGS_COVERAGE ?= -g -O0 -fbacktrace --coverage
+FCFLAGS_UNIT ?= $(FCFLAGS_COVERAGE)
 FCFLAGS_FMS ?= $(FCFLAGS)
 # Additional notes:
 # - These default values are simple, minimalist flags, supported by nearly all
@@ -249,6 +251,7 @@ OPT_FCFLAGS := FCFLAGS="$(FCFLAGS_OPT) $(FCFLAGS_DEPS)"
 OPENMP_FCFLAGS := FCFLAGS="$(FCFLAGS_DEBUG) $(FCFLAGS_INIT) $(FCFLAGS_DEPS)"
 TARGET_FCFLAGS := FCFLAGS="$(FCFLAGS_DEBUG) $(FCFLAGS_INIT) $(FCFLAGS_DEPS)"
 COV_FCFLAGS := FCFLAGS="$(FCFLAGS_COVERAGE) $(FCFLAGS_DEPS)"
+UNIT_FCFLAGS := FCFLAGS="$(FCFLAGS_UNIT) $(FCFLAGS_DEPS) -DMOM6_UNIT_TEST"
 
 # Linker flags
 MOM_LDFLAGS := LDFLAGS="$(LDFLAGS_DEPS) $(LDFLAGS_USER)"
@@ -268,7 +271,7 @@ $(BUILD)/opt_target/Makefile: MOM_ENV += $(OPT_FCFLAGS) $(MOM_LDFLAGS)
 $(BUILD)/coupled/Makefile: MOM_ENV += $(SYMMETRIC_FCFLAGS) $(MOM_LDFLAGS)
 $(BUILD)/nuopc/Makefile: MOM_ENV += $(SYMMETRIC_FCFLAGS) $(MOM_LDFLAGS)
 $(BUILD)/cov/Makefile: MOM_ENV += $(COV_FCFLAGS) $(COV_LDFLAGS)
-$(BUILD)/unit/Makefile: MOM_ENV += $(COV_FCFLAGS) $(COV_LDFLAGS)
+$(BUILD)/unit/Makefile: MOM_ENV += $(UNIT_FCFLAGS) $(COV_LDFLAGS)
 $(BUILD)/timing/Makefile: MOM_ENV += $(OPT_FCFLAGS) $(OPT_LDFLAGS)
 
 # Configure script flags
@@ -281,9 +284,20 @@ $(BUILD)/timing/Makefile: MOM_ACFLAGS += --with-driver=timing_tests
 
 
 # Build executables
+# All unit test executables may use test-drive
+TESTDRIVE_EXECS = $(UNIT_EXECS)
+$(addprefix $(BUILD)/unit/,$(TESTDRIVE_EXECS)): TESTDRIVE_BUILD = $(abspath $(BUILD)/unit/test-drive)
+$(addprefix $(BUILD)/unit/,$(TESTDRIVE_EXECS)): $(BUILD)/unit/test-drive/libtest-drive.a
+
+$(BUILD)/unit/test-drive/libtest-drive.a: $(BUILD)/unit/Makefile FORCE
+	$(MAKE) -C $(BUILD)/unit build-testdrive \
+	  TESTDRIVE_SOURCE=$(abspath $(CODEBASE)/pkg/test-drive) \
+	  TESTDRIVE_BUILD=$(abspath $(BUILD)/unit/test-drive)
+
 .NOTPARALLEL:$(foreach e,$(UNIT_EXECS),$(BUILD)/unit/$(e))
 $(foreach e,$(UNIT_EXECS),$(BUILD)/unit/$(e)): $(BUILD)/unit/Makefile FORCE
-	cd $(@D) && $(TIME) $(MAKE) $(@F)
+	cd $(@D) && $(TIME) $(MAKE) $(@F) \
+	  $(if $(TESTDRIVE_BUILD),TESTDRIVE_BUILD=$(TESTDRIVE_BUILD))
 
 $(BUILD)/unit/Makefile: \
   $(foreach e,$(UNIT_EXECS),../config_src/drivers/unit_tests/$(e).F90)
@@ -709,19 +723,19 @@ test.summary:
 #---
 # Unit test
 
-# NOTE: Using file parser gcov report as a proxy for test completion
+# Each unit test program runs in its own directory, but the programs share the .gcda coverage
+# files in $(BUILD)/unit, so they are run serially.  The coverage report is made once, after all
+# of the programs have run.
 .PHONY: run.cov.unit
-# Unit tests share input.nml in $(WORK)/unit and the .gcda/.gcov files in
-# $(BUILD)/unit, so they should be run serially
 .NOTPARALLEL: run.cov.unit run.unit report.cov.unit
-run.cov.unit: $(foreach t,$(UNIT_EXECS),$(BUILD)/unit/$(t).F90.gcov)
+run.cov.unit: $(BUILD)/unit/gcov.unit.out
 
 .PHONY: build.unit
 .NOTPARALLEL: build.unit
 build.unit: $(foreach f, $(UNIT_EXECS), $(BUILD)/unit/$(f))
 
 .PHONY: run.unit
-run.unit: $(foreach f, $(UNIT_EXECS), work/unit/$(f).out)
+run.unit: $(foreach f, $(UNIT_EXECS), $(WORK)/unit/$(f).out)
 
 .PHONY: build.timing
 .NOTPARALLEL: build.timing
@@ -768,34 +782,44 @@ $(TARGET_CODEBASE)/.testing/%: | $(TARGET_CODEBASE)
 
 # General rule to run a unit test executable
 # Pattern is to run $(BUILD)/unit/executable and direct output to executable.out
+# Each test program runs in its own directory, since programs that use the test fixture write
+# FMS and parameter files to their working directory.  The test reports go to stdout, so if a
+# program fails the end of its output is shown and kept as executable.out.failed, and
+# executable.out is removed so that the program runs again next time.
 $(WORK)/unit/%.out: $(BUILD)/unit/%
-	@mkdir -p $(@D)
-	cd $(@D) ; $(TIME) $(MPIRUN) -n 1 $(abspath $<) 2> >(tee $*.err) > $*.out
+	@mkdir -p $(@D)/$*
+	cd $(@D)/$* ; $(TIME) $(MPIRUN) -n 1 $(abspath $<) 2> >(tee ../$*.err) > ../$*.out \
+	  || { \
+	    tail -n 100 ../$*.out ; \
+	    mv -f ../$*.out ../$*.out.failed ; \
+	    false ; \
+	  }
 
-# The file parser uses a separate rule to support two-core tests.
+# The file parser uses a separate rule to support two-core tests.  Like the other programs, it
+# runs in its own directory, so that removing its old input files cannot touch other runs.
 $(WORK)/unit/test_MOM_file_parser.out: $(BUILD)/unit/test_MOM_file_parser
-	mkdir -p $(@D)
-	cd $(@D) \
+	mkdir -p $(@D)/test_MOM_file_parser
+	cd $(@D)/test_MOM_file_parser \
 	  && rm -f input.nml logfile.0000*.out *_input MOM_parameter_doc.* \
-	  && $(TIME) $(MPIRUN) -n 1 $(abspath $<) 2> test_MOM_file_parser.err > test_MOM_file_parser.out \
+	  && $(TIME) $(MPIRUN) -n 1 $(abspath $<) 2> ../test_MOM_file_parser.err > ../test_MOM_file_parser.out \
 	  || !( \
-	    cat test_MOM_file_parser.out | tail -n 100 ; \
-	    cat test_MOM_file_parser.err | tail -n 100 ; \
+	    cat ../test_MOM_file_parser.out | tail -n 100 ; \
+	    cat ../test_MOM_file_parser.err | tail -n 100 ; \
 	  )
-	cd $(@D) \
-	  && $(TIME) $(MPIRUN) -n 2 $(abspath $<) 2> p2.test_MOM_file_parser.err > p2.test_MOM_file_parser.out \
+	cd $(@D)/test_MOM_file_parser \
+	  && $(TIME) $(MPIRUN) -n 2 $(abspath $<) 2> ../p2.test_MOM_file_parser.err > ../p2.test_MOM_file_parser.out \
 	  || !( \
-	    cat p2.test_MOM_file_parser.out | tail -n 100 ; \
-	    cat p2.test_MOM_file_parser.err | tail -n 100 ; \
+	    cat ../p2.test_MOM_file_parser.out | tail -n 100 ; \
+	    cat ../p2.test_MOM_file_parser.err | tail -n 100 ; \
 	  )
 
-$(foreach t,$(UNIT_EXECS),$(BUILD)/unit/$(t).F90.gcov): $(BUILD)/unit/%.F90.gcov: $(WORK)/unit/%.out
+$(BUILD)/unit/gcov.unit.out: $(foreach t,$(UNIT_EXECS),$(WORK)/unit/$(t).out)
 	cd $(@D) \
 	  && gcov -b *.gcda > gcov.unit.out
 	find $(@D) -name "*.gcov" -exec sed -i -r 's/^( *[0-9]*)\*:/ \1:/g' {} \;
 
 .PHONY: report.cov.unit
-report.cov.unit: $(foreach t,$(UNIT_EXECS),$(BUILD)/unit/$(t).F90.gcov) codecov
+report.cov.unit: $(BUILD)/unit/gcov.unit.out codecov
 	./codecov $(CODECOV_TOKEN_ARG) -R $(BUILD)/unit -f "*.gcov" -Z -n "Unit tests" \
 	    > $(BUILD)/unit/codecov.out \
 	    2> $(BUILD)/unit/codecov.err \
