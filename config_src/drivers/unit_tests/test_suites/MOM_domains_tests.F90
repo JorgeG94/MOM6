@@ -655,7 +655,7 @@ subroutine test_auto_mask_table(error)
   character(len=20) :: lines(4) ! The lines of the mask table
   integer :: ncid, dx, dy, vd, ierr, i, unit, n, ios, isc, iec, jsc, jec, isd, ied, jsd, jed, ni, nj
 
-  call remove_files(["domains_auto_topo.nc ", "domains_auto_table  "])
+  call remove_files(["domains_auto_topo.nc", "domains_auto_table  "])
   call test_fixture_init(fx, "domains_auto")
   depth(:,:) = 0.0 ; depth(1:6,:) = 100.0
   ierr = nf90_create("domains_auto_topo.nc", nf90_clobber, ncid)
@@ -715,7 +715,7 @@ subroutine test_auto_mask_table(error)
   call check_int_array(error, dom%layout, [2, 1], more="layout for a domain that is periodic in y")
   call deallocate_MOM_domain(dom)
   call test_fixture_end(fx)
-  call remove_files(["domains_auto_topo.nc ", "domains_auto_table  "])
+  call remove_files(["domains_auto_topo.nc", "domains_auto_table  "])
 end subroutine test_auto_mask_table
 
 end module MOM_domains_tests

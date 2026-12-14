@@ -494,7 +494,7 @@ subroutine test_sigma(error)
   real :: zi(6) ! The interface heights of a column at rest [H ~> m or kg m-2]
   integer :: i, j, k ! Grid indices
 
-  call init_regrid(fx, CS, "sigma_main", "SIGMA", ['ALE_COORDINATE_CONFIG = "PARAM"', &
+  call init_regrid(fx, CS, "sigma_main", "SIGMA", [character(len=40) :: 'ALE_COORDINATE_CONFIG = "PARAM"', &
                                                    'ALE_RESOLUTION = 0.3, 0.1, 0.1, 0.2, 0.3'])
   call check_real_array(error, getCoordinateResolution(CS, undo_scaling=.true.), frac, &
                         more="sigma fractions from the parameter file", thr=1.0e-12)
@@ -578,7 +578,7 @@ subroutine test_static_thickness(error)
   call end_regridding(CS)
   call test_fixture_end(fx)
 
-  call init_regrid(fx, CS, "static_sigma", "SIGMA", ['ALE_COORDINATE_CONFIG = "PARAM"', &
+  call init_regrid(fx, CS, "static_sigma", "SIGMA", [character(len=40) :: 'ALE_COORDINATE_CONFIG = "PARAM"', &
                                                      'ALE_RESOLUTION = 0.3, 0.1, 0.1, 0.2, 0.3'])
   dz = getStaticThickness(CS, 10.0*m_to_Z, 1000.0*m_to_Z) * fx%US%Z_to_m
   call check_real_array(error, dz, 1010.0*[0.3, 0.1, 0.1, 0.2, 0.3], more="sigma static thickness", thr=1.0e-9)

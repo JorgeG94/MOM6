@@ -114,7 +114,7 @@ subroutine test_thickness_file(error)
       data(fx%G%isc+n-1,:,2) = frac(n) * fx%G%areaT(fx%G%isc+n-1,fx%G%jsc) * fx%US%L_to_m**2
       data(fx%G%isc+n-1,:,3) = melt(n)
     enddo
-    call write_T_file(fx, "iinit_file_thick.nc", ["h_shelf      ", "area_shelf_h", "melt_mask   "], data)
+    call write_T_file(fx, "iinit_file_thick.nc", ["h_shelf     ", "area_shelf_h", "melt_mask   "], data)
     call initialize_ice_thickness(h, a, m, mm, fx%G, fx%G, fx%US, fx%PF)
     j = fx%G%jsc + 1
     if (pass == 1) then

@@ -136,11 +136,11 @@ subroutine setup_shelf(fx, name, extra, S, with_mask, dyn_files, area_scale, the
     endif
   enddo ; enddo
   if (present(with_mask)) then ; if (with_mask) then
-    call write_T_file(fx, name//"_thick.nc", ["h_shelf       ", "area_shelf_h ", "h_mask        "], data)
+    call write_T_file(fx, name//"_thick.nc", ["h_shelf     ", "area_shelf_h", "h_mask      "], data)
   else
-    call write_T_file(fx, name//"_thick.nc", ["h_shelf      ", "area_shelf_h"], data(:,:,1:2))
+    call write_T_file(fx, name//"_thick.nc", ["h_shelf     ", "area_shelf_h"], data(:,:,1:2))
   endif ; else
-    call write_T_file(fx, name//"_thick.nc", ["h_shelf      ", "area_shelf_h"], data(:,:,1:2))
+    call write_T_file(fx, name//"_thick.nc", ["h_shelf     ", "area_shelf_h"], data(:,:,1:2))
   endif
   if (present(dyn_files)) then ; if (dyn_files) then
     call write_dyn_files(fx, name)
