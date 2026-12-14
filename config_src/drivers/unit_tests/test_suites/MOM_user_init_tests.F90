@@ -235,7 +235,8 @@ subroutine test_dome2d_ts(error)
           'DOME2D_SHELF_DEPTH = 0.2']
   s_open = [34.2, 34.6, 35.0, 35.4, 35.8]
 
-  call test_fixture_init(fx, "user_init_dome2d_ts_z", [base, 'REGRIDDING_COORDINATE_MODE = "ZSTAR"'])
+  call test_fixture_init(fx, "user_init_dome2d_ts_z", &
+      [character(len=60) :: base, 'REGRIDDING_COORDINATE_MODE = "ZSTAR"'])
   call alloc_hts(fx%G, fx%GV, h, T, S, 200.0*fx%US%m_to_Z)
   call DOME2d_initialize_temperature_salinity(T, S, h, fx%G, fx%GV, fx%US, fx%PF, .true.)
   call check(error, untouched(S, fx%G, fx%GV%ke) .and. untouched(T, fx%G, fx%GV%ke), &
@@ -250,7 +251,8 @@ subroutine test_dome2d_ts(error)
                  "DOME2d z* embayment temperature")
   call test_fixture_end(fx)
 
-  call test_fixture_init(fx, "user_init_dome2d_ts_s", [base, 'REGRIDDING_COORDINATE_MODE = "SIGMA"'])
+  call test_fixture_init(fx, "user_init_dome2d_ts_s", &
+      [character(len=60) :: base, 'REGRIDDING_COORDINATE_MODE = "SIGMA"'])
   call DOME2d_initialize_temperature_salinity(T, S, h, fx%G, fx%GV, fx%US, fx%PF, .false.)
   call check_col(error, S, fx%G, fx%G%isc+2, fx%G%jsc+1, s_open, fx%US%S_to_ppt, 1.0e-12, "DOME2d sigma salinity")
   call check_col(error, S, fx%G, fx%G%isc, fx%G%jsc, spread(37.0, 1, 5), fx%US%S_to_ppt, 1.0e-12, &
@@ -259,7 +261,7 @@ subroutine test_dome2d_ts(error)
                  "DOME2d sigma embayment temperature")
   call test_fixture_end(fx)
 
-  call test_fixture_init(fx, "user_init_dome2d_ts_r", [base, 'REGRIDDING_COORDINATE_MODE = "RHO"'])
+  call test_fixture_init(fx, "user_init_dome2d_ts_r", [character(len=60) :: base, 'REGRIDDING_COORDINATE_MODE = "RHO"'])
   call DOME2d_initialize_temperature_salinity(T, S, h, fx%G, fx%GV, fx%US, fx%PF, .false.)
   call check_col(error, S, fx%G, fx%G%isc+2, fx%G%jsc+1, s_open, fx%US%S_to_ppt, 1.0e-12, "DOME2d RHO salinity")
   call check_col(error, S, fx%G, fx%G%isc, fx%G%jsc, [34.2, 34.6, 35.0, 35.4, 36.0], fx%US%S_to_ppt, 1.0e-12, &

@@ -14,7 +14,7 @@ implicit none
 call test_infra_init()
 call set_test_grid_params([character(len=25) :: 'NIGLOBAL = 96', 'NJGLOBAL = 48', 'GRID_CONFIG = "spherical"', &
                            'AXIS_UNITS = "degrees"', 'SOUTHLAT = -90.0', 'LENLAT = 180.0', 'WESTLON = 0.0', &
-                           'LENLON = 360.0', rescaled=.true.])
+                           'LENLON = 360.0'], rescaled=.true.)
 call run_unit_test_driver(collect_tests, "test_MOM_spherical_harmonics_rescaled")
 call test_infra_end()
 

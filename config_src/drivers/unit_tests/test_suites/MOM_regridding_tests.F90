@@ -50,6 +50,9 @@ real, parameter :: depth_m = 1000.0 !< The depth of the flat bottom of the share
 real, parameter :: layer_frac(5) = [0.1, 0.3, 0.2, 0.25, 0.15]
 !> A non-uniform target resolution for the five layers, summing to the depth of the grid [m]
 character(len=*), parameter :: res_param = 'ALE_RESOLUTION = 100., 150., 250., 300., 200.'
+!> The parameter lines that set the non-uniform target resolution from res_param
+character(len=*), parameter :: zstar_params(2) = &
+    [character(len=len(res_param)) :: 'ALE_COORDINATE_CONFIG = "PARAM"', res_param]
 
 contains
 
@@ -280,7 +283,7 @@ subroutine test_zstar_main(error)
   real, parameter :: res(5) = [100., 150., 250., 300., 200.] ! The target resolution [m]
   integer :: i, j, k ! Grid indices
 
-  call init_regrid(fx, CS, "zstar_main", "ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "zstar_main", "ZSTAR", zstar_params)
   call check_real_array(error, getCoordinateResolution(CS, undo_scaling=.true.), res, &
                         more="resolution that was set in the parameter file", thr=1.0e-9)
   call check_real_array(error, getCoordinateInterfaces(CS, undo_scaling=.true.), &
@@ -386,7 +389,7 @@ subroutine test_zstar_time_filter(error)
   real, allocatable :: h1(:,:,:), dz1(:,:,:) ! Thicknesses and interface motion, filtered [H ~> m or kg m-2]
   integer :: i, j, k ! Grid indices
 
-  call init_regrid(fx, CS, "zstar_filter", "ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "zstar_filter", "ZSTAR", zstar_params)
   call set_layers(fx, h)
   call regrid_state(fx, CS, remapCS, h, tv, h0, dz0)
 
@@ -460,7 +463,7 @@ subroutine test_zstar_shelf(error)
   integer :: is, js ! The indices of the column under the shelf
   integer :: i, j, k ! Grid indices
 
-  call init_regrid(fx, CS, "zstar_shelf", "ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "zstar_shelf", "ZSTAR", zstar_params)
   call set_layers(fx, h)
   allocate(frac(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
   is = fx%G%isc ; js = fx%G%jsc + 2 ! This column is 960 m thick, so the ice base is at -40 m.
@@ -533,7 +536,7 @@ subroutine test_sigma_shelf_zstar(error)
   character(len=20) :: short_name ! The short name of the coordinate
   integer :: i, j, k ! Grid indices
 
-  call init_regrid(fx, CS, "sigma_shelf_zstar", "SIGMA_SHELF_ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "sigma_shelf_zstar", "SIGMA_SHELF_ZSTAR", zstar_params)
   call check(error, trim(getCoordinateUnits(CS)), "meter/fraction", more="units of the sigma-shelf-z* coordinate")
   ! The character length of the short name of this coordinate is only 20, so the end of it is cut off.
   short_name = getCoordinateShortName(CS)
@@ -560,7 +563,7 @@ subroutine test_static_thickness(error)
   real :: dz(5) ! The static thicknesses [m]
   real :: m_to_Z ! A unit conversion factor [Z m-1 ~> 1]
 
-  call init_regrid(fx, CS, "static_zstar", "ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "static_zstar", "ZSTAR", zstar_params)
   m_to_Z = fx%US%m_to_Z
   ! The layers are stretched by 1 + ssh/depth = 1.01 and the last one is cut where it reaches the sea floor, 990 m
   ! below the surface at 10 m, leaving 1000 - 818 = 182 m.
@@ -656,7 +659,7 @@ subroutine test_zstar_specific_volume(error)
   real, allocatable :: h(:,:,:), h_new(:,:,:), dzI(:,:,:) ! Thicknesses and interface motion [H ~> m or kg m-2]
   real, allocatable :: h_spv(:,:,:), dzI_spv(:,:,:) ! The same, with specific volume [H ~> m or kg m-2]
 
-  call init_regrid(fx, CS, "zstar_spv", "ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "zstar_spv", "ZSTAR", zstar_params)
   call set_layers(fx, h)
   call regrid_state(fx, CS, remapCS, h, tv, h_new, dzI)
   allocate(tv_spv%SpV_avg(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 5), source=1.0/fx%GV%Rho0)
@@ -1575,7 +1578,7 @@ subroutine test_filter_sweep(error)
   real :: lo, hi ! The smallest and the largest motion that the filter allows [m]
   integer :: i, j, k, n ! Grid indices and a case number
 
-  call init_regrid(fx, CS, "filter_sweep", "ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "filter_sweep", "ZSTAR", zstar_params)
   call set_layers(fx, h)
   call regrid_state(fx, CS, remapCS, h, tv, h0, dz0)
   do n=1,8
@@ -1617,7 +1620,7 @@ subroutine test_setters(error)
   real :: dz_new(5) ! A new resolution [Z ~> m]
   integer :: n ! A case index
 
-  call init_regrid(fx, CS, "setters_zstar", "ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "setters_zstar", "ZSTAR", zstar_params)
   dz_new = fx%US%m_to_Z * [300., 100., 200., 250., 150.]
   call setCoordinateResolution(dz_new, CS)
   call check_real_array(error, getCoordinateResolution(CS, undo_scaling=.true.), [300., 100., 200., 250., 150.], &

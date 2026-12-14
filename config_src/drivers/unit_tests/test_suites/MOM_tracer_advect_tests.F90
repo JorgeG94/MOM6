@@ -911,7 +911,8 @@ subroutine test_obc(error)
       call check_real(error, sum(abs(st%t1(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,2))), &
                       c * real(fx%G%iec - fx%G%isc + 1), thr=1.0e-13, more="nothing else changes, y")
     endif
-    deallocate(st%OBC%segment(1)%tr_Reg, st%OBC%segment, st%OBC%segnum_u, st%OBC%segnum_v)
+    deallocate(st%OBC%segment(1)%tr_Reg)
+    deallocate(st%OBC%segment, st%OBC%segnum_u, st%OBC%segnum_v)
     deallocate(st%OBC)
     call end_case(fx, st)
   enddo ; enddo
