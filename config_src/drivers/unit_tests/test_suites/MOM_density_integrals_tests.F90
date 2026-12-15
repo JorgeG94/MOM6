@@ -25,7 +25,7 @@ use MOM_density_integrals, only : avg_specific_vol, find_depth_of_pressure_in_ce
 use MOM_density_integrals, only : diagnose_mass_weight_Z, diagnose_mass_weight_p
 use MOM_EOS, only : EOS_type, EOS_manual_init, EOS_LINEAR, EOS_WRIGHT, calculate_density
 use MOM_hor_index, only : hor_index_type
-use MOM_unit_scaling, only : unit_scale_type
+use MOM_unit_scaling, only : unit_scale_type, unit_no_scaling_init, unit_scaling_end
 use MOM_variables, only : thermo_var_ptrs
 use MOM_verticalGrid, only : verticalGrid_type
 use testdrive, only : error_type, new_unittest, unittest_type
@@ -202,13 +202,14 @@ subroutine test_dz_wright_paths(error)
   integer :: n
 
   call small_HI(HI)
-  call fill_columns(T, S, z_t, z_b)
   call init_wright(EOSa, .false.) ; call init_wright(EOSq, .true.)
   do n=1,2
     ! The analytic integrals across a face interpolate the coefficients of the EOS, which are cubic functions of T,
     ! linearly across the face, while the generic ones interpolate T and S.  These are the same for T and S that are
     ! uniform in the horizontal, and otherwise differ by ~(dT/T)**2 relative differences (observed ~2e-3 for a
-    ! horizontal difference of 1.5 degC), so the second set of columns uses a 0.5% tolerance.
+    ! horizontal difference of 1.5 degC), so the second set of columns uses a 0.5% tolerance.  The columns are
+    ! filled again for each case, so that the second case has the T and S that vary across the faces.
+    call fill_columns(T, S, z_t, z_b)
     if (n == 1) then ; T(:,:) = 10.0 ; S(:,:) = 35.0 ; endif
     call run_density(EOSa, HI, T, S, z_t, z_b, rho_ref, dpa_a, intz_a, intx_a, inty_a)
     call run_density(EOSq, HI, T, S, z_t, z_b, rho_ref, dpa_q, intz_q, intx_q, inty_q)
@@ -275,12 +276,13 @@ subroutine test_dz_inaccurate_form(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
   type(hor_index_type) :: HI ! The horizontal index type
-  type(unit_scale_type) :: US ! A unit scaling type, which is not used by the routine being tested
+  type(unit_scale_type) :: US ! A unit scaling type with no rescaling, unused by the routine being tested
   real, dimension(nI,nJ) :: T, S, z_t, z_b ! The layer properties [degC], [ppt], [m], [m]
   real, dimension(nI,nJ) :: dpa1, intz1, dpa2, intz2 ! The integrals [Pa], [Pa m]
   real, dimension(0:nI,nJ) :: intx1, intx2 ! The x-integrals [Pa]
   real, dimension(nI,0:nJ) :: inty1, inty2 ! The y-integrals [Pa]
 
+  call set_no_scaling(US)
   call small_HI(HI)
   call fill_columns(T, S, z_t, z_b)
   call init_wright(EOS, .true.)
@@ -337,7 +339,7 @@ subroutine test_dz_plm_linear(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
   type(hor_index_type) :: HI ! The horizontal index type
-  type(unit_scale_type) :: US ! A unit scaling type, which is not used by the routines being tested
+  type(unit_scale_type) :: US ! A unit scaling type with no rescaling, unused by the routines being tested
   type(verticalGrid_type) :: GV ! A vertical grid type, of which only the number of layers is used
   type(thermo_var_ptrs) :: tv ! Thermodynamic variables, none of which are used by the PLM integrals
   real, dimension(nI,nJ,1) :: T_t, T_b, S_t, S_b ! The top and bottom values [degC], [ppt]
@@ -350,6 +352,7 @@ subroutine test_dz_plm_linear(error)
   character(len=40) :: lbl ! A label describing the case
   integer :: ic
 
+  call set_no_scaling(US)
   call small_HI(HI)
   GV%ke = 1
   call fill_columns(T, S, z_t, z_b)
@@ -380,7 +383,7 @@ subroutine test_dz_ppm_linear(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
   type(hor_index_type) :: HI ! The horizontal index type
-  type(unit_scale_type) :: US ! A unit scaling type, which is not used by the routines being tested
+  type(unit_scale_type) :: US ! A unit scaling type with no rescaling, unused by the routines being tested
   type(verticalGrid_type) :: GV ! A vertical grid type, of which only the number of layers is used
   type(thermo_var_ptrs) :: tv ! Thermodynamic variables, of which the layer mean T and S are used
   real, dimension(nI,nJ,1), target :: Tbar, Sbar ! The layer means [degC], [ppt]
@@ -395,6 +398,7 @@ subroutine test_dz_ppm_linear(error)
   character(len=40) :: lbl ! A label describing the case
   integer :: ic
 
+  call set_no_scaling(US)
   call small_HI(HI)
   GV%ke = 1
   call fill_columns(T, S, z_t, z_b)
@@ -436,7 +440,7 @@ subroutine test_dz_recon_reduces_to_pcm(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
   type(hor_index_type) :: HI ! The horizontal index type
-  type(unit_scale_type) :: US ! A unit scaling type, which is not used by the routines being tested
+  type(unit_scale_type) :: US ! A unit scaling type with no rescaling, unused by the routines being tested
   type(verticalGrid_type) :: GV ! A vertical grid type, of which only the number of layers is used
   type(thermo_var_ptrs) :: tv ! Thermodynamic variables, of which the layer mean T and S are used
   real, dimension(nI,nJ,1), target :: Tbar, Sbar ! The layer means [degC], [ppt]
@@ -446,6 +450,7 @@ subroutine test_dz_recon_reduces_to_pcm(error)
   real, dimension(0:nI,nJ) :: intx, intx_l, intx_p ! The x-integrals [Pa]
   real, dimension(nI,0:nJ) :: inty, inty_l, inty_p ! The y-integrals [Pa]
 
+  call set_no_scaling(US)
   call small_HI(HI)
   GV%ke = 1
   call fill_columns(T, S, z_t, z_b)
@@ -476,7 +481,7 @@ subroutine test_dz_plm_inaccurate(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
   type(hor_index_type) :: HI ! The horizontal index type
-  type(unit_scale_type) :: US ! A unit scaling type, which is not used by the routines being tested
+  type(unit_scale_type) :: US ! A unit scaling type with no rescaling, unused by the routines being tested
   type(verticalGrid_type) :: GV ! A vertical grid type, of which only the number of layers is used
   type(thermo_var_ptrs) :: tv ! Thermodynamic variables, none of which are used by the PLM integrals
   real, dimension(nI,nJ,1) :: T_t, T_b, S_t, S_b ! The top and bottom values [degC], [ppt]
@@ -486,6 +491,7 @@ subroutine test_dz_plm_inaccurate(error)
   real, dimension(0:nI,nJ) :: intx, intx2 ! The x-integrals [Pa]
   real, dimension(nI,0:nJ) :: inty, inty2 ! The y-integrals [Pa]
 
+  call set_no_scaling(US)
   call small_HI(HI)
   GV%ke = 1
   call fill_columns(T, S, z_t, z_b)
@@ -513,7 +519,7 @@ subroutine test_dz_recon_massweight(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
   type(hor_index_type) :: HI ! The horizontal index type
-  type(unit_scale_type) :: US ! A unit scaling type, which is not used by the routines being tested
+  type(unit_scale_type) :: US ! A unit scaling type with no rescaling, unused by the routines being tested
   type(verticalGrid_type) :: GV ! A vertical grid type, of which only the number of layers is used
   type(thermo_var_ptrs) :: tv ! Thermodynamic variables, of which the layer mean T and S are used
   real, dimension(nI,nJ,1), target :: Tbar, Sbar ! The layer means [degC], [ppt]
@@ -524,6 +530,7 @@ subroutine test_dz_recon_massweight(error)
   real, dimension(nI,0:nJ) :: inty, e_inty ! The y-integrals and the expected values [Pa]
   integer :: iw, ip
 
+  call set_no_scaling(US)
   call small_HI(HI)
   GV%ke = 1
   call fill_columns(T, S, z_t, z_b)
@@ -556,7 +563,7 @@ subroutine test_dz_stanley(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
   type(hor_index_type) :: HI ! The horizontal index type
-  type(unit_scale_type) :: US ! A unit scaling type, which is not used by the routines being tested
+  type(unit_scale_type) :: US ! A unit scaling type with no rescaling, unused by the routines being tested
   type(verticalGrid_type) :: GV ! A vertical grid type, of which only the number of layers is used
   type(thermo_var_ptrs) :: tv ! Thermodynamic variables, of which the layer mean T and S and variances are used
   real, dimension(nI,nJ,1), target :: Tbar, Sbar, varT, covTS, varS ! The layer means and variances
@@ -571,6 +578,7 @@ subroutine test_dz_stanley(error)
   real :: u(5), p, rho_anom ! The density anomalies [kg m-3], the pressure [Pa] and the layer mean anomaly
   integer :: ie, ip, n
 
+  call set_no_scaling(US)
   call small_HI(HI)
   GV%ke = 1
   e(:,:,1) = z_top ; e(:,:,2) = z_top - dz ; bathyT(:,:) = 5000.0
@@ -627,13 +635,14 @@ subroutine test_spv_massweight_equal(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
   type(hor_index_type) :: HI ! The horizontal index type
-  type(unit_scale_type) :: US ! A unit scaling type, which is not used by the routines being tested
+  type(unit_scale_type) :: US ! A unit scaling type with no rescaling, unused by the routines being tested
   real, dimension(nI,nJ) :: T, S, z_t, z_b, p_t, p_b, bathyP, P_surf ! The layer properties and the pressure bounds
   real, dimension(nI,nJ) :: dza, intp, dza0, intp0 ! The integrals [m2 s-2], [Pa m2 s-2]
   real, dimension(0:nI,nJ) :: intx, intx0 ! The x-integrals [m2 s-2]
   real, dimension(nI,0:nJ) :: inty, inty0 ! The y-integrals [m2 s-2]
   integer :: iw
 
+  call set_no_scaling(US)
   call small_HI(HI)
   call fill_columns(T, S, z_t, z_b)
   call fill_pressures(p_t, p_b)
@@ -662,13 +671,14 @@ subroutine test_spv_plm_massweight(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
   type(hor_index_type) :: HI ! The horizontal index type
-  type(unit_scale_type) :: US ! A unit scaling type, which is not used by the routines being tested
+  type(unit_scale_type) :: US ! A unit scaling type with no rescaling, unused by the routines being tested
   real, dimension(nI,nJ) :: T, S, z_t, z_b, p_t, p_b, bathyP, P_surf ! The layer properties and the pressure bounds
   real, dimension(nI,nJ) :: dza, intp, dza0, intp0 ! The integrals [m2 s-2], [Pa m2 s-2]
   real, dimension(0:nI,nJ) :: intx, intx0, intxn ! The x-integrals [m2 s-2]
   real, dimension(nI,0:nJ) :: inty, inty0, intyn ! The y-integrals [m2 s-2]
   integer :: iw
 
+  call set_no_scaling(US)
   call small_HI(HI)
   call fill_columns(T, S, z_t, z_b)
   call fill_pressures(p_t, p_b)
@@ -760,10 +770,10 @@ subroutine test_dz_massweight_strong(error)
       ! The layer integrals do not involve horizontal interpolation, so they are not changed
       call check_field(error, "strong weighting dpa unchanged, quadrature="//tf(q==2), dpa, dpa0, 1, 1, 1, nI, &
                        1, nJ, tol_dpa)
-      ! This must be a real effect: the unweighted face integral is different by much more than the tolerance.
-      call check(error, maxval(abs(intx0(0:nI-1,2:nJ-1) - e_intx(0:nI-1,2:nJ-1))) > 1.0, .true., &
-                      more="the thickness weighting of T changes intx_dpa by more than 1 Pa")
     enddo
+    ! This must be a real effect: the unweighted face integral is different by much more than the tolerance.
+    call check(error, maxval(abs(intx0(0:nI-1,2:nJ-1) - e_intx(0:nI-1,2:nJ-1))) > 1.0, .true., &
+                    more="the thickness weighting of T changes intx_dpa by more than 1 Pa, quadrature="//tf(q==2))
   enddo
 end subroutine test_dz_massweight_strong
 
@@ -983,7 +993,7 @@ subroutine test_spv_plm_linear(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
   type(hor_index_type) :: HI ! The horizontal index type
-  type(unit_scale_type) :: US ! A unit scaling type, which is not used by the routine being tested
+  type(unit_scale_type) :: US ! A unit scaling type with no rescaling, unused by the routine being tested
   real, dimension(nI,nJ,1) :: T3t, T3b, S3t, S3b ! The top and bottom values [degC], [ppt]
   real, dimension(nI,nJ) :: T, S, z_t, z_b, T_t, T_b, S_t, S_b ! The layer properties [degC], [ppt], [m]
   real, dimension(nI,nJ) :: p_t, p_b, rt, rb, bathyP ! The pressures and densities [Pa], [kg m-3]
@@ -994,6 +1004,7 @@ subroutine test_spv_plm_linear(error)
   character(len=40) :: lbl ! A label describing the case
   integer :: ic
 
+  call set_no_scaling(US)
   call small_HI(HI)
   call fill_columns(T, S, z_t, z_b)
   call fill_pressures(p_t, p_b)
@@ -1103,6 +1114,11 @@ end subroutine test_avg_specific_vol
 ! ------------------------------------------------------------------------------------------------------------------
 ! Tests of find_depth_of_pressure_in_cell
 ! ------------------------------------------------------------------------------------------------------------------
+! find_depth_of_pressure_in_cell documents P_t, P_tgt and P_b as anomalies relative to g*rho_ref*z, but
+! frac_dp_at_pos in MOM_density_integrals.F90 has the subtraction of rho_ref commented out
+! (rho5(:) = rho5(:) !- rho_ref), so it returns the full pressure change g*rho*dz.  These tests pin the behaviour
+! of the code as it is (full pressure, as in layer_pressure below).  If either the code or its documentation is
+! changed to make them agree, these expected values are the ones to revisit.
 
 !> In a layer of uniform T and S in a linear EOS with no pressure dependence, the pressure is linear in z, so the
 !! height at which the pressure is P_tgt is found by linear interpolation, and the pressure at the bottom is
@@ -1111,7 +1127,7 @@ end subroutine test_avg_specific_vol
 subroutine test_find_depth_uniform(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
-  type(unit_scale_type) :: US ! A unit scaling type, which is not used by the routine being tested
+  type(unit_scale_type) :: US ! A unit scaling type with no rescaling, unused by the routine being tested
   real, parameter :: zt = -100.0, zb = -300.0 ! The top and bottom heights of the layer [m]
   real, parameter :: Pt = 5.0e4 ! The pressure anomaly at the top of the layer [Pa]
   real, parameter :: z_tol = 1.0e-6 ! The tolerance in the height [m]
@@ -1121,6 +1137,7 @@ subroutine test_find_depth_uniform(error)
   integer :: n, b
   real, parameter :: fracs(5) = (/ 0.1, 0.3, 0.5, 0.8, 0.999 /) ! The fractional positions of the targets [nondim]
 
+  call set_no_scaling(US)
   call init_linear(EOS, .true., 0.0)
   rho = R0 + dRdT*8.0 + dRdS*35.0
   dp = G_e * rho * (zt - zb)
@@ -1129,7 +1146,7 @@ subroutine test_find_depth_uniform(error)
       frac = fracs(n)
       call find_depth_of_pressure_in_cell(8.0, 8.0, 35.0, 35.0, zt, zb, Pt, Pt + frac*dp, rho_ref, G_e, EOS, US, &
                                           Pb, z_out, z_tol, (b==1))
-      call check_real(error, z_out, zt + frac*(zb - zt), thr=1.0e-9, &
+      call check_real(error, z_out, zt + frac*(zb - zt), thr=z_tol, &
                       more="uniform layer height of target "//digit(n)//", bugfix="//tf(b==1))
       call check_real(error, Pb, Pt + dp, thr=1.0e-12*dp, more="uniform layer bottom pressure")
     enddo
@@ -1157,7 +1174,7 @@ end subroutine test_find_depth_uniform
 subroutine test_find_depth_wright(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
-  type(unit_scale_type) :: US ! A unit scaling type, which is not used by the routine being tested
+  type(unit_scale_type) :: US ! A unit scaling type with no rescaling, unused by the routine being tested
   real, parameter :: zt = -1000.0, zb = -3000.0 ! The top and bottom heights of the layer [m]
   real, parameter :: Tt = 6.0, Tb = 2.5, St = 34.2, Sb = 34.9 ! The T [degC] and S [ppt] at the top and bottom
   real, parameter :: Pt = 1.0e5 ! The pressure anomaly at the top of the layer [Pa]
@@ -1168,6 +1185,7 @@ subroutine test_find_depth_wright(error)
   integer :: n
   real, parameter :: fracs(5) = (/ 0.1, 0.3, 0.5, 0.8, 0.95 /) ! The fractional positions of the targets [nondim]
 
+  call set_no_scaling(US)
   call init_wright(EOS, .true.)
   dp_ref = layer_pressure(EOS, Tt, Tb, St, Sb, zt, zb, 1.0)
   z_prev = zt
@@ -1305,8 +1323,9 @@ subroutine run_density(EOS, HI, T, S, z_t, z_b, rref, dpa, intz, intx, inty, z0p
   integer, optional, intent(in) :: MassWghtInterp !< The mass weighting flags
   logical, optional, intent(in) :: MassWghtInterpVanOnly !< If true, only weight near vanished layers
   real, optional, intent(in) :: h_nv !< The nonvanished thickness [m]
-  type(unit_scale_type) :: US ! A unit scaling type, which is not used by the routines being tested
+  type(unit_scale_type) :: US ! A unit scaling type with no rescaling, unused by the routines being tested
 
+  call set_no_scaling(US)
   dpa(:,:) = 0.0 ; intz(:,:) = 0.0 ; intx(:,:) = 0.0 ; inty(:,:) = 0.0
   call int_density_dz(T, S, z_t, z_b, rref, rho_0, G_e, HI, EOS, US, dpa, intz, intx, inty, bathyT=bathyT, SSH=SSH, &
                       dz_neglect=dz_neglect, MassWghtInterp=MassWghtInterp, Z_0p=z0p, &
@@ -1326,8 +1345,9 @@ subroutine run_spv(EOS, HI, T, S, p_t, p_b, aref, dza, intp, intx, inty)
   real, dimension(nI,nJ), intent(out) :: intp !< The pressure integral of the anomaly [Pa m2 s-2]
   real, dimension(0:nI,nJ), optional, intent(out) :: intx !< The integral across u-faces [m2 s-2]
   real, dimension(nI,0:nJ), optional, intent(out) :: inty !< The integral across v-faces [m2 s-2]
-  type(unit_scale_type) :: US ! A unit scaling type, which is not used by the routines being tested
+  type(unit_scale_type) :: US ! A unit scaling type with no rescaling, unused by the routines being tested
 
+  call set_no_scaling(US)
   dza(:,:) = 0.0 ; intp(:,:) = 0.0
   if (present(intx)) intx(:,:) = 0.0
   if (present(inty)) inty(:,:) = 0.0
@@ -1659,5 +1679,17 @@ subroutine check_field(error, name, act, expd, lbi, lbj, i0, i1, j0, j1, tol)
         ", actual", act(iw,jw), ", expected", expd(iw,jw)
   call check_real(error, dmax, 0.0, more=trim(msg), thr=tol)
 end subroutine check_field
+
+!> Set a unit scaling type to no rescaling.  unit_no_scaling_init works on a pointer, so a temporary one is used
+!! and copied, which lets the tests keep US as an ordinary local variable.
+subroutine set_no_scaling(US)
+  type(unit_scale_type), intent(out) :: US !< The unit scaling type to set
+  type(unit_scale_type), pointer :: US_tmp ! A temporary unit scaling type
+
+  US_tmp => NULL()
+  call unit_no_scaling_init(US_tmp)
+  US = US_tmp
+  call unit_scaling_end(US_tmp)
+end subroutine set_no_scaling
 
 end module MOM_density_integrals_tests

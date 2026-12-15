@@ -33,7 +33,9 @@ integer, parameter :: nz = 10
 real, parameter :: h_std(nz) = [1.0, 1.2, 0.9, 1.1, 1.3, 1.0, 0.8, 1.2, 1.1, 0.9]
 !> A negligibly small width used in the reconstructions [H]
 real, parameter :: h_neglect = 1.0e-30
-!> The answer dates that select the older (2018) and the newer expressions, and the default
+!> The answer dates that select the older (2018) and the newer expressions, and the default.  Every date switch in
+!! the routines tested here is answer_date < 20190101, so 20190101 and 99991231 give the same results today.  When
+!! answer_date is absent, these routines use the 2018 expressions; only regrid_interp passes a newer default.
 integer, parameter :: dates(3) = [20180101, 20190101, 99991231]
 !> The number of interpolation schemes that can be selected in regrid_interp
 integer, parameter :: n_scheme = 11
@@ -68,6 +70,7 @@ subroutine collect_tests(tests)
     new_unittest("PQM leaves constant data unchanged", test_pqm_constant), &
     new_unittest("PQM conserves means and is monotone and bounded", test_pqm_limited), &
     new_unittest("PQM flattens local extrema", test_pqm_extrema), &
+    new_unittest("PQM collapses inflection points to the chosen edge", test_pqm_collapse), &
     new_unittest("PQM boundary extrapolation", test_pqm_extrap), &
     new_unittest("PQM boundary extrapolation v1", test_pqm_extrap_v1), &
     new_unittest("build_cubic_interpolant Hermite properties", test_build_cubic), &
@@ -339,7 +342,8 @@ subroutine test_p1m_linear(error)
   enddo
 end subroutine test_p1m_linear
 
-!> P1M with limited edges is monotone, bounded and conserves the mean in cells with equal-spaced edges
+!> P1M with limited edges is monotone and bounded.  P1M is built from the edge values only, not from the means,
+!! so it does not conserve them and that is not checked.
 subroutine test_p1m_monotone(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   real :: x(nz+1)       ! The interface positions [H]
@@ -568,9 +572,15 @@ subroutine test_plm_slope_cw(error)
   s = PLM_slope_cw(1.0, 1.0, 1.0, 1.0e-30, 10.0, 1.0, 0.0)
   call check_real(error, s, -2.0, thr=1.0e-14, more="decreasing slope limited by the lower neighbor")
   ! The thicknesses 1, 2, 3 give (h_c / (h_l+h_c+h_r)) ((2 h_l + h_c)/(h_r + h_c) sigma_r + (2 h_r + h_c)/(h_l + h_c)
-  ! sigma_l) = (1/3) (4/5 + 8/3) = 52/45 for sigma_r = sigma_l = 1.
+  ! sigma_l) = (1/3) (4/5 + 8/3) = 52/45 for sigma_r = sigma_l = 1.  The means 0, 1, 2 are not a linear profile on
+  ! this grid, whose cell centers are at 0.5, 2 and 4.5.
   s = PLM_slope_cw(1.0, 2.0, 3.0, 1.0e-30, 0.0, 1.0, 2.0)
-  call check_real(error, s, 52.0/45.0, thr=1.0e-13, more="slope of a linear profile on a non-uniform grid")
+  call check_real(error, s, 52.0/45.0, thr=1.0e-13, more="hand-computed slope for means 0, 1, 2 on widths 1, 2, 3")
+  ! For a linear profile u = g x the slope is exactly g h_c.  The means of u = x - 0.5 on widths 1, 2, 3 are 0, 1.5
+  ! and 4, so the slope across the middle cell is 2.  This checks the second-order accuracy that the thickness
+  ! weights are there for.
+  s = PLM_slope_cw(1.0, 2.0, 3.0, 1.0e-30, 0.0, 1.5, 4.0)
+  call check_real(error, s, 2.0, thr=1.0e-13, more="slope of a linear profile on a non-uniform grid")
   do n = 1, 9
     a = 0.1*real(n) ; u_c = a + 0.2
     s = PLM_slope_cw(1.0, 1.0, 1.0, 1.0e-30, a, u_c, 10.0)
@@ -608,7 +618,10 @@ subroutine test_pqm_limited(error)
   integer :: id         ! Index of the answer date
 
   u_step = [0.0, 0.0, 0.1, 1.0, 5.0, 9.0, 9.9, 10.0, 10.0, 10.0]
-  u_two = [0.0, 0.0, 0.0, 6.0, 6.0, 6.0, 6.0, 9.0, 9.0, 9.0]
+  ! Each step is next to one cell that is not flat, so that the limiter is tested beside a discontinuity: with
+  ! (0, 0, 0, 6, 6, 6, 6, 9, 9, 9) every interior cell has a neighbor with the same mean, so all are flattened.
+  ! Here cell 3 collapses its inflection points to its left edge and cell 7 is an unlimited quartic.
+  u_two = [0.0, 0.0, 0.5, 6.0, 6.0, 6.0, 7.0, 9.0, 9.0, 9.0]
 
   do id=1,size(dates)
     call implicit_edges(nz, h_std, u_step, edge, slope, dates(id))
@@ -632,20 +645,66 @@ subroutine test_pqm_extrema(error)
   real :: edge(nz,2), slope(nz,2) ! The edge values [A] and slopes [A H-1]
   real :: coef(nz,5)    ! The polynomial coefficients [A]
   integer :: k          ! A cell index
+  integer :: id         ! Index of the answer date
+  character(len=16) :: dl ! A label for the answer date
 
   u = [1.0, 2.0, 5.0, 3.0, 2.0, 2.5, 4.0, 6.0, 1.0, 1.0]
-  call implicit_edges(nz, h_std, u, edge, slope)
-  call PQM_reconstruction(nz, h_std, u, edge, slope, coef, h_neglect)
-  do k=2,nz-1
-    if (((u(k)-u(k-1))*(u(k+1)-u(k)) < 0.0)) then
-      call check_real(error, coef(k,1), u(k), more="PQM extremum cell "//to_string(k)//" is flat", thr=1.0e-14)
-      call check_real(error, sum(abs(coef(k,2:5))), 0.0, more="PQM extremum cell "//to_string(k)//" is flat", &
-                      thr=1.0e-13)
-    endif
+  do id=1,size(dates)
+    dl = ", date "//to_string(dates(id))
+    call implicit_edges(nz, h_std, u, edge, slope, dates(id))
+    call PQM_reconstruction(nz, h_std, u, edge, slope, coef, h_neglect, answer_date=dates(id))
+    do k=2,nz-1
+      if (((u(k)-u(k-1))*(u(k+1)-u(k)) < 0.0)) then
+        call check_real(error, coef(k,1), u(k), more="PQM extremum cell "//to_string(k)//" is flat"//trim(dl), &
+                        thr=1.0e-14)
+        call check_real(error, sum(abs(coef(k,2:5))), 0.0, &
+                        more="PQM extremum cell "//to_string(k)//" is flat"//trim(dl), thr=1.0e-13)
+      endif
+    enddo
+    call check_bounded(error, "PQM data with extrema"//trim(dl), nz, u, coef, 4, .false., 1.0e-12)
+    call check_means(error, "PQM data with extrema"//trim(dl), nz, u, coef, 4, 1.0e-12)
   enddo
-  call check_bounded(error, "PQM data with extrema", nz, u, coef, 4, .false., 1.0e-12)
-  call check_means(error, "PQM data with extrema", nz, u, coef, 4, 1.0e-12)
 end subroutine test_pqm_extrema
+
+!> When the PQM limiter moves both inflection points of a cell to one edge, the second derivative
+!! u''(xi) = 2c + 6d xi + 12e xi**2 has a double root there: at the left edge c = d = 0, and at the right edge
+!! c + 3d + 6e = 0 and d + 4e = 0.  This pins which edge the limiter chooses, which the checks of the means,
+!! monotonicity and bounds cannot do, as they hold for either choice.
+subroutine test_pqm_collapse(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  integer, parameter :: n5 = 5 ! The number of cells
+  real :: h(n5)          ! The cell widths [H]
+  real :: u(n5)          ! The cell means [A]
+  real :: edge(n5,2), slope(n5,2) ! The edge values [A] and slopes [A H-1]
+  real :: coef(n5,5)     ! The polynomial coefficients [A]
+  real :: tol            ! The tolerance for a combination of coefficients that should vanish [A]
+  integer :: id, m       ! Indices of the answer date and of the case
+  character(len=40) :: lbl ! A label for the case
+
+  h(:) = 1.0
+  do id=1,size(dates) ; do m=1,2
+    if (m == 1) then
+      u = [0.0, 1.0, 2.0, 8.0, 9.0] ; lbl = "left collapse, date "//to_string(dates(id))
+    else
+      u = [0.0, 1.0, 7.0, 8.0, 9.0] ; lbl = "right collapse, date "//to_string(dates(id))
+    endif
+    call implicit_edges(n5, h, u, edge, slope, dates(id))
+    call PQM_reconstruction(n5, h, u, edge, slope, coef, h_neglect, answer_date=dates(id))
+    tol = 1.0e-12 * ((abs(coef(3,3)) + abs(coef(3,4))) + (abs(coef(3,5)) + 1.0))
+    if (m == 1) then
+      call check_real(error, coef(3,3), 0.0, thr=tol, more="PQM "//trim(lbl)//": c vanishes")
+      call check_real(error, coef(3,4), 0.0, thr=tol, more="PQM "//trim(lbl)//": d vanishes")
+    else
+      call check_real(error, (coef(3,3) + 3.0*coef(3,4)) + 6.0*coef(3,5), 0.0, thr=tol, &
+                      more="PQM "//trim(lbl)//": c + 3d + 6e vanishes")
+      call check_real(error, coef(3,4) + 4.0*coef(3,5), 0.0, thr=tol, more="PQM "//trim(lbl)//": d + 4e vanishes")
+    endif
+    ! The collapsed cell is not flat, so the case really reaches the collapse branch
+    call check(error, abs(coef(3,5)) > 1.0, .true., more="PQM "//trim(lbl)//": the quartic term is not small")
+    call check_means(error, "PQM "//trim(lbl), n5, u, coef, 4, 1.0e-12)
+    call check_bounded(error, "PQM "//trim(lbl), n5, u, coef, 4, .true., 1.0e-12)
+  enddo ; enddo
+end subroutine test_pqm_collapse
 
 !> PQM_boundary_extrapolation makes a parabola in each boundary cell, with the edge value of its neighbor
 subroutine test_pqm_extrap(error)
@@ -658,6 +717,8 @@ subroutine test_pqm_extrap(error)
   real :: p(3)          ! The profile being tested [A], [A H-1], [A H-2]
   real :: u_s(nz)       ! Step-like cell means [A]
   integer :: n          ! The index of the profile
+  integer :: id         ! Index of the answer date
+  character(len=16) :: dl ! A label for the answer date
 
   call interfaces_from_widths(nz, h_std, x)
   do n=1,3
@@ -684,13 +745,18 @@ subroutine test_pqm_extrap(error)
 
   ! For arbitrary monotone data, the means are still conserved and the inner edges are those of the neighbors.
   u_s = [0.0, 0.0, 0.1, 1.0, 5.0, 9.0, 9.9, 10.0, 10.0, 10.0]
-  call implicit_edges(nz, h_std, u_s, edge, slope)
-  call PQM_reconstruction(nz, h_std, u_s, edge, slope, coef, h_neglect)
-  e0(:,:) = edge(:,:)
-  call PQM_boundary_extrapolation(nz, h_std, u_s, edge, coef)
-  call check_means(error, "PQM extrapolated step data", nz, u_s, coef, 4, 1.0e-12)
-  call check_real(error, edge(1,2), e0(2,1), more="PQM left boundary cell right edge, step data", thr=0.0)
-  call check_real(error, edge(nz,1), e0(nz-1,2), more="PQM right boundary cell left edge, step data", thr=0.0)
+  do id=1,size(dates)
+    dl = ", date "//to_string(dates(id))
+    call implicit_edges(nz, h_std, u_s, edge, slope, dates(id))
+    call PQM_reconstruction(nz, h_std, u_s, edge, slope, coef, h_neglect, answer_date=dates(id))
+    e0(:,:) = edge(:,:)
+    call PQM_boundary_extrapolation(nz, h_std, u_s, edge, coef)
+    call check_means(error, "PQM extrapolated step data"//trim(dl), nz, u_s, coef, 4, 1.0e-12)
+    call check_real(error, edge(1,2), e0(2,1), more="PQM left boundary cell right edge, step data"//trim(dl), &
+                    thr=0.0)
+    call check_real(error, edge(nz,1), e0(nz-1,2), more="PQM right boundary cell left edge, step data"//trim(dl), &
+                    thr=0.0)
+  enddo
 end subroutine test_pqm_extrap
 
 !> PQM_boundary_extrapolation_v1 reproduces linear profiles, conserves means and gives continuous profiles
@@ -703,6 +769,8 @@ subroutine test_pqm_extrap_v1(error)
   real :: p(2)          ! The linear profile [A], [A H-1]
   real :: u_t(nz)       ! The cell means of a smooth, monotone profile [A]
   integer :: n, k       ! The index of the profile and of a cell
+  integer :: id         ! Index of the answer date
+  character(len=16) :: dl ! A label for the answer date
 
   call interfaces_from_widths(nz, h_std, x)
   do n=1,2
@@ -717,18 +785,22 @@ subroutine test_pqm_extrap_v1(error)
   do k=1,nz
     u_t(k) = 5.0 + 4.0*2.0*(log(cosh((x(k+1)-5.5)/2.0)) - log(cosh((x(k)-5.5)/2.0))) / h_std(k)
   enddo
-  call implicit_edges(nz, h_std, u_t, edge, slope)
-  call PQM_reconstruction(nz, h_std, u_t, edge, slope, coef, h_neglect)
-  call PQM_boundary_extrapolation_v1(nz, h_std, u_t, edge, slope, coef, h_neglect)
-  call check_means(error, "PQM v1 extrapolated smooth profile", nz, u_t, coef, 4, 1.0e-12)
-  ! The profile in the boundary cell joins continuously to its neighbor
-  call check_real(error, sum(coef(1,:)), coef(2,1), more="PQM v1 continuity at interface 2", thr=1.0e-12)
-  call check_real(error, coef(nz,1), sum(coef(nz-1,:)), more="PQM v1 continuity at the last interior interface", &
-                  thr=1.0e-12)
-  ! and the monotone profile remains monotone through the boundary cells, although the extrapolated
-  ! values in the boundary cells need not be bounded by the neighboring means.
-  call check_bounded(error, "PQM v1 extrapolated smooth profile", nz, u_t, coef, 4, .true., 1.0e-12, &
-                     skip_bounds=.true.)
+  do id=1,size(dates)
+    dl = ", date "//to_string(dates(id))
+    call implicit_edges(nz, h_std, u_t, edge, slope, dates(id))
+    call PQM_reconstruction(nz, h_std, u_t, edge, slope, coef, h_neglect, answer_date=dates(id))
+    call PQM_boundary_extrapolation_v1(nz, h_std, u_t, edge, slope, coef, h_neglect)
+    call check_means(error, "PQM v1 extrapolated smooth profile"//trim(dl), nz, u_t, coef, 4, 1.0e-12)
+    ! The profile in the boundary cell joins continuously to its neighbor
+    call check_real(error, sum(coef(1,:)), coef(2,1), more="PQM v1 continuity at interface 2"//trim(dl), &
+                    thr=1.0e-12)
+    call check_real(error, coef(nz,1), sum(coef(nz-1,:)), &
+                    more="PQM v1 continuity at the last interior interface"//trim(dl), thr=1.0e-12)
+    ! and the monotone profile remains monotone through the boundary cells, although the extrapolated
+    ! values in the boundary cells need not be bounded by the neighboring means.
+    call check_bounded(error, "PQM v1 extrapolated smooth profile"//trim(dl), nz, u_t, coef, 4, .true., 1.0e-12, &
+                       skip_bounds=.true.)
+  enddo
 end subroutine test_pqm_extrap_v1
 
 ! ---------------------------------------------------------------------------------------------------
@@ -953,18 +1025,21 @@ subroutine test_p3m_extrap_linear(error)
   real :: coef(nz,5)    ! The polynomial coefficients [A]
   real :: p(2)          ! The linear profile [A], [A H-1]
   integer :: n          ! The index of the profile
+  integer :: id         ! Index of the answer date
+  character(len=60) :: lbl ! A label for the case
 
   call interfaces_from_widths(nz, h_std, x)
-  do n=1,2
+  do id=1,size(dates) ; do n=1,2
     if (n == 1) then ; p = [2.0, 0.7] ; else ; p = [20.0, -1.3] ; endif
+    lbl = "P3M extrapolated linear profile "//to_string(n)//", date "//to_string(dates(id))
     call exact_poly_cells(nz, x, p, 2, u, e_exact, s_exact)
-    call implicit_edges(nz, h_std, u, edge, slope)
+    call implicit_edges(nz, h_std, u, edge, slope, dates(id))
     coef(:,:) = 0.0
     call P3M_interpolation(nz, h_std, u, edge, slope, coef, h_neglect)
     call P3M_boundary_extrapolation(nz, h_std, u, edge, slope, coef, h_neglect)
-    call check_vs_poly(error, "P3M extrapolated linear profile "//to_string(n), nz, x, p, 2, coef, 3, 1, nz, 1.0e-11)
-    call check_means(error, "P3M extrapolated linear profile "//to_string(n), nz, u, coef, 3, 1.0e-12)
-  enddo
+    call check_vs_poly(error, trim(lbl), nz, x, p, 2, coef, 3, 1, nz, 1.0e-11)
+    call check_means(error, trim(lbl), nz, u, coef, 3, 1.0e-12)
+  enddo ; enddo
 end subroutine test_p3m_extrap_linear
 
 !> P3M_boundary_extrapolation makes the boundary cell constant when the extrapolated edge values are inconsistent

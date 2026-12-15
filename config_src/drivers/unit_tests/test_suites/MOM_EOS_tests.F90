@@ -23,6 +23,11 @@ public :: collect_tests
 
 ! Note that EOS_manual_init does not set the unit conversion factors in the EOS_type, so they all
 ! have their default values of 1 in these tests, and are omitted from the expressions below.
+!
+! The tolerances here are about 1000 times the machine epsilon, so this suite accepts arithmetic that is reordered
+! (for example a polynomial rewritten in Horner form) and is not a test of bitwise identity.  Its absolute
+! reference is the check value of each equation of state at one point; the finite-difference checks test only that
+! the derivatives are consistent with the values, so a wrong coefficient that enters both would pass them.
 
 contains
 
@@ -159,15 +164,15 @@ end subroutine test_jackett06
 !! to a bug (a missing division by the square root of offset-salinity) on line 111 of
 !! pkg/GSW-Fortan/toolbox/gsw_specvol_second_derivatives.f90.  This bug has been highlighted in an
 !! issue posted to the TEOS-10/GSW-Fortran page at github.com/TEOS-10/GSW-Fortran/issues/26, and
-!! it will be corrected by github.com/mom-ocean/GSW-Fortran/pull/1 , so the second derivatives
-!! are not checked here.  (The property tests of the equations of state skip only the derivative with respect to
-!! salinity and pressure for TEOS10, and check its other second derivatives.)
+!! it will be corrected by github.com/mom-ocean/GSW-Fortran/pull/1 , so the second derivative of density with
+!! respect to salinity and pressure is not checked here.  The other second derivatives are checked, as they are in
+!! the property tests of the equations of state.
 subroutine test_teos10(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
 
   call EOS_manual_init(EOS, form_of_EOS=EOS_TEOS10)
-  call check_EOS_consistency(error, 25.0, 35.0, 1.0e7, EOS, "TEOS10", skip_2nd=.true., &
+  call check_EOS_consistency(error, 25.0, 35.0, 1.0e7, EOS, "TEOS10", skip_dSdP=.true., &
                              rho_check=1027.42355961492)
 end subroutine test_teos10
 
@@ -255,8 +260,8 @@ subroutine check_TFr_consistency(error, S_test, p_test, EOS, EOS_name, TFr_check
   real :: TFr_tol   ! Roundoff error on a typical value of TFreeze [degC]
 
   S(1) = S_test ; p(1) = p_test
-  ! TEOS 10 requires a tolerance that is ~20 times larger than other freezing point
-  ! expressions because it lacks parentheses.
+  ! This tolerance is shared by all of the freezing point expressions, and is set by TEOS 10, which needs
+  ! a tolerance ~20 times larger than the others because it lacks parentheses.
   TFr_tol = 2.0 * 400.0*epsilon(TFr_tol)
 
   call calculate_TFreeze(S, p, TFr, EOS)
@@ -267,7 +272,7 @@ end subroutine check_TFr_consistency
 !!
 !! Every check is run and every failure is added to error.
 subroutine check_EOS_consistency(error, T_test, S_test, p_test, EOS, EOS_name, &
-                                 rho_check, spv_check, skip_2nd, avg_Sv_check)
+                                 rho_check, spv_check, skip_2nd, skip_dSdP, avg_Sv_check)
   type(error_type), allocatable, intent(inout) :: error !< Accumulated failures
   real,             intent(in) :: T_test   !< Potential temperature or conservative temperature [degC]
   real,             intent(in) :: S_test   !< Salinity or absolute salinity [ppt]
@@ -277,6 +282,8 @@ subroutine check_EOS_consistency(error, T_test, S_test, p_test, EOS, EOS_name, &
   real,    optional, intent(in) :: rho_check  !< A check value for the density [kg m-3]
   real,    optional, intent(in) :: spv_check  !< A check value for the specific volume [m3 kg-1]
   logical, optional, intent(in) :: skip_2nd   !< If present and true, do not check the 2nd derivatives.
+  logical, optional, intent(in) :: skip_dSdP  !< If present and true, do not check the 2nd derivative of density
+                                              !! with respect to salinity and pressure.
   logical, optional, intent(in) :: avg_Sv_check !< If present and true, compare analytical and numerical
                                               !! quadrature estimates of the layer-averaged specific volume.
 
@@ -301,8 +308,12 @@ subroutine check_EOS_consistency(error, T_test, S_test, p_test, EOS, EOS_name, &
                     ! inverse of the square of sound speed) [s2 m-2]
   real :: dSV_dT(1) ! The partial derivative of specific volume with potential temperature [m3 kg-1 degC-1]
   real :: dSV_dS(1) ! The partial derivative of specific volume with salinity [m3 kg-1 ppt-1]
-  real :: SpV_avg_a(1) ! The pressure-averaged specific volume determined analytically [m3 kg-1]
-  real :: SpV_avg_q(1) ! The pressure-averaged specific volume determined via quadrature [m3 kg-1]
+  real :: SpV_avg_a(3) ! The pressure-averaged specific volume determined analytically for each of the
+                       ! layer thicknesses in dp_avg [m3 kg-1]
+  real :: SpV_avg_q(3) ! The pressure-averaged specific volume determined via quadrature for each of the
+                       ! layer thicknesses in dp_avg [m3 kg-1]
+  real :: dp_avg(3)    ! The pressure thicknesses of the layers whose average specific volume is compared: a thick
+                       ! layer, a thin layer like most model layers, and a vanished layer [Pa]
   real :: drho_dS_dS ! Second derivative of density with respect to S [kg m-3 ppt-2]
   real :: drho_dS_dT ! Second derivative of density with respect to T and S [kg m-3 ppt-1 degC-1]
   real :: drho_dT_dT ! Second derivative of density with respect to T [kg m-3 degC-2]
@@ -342,12 +353,14 @@ subroutine check_EOS_consistency(error, T_test, S_test, p_test, EOS, EOS_name, &
   type(EOS_type) :: EOS_tmp ! A copy of the equation of state structure
   logical :: test_OK ! True if a particular test is consistent.
   logical :: test_2nd  ! If true, do tests on the 2nd derivative calculations
+  logical :: test_dSdP ! If true, check the 2nd derivative of density with respect to salinity and pressure
   logical :: test_avg_Sv ! If true, compare numerical and analytical estimates of the vertically
                      ! averaged specific volume
   integer :: order   ! The order of accuracy of the centered finite difference estimates (2, 4 or 6).
   integer :: i, j, k, n
 
   test_2nd = .true. ; if (present(skip_2nd)) test_2nd = .not.skip_2nd
+  test_dSdP = test_2nd ; if (present(skip_dSdP)) test_dSdP = test_2nd .and. (.not.skip_dSdP)
   test_avg_Sv = .false. ; if (present(avg_Sv_check)) test_avg_Sv = avg_Sv_check
 
   dT = 0.1     ! Temperature perturbations [degC]
@@ -400,28 +413,35 @@ subroutine check_EOS_consistency(error, T_test, S_test, p_test, EOS, EOS_name, &
   call calculate_compress(T(0,0,0), S(0,0,0), p(0,0,0), rho_tmp, drho_dp, EOS)
 
   if (test_avg_Sv) then
+    ! The analytic forms use a series in the nondimensional pressure thickness of the layer, so a thin layer and a
+    ! vanished one test the small-thickness limit, where most model layers are.
+    dp_avg(:) = (/ p_test, 500.0, 0.0 /)
     EOS_tmp = EOS
-    call EOS_manual_init(EOS_tmp, EOS_quadrature=.false.)
-    call average_specific_vol(T(0:0,0,0), S(0:0,0,0), p(0:0,0,0), p(0:0,0,0), SpV_avg_a, EOS_tmp)
-    call EOS_manual_init(EOS_tmp, EOS_quadrature=.true.)
-    call average_specific_vol(T(0:0,0,0), S(0:0,0,0), p(0:0,0,0), p(0:0,0,0), SpV_avg_q, EOS_tmp)
+    do n=1,3
+      call EOS_manual_init(EOS_tmp, EOS_quadrature=.false.)
+      call average_specific_vol(T(0:0,0,0), S(0:0,0,0), p(0:0,0,0), dp_avg(n:n), SpV_avg_a(n:n), EOS_tmp)
+      call EOS_manual_init(EOS_tmp, EOS_quadrature=.true.)
+      call average_specific_vol(T(0:0,0,0), S(0:0,0,0), p(0:0,0,0), dp_avg(n:n), SpV_avg_q(n:n), EOS_tmp)
+    enddo
   endif
 
   tol = 1000.0*epsilon(tol)
 
   ! Check that the density agrees with the provided check value
   if (present(rho_check)) then
-    test_OK = (abs(rho_check - (rho_ref + rho(0,0,0,1))) < tol*(rho_ref + rho(0,0,0,1)))
+    tol_here = tol*(rho_ref + rho(0,0,0,1))
+    test_OK = (abs(rho_check - (rho_ref + rho(0,0,0,1))) < tol_here)
     write(mesg, '(a," rho: ",ES24.16," vs. ",ES24.16,", diff=",ES12.4,", tol=",ES12.4)') trim(EOS_name), &
-          rho_ref+rho(0,0,0,1), rho_check, rho_ref+rho(0,0,0,1)-rho_check, tol*rho(0,0,0,1)
+          rho_ref+rho(0,0,0,1), rho_check, rho_ref+rho(0,0,0,1)-rho_check, tol_here
     call check(error, test_OK, "Density disagrees with its check value", more=trim(mesg))
   endif
 
   ! Check that the specific volume agrees with the provided check value or the inverse of density
   if (present(spv_check)) then
-    test_OK = (abs(spv_check - (spv_ref + spv(0,0,0,1))) < tol*abs(spv_ref + spv(0,0,0,1)))
+    tol_here = tol*abs(spv_ref + spv(0,0,0,1))
+    test_OK = (abs(spv_check - (spv_ref + spv(0,0,0,1))) < tol_here)
     write(mesg, '(a," spv: ",ES24.16," vs. ",ES24.16,", diff=",ES12.4,", tol=",ES12.4)') trim(EOS_name), &
-          spv_ref+spv(0,0,0,1), spv_check, spv_ref+spv(0,0,0,1)-spv_check, tol*spv(0,0,0,1)
+          spv_ref+spv(0,0,0,1), spv_check, spv_ref+spv(0,0,0,1)-spv_check, tol_here
     call check(error, test_OK, "Specific volume disagrees with its check value", more=trim(mesg))
   else
     test_OK = (abs((rho_ref+rho(0,0,0,1)) * (spv_ref + spv(0,0,0,1)) - 1.0) < tol)
@@ -438,12 +458,14 @@ subroutine check_EOS_consistency(error, T_test, S_test, p_test, EOS, EOS_name, &
         trim(EOS_name), rho_ref+rho(0,0,0,1), rho_nooff, tol*rho_nooff
   call check(error, test_OK, "Density with and without a reference value disagree", more=trim(mesg))
 
-  ! Check that the specific volumes are consistent when the reference value is extracted.
-  ! The tolerance here is scaled by the density, as it was in the legacy test.
+  ! Check that the specific volumes are consistent when the reference value is extracted.  The legacy test
+  ! scaled this tolerance by the density, which made it about 1e6 times looser than intended; its failure message
+  ! printed tol*spv_nooff, so that is the tolerance used here.
   call calculate_spec_vol(T(0,0,0), S(0,0,0), p(0,0,0), spv_nooff, EOS)
-  test_OK = (abs(spv_nooff - (spv_ref + spv(0,0,0,1))) < tol*rho_nooff)
+  tol_here = tol*abs(spv_nooff)
+  test_OK = (abs(spv_nooff - (spv_ref + spv(0,0,0,1))) < tol_here)
   write(mesg, '(a," spv with and without a reference value: ",ES24.16," vs. ",ES24.16,", tol=",ES12.4)') &
-        trim(EOS_name), spv_ref+spv(0,0,0,1), spv_nooff, tol*rho_nooff
+        trim(EOS_name), spv_ref+spv(0,0,0,1), spv_nooff, tol_here
   call check(error, test_OK, "Specific volume with and without a reference value disagree", more=trim(mesg))
 
   ! Account for the factors of terms in the numerator and denominator when estimating roundoff
@@ -477,19 +499,22 @@ subroutine check_EOS_consistency(error, T_test, S_test, p_test, EOS, EOS_name, &
     call check_FD(error, drho_dS_dT, drho_dS_dT_fd, tol_here, trim(EOS_name)//" drho_dS_dT", order)
     tol_here = tol*abs(drho_dT_dP) + count_fac**2*r_tol/(dT*dp)
     call check_FD(error, drho_dT_dP, drho_dT_dP_fd, tol_here, trim(EOS_name)//" drho_dT_dP", order)
-    tol_here = tol*abs(drho_dS_dP) + count_fac**2*r_tol/(dS*dp)
-    call check_FD(error, drho_dS_dP, drho_dS_dP_fd, tol_here, trim(EOS_name)//" drho_dS_dP", order)
+    if (test_dSdP) then
+      tol_here = tol*abs(drho_dS_dP) + count_fac**2*r_tol/(dS*dp)
+      call check_FD(error, drho_dS_dP, drho_dS_dP_fd, tol_here, trim(EOS_name)//" drho_dS_dP", order)
+    endif
   endif
 
-  if (test_avg_Sv) then
-    tol_here = 0.5*tol*(abs(SpV_avg_a(1)) + abs(SpV_avg_q(1)))
-    test_OK = (abs(SpV_avg_a(1) - SpV_avg_q(1)) < tol_here)
-    write(mesg, '(a," SpV_avg: ",ES24.16," and ",ES24.16," differ by ",ES16.8," (",ES10.2,"), tol=",ES16.8)') &
-      trim(EOS_name), SpV_avg_a(1), SpV_avg_q(1), SpV_avg_a(1) - SpV_avg_q(1), &
-      2.0*(SpV_avg_a(1) - SpV_avg_q(1)) / (abs(SpV_avg_a(1)) + abs(SpV_avg_q(1)) + tiny(SpV_avg_a(1))), &
+  if (test_avg_Sv) then ; do n=1,3
+    tol_here = 0.5*tol*(abs(SpV_avg_a(n)) + abs(SpV_avg_q(n)))
+    test_OK = (abs(SpV_avg_a(n) - SpV_avg_q(n)) < tol_here)
+    write(mesg, '(a," SpV_avg, dp=",ES10.3,": ",ES24.16," and ",ES24.16," differ by ",ES16.8," (",ES10.2, &
+                 &"), tol=",ES16.8)') &
+      trim(EOS_name), dp_avg(n), SpV_avg_a(n), SpV_avg_q(n), SpV_avg_a(n) - SpV_avg_q(n), &
+      2.0*(SpV_avg_a(n) - SpV_avg_q(n)) / (abs(SpV_avg_a(n)) + abs(SpV_avg_q(n)) + tiny(SpV_avg_a(n))), &
       tol_here
     call check(error, test_OK, "Analytic and quadrature layer-averaged specific volumes disagree", more=trim(mesg))
-  endif
+  enddo ; endif
 
 end subroutine check_EOS_consistency
 
