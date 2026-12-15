@@ -1060,9 +1060,11 @@ subroutine test_diagnostics_case(error, legacy)
 
   ! The same step without the diagnostics, from the same state.  ePBL starts its iteration for the boundary layer depth
   ! from the depth of the previous step, and the brine plume uses the mixed layer depth of the previous step, so
-  ! those are reset.
+  ! those are reset.  ePBL is not set up for the legacy driver, which uses KPP, so its depth is only reset when it
+  ! is allocated: assigning to the unallocated array made this program hang on the x86 CI runners.
   call disable_diagnostics(c%CS)
-  c%CS%ePBL%ML_depth(:,:) = 0.0 ; MLD_param(:,:) = 0.0 ; hML_param(:,:) = 0.0
+  if (allocated(c%CS%ePBL%ML_depth)) c%CS%ePBL%ML_depth(:,:) = 0.0
+  MLD_param(:,:) = 0.0 ; hML_param(:,:) = 0.0
   call set_diag_scenario(fx, c)
   call step(fx, c)
   call check_real(error, maxval(abs(c%T(is:fx%G%iec,js:fx%G%jec,:) - T1(is:fx%G%iec,js:fx%G%jec,:))), 0.0, thr=0.0, &
