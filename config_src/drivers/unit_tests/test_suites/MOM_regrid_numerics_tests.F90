@@ -352,9 +352,11 @@ subroutine test_dd_tri_tiny(error)
   X0 = [ 3.0, -3.0, 3.0, -3.0, 3.0, -3.0 ]
   R(:) = Ac_val * X0(:)
   call solve_diag_dominant_tridiag(Al, Ac, Au, R, X, 6)
-  ! The matrix is nearly singular with a condition number of order 1/Ac_val = 1e8, but the algorithm has
-  ! no subtractions, so only a modest fraction of the 1e-8 amplification of round-off is expected.
-  call check_real_array(error, X, X0, more="Ac = 1e-8", thr=3.0e-7)
+  ! The matrix is nearly singular with a condition number of order 1/Ac_val = 1e8, but the algorithm has no
+  ! subtractions in forming its pivots, so the error stays at round-off (about 1e-15 with gfortran).  The
+  ! algebraically equal form of the pivot that cancels (d1 = 1 - Au*I_pivot) gives an error of about 1e-8, so this
+  ! tolerance distinguishes the two.
+  call check_real_array(error, X, X0, more="Ac = 1e-8", thr=1.0e-12)
 end subroutine test_dd_tri_tiny
 
 !> Evaluate a polynomial with coefficients c(1) + c(2) x + ... at x.
@@ -585,12 +587,14 @@ end subroutine test_ih4_cubic
 subroutine test_ih6_quintic(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
-  ! The 6x6 matrices have large condition numbers (the stencil spans widths of 0.1 and uses fifth powers),
-  ! so the tolerance is much larger than for the cubic schemes.
-  ! Only uniform columns are tested: on non-uniform columns the right-hand boundary value is wrong because
-  ! of a misplaced parenthesis in the calculation of hMin there (see the notes in the test report).
-  call check_polynomial(error, SCHEME_IH6, 6, [ 1.0, -2.0, 3.0, 4.0, -1.0, 2.0 ], 1.0e-8, 1, 0, uniform_only=.true.)
-  call check_polynomial(error, SCHEME_IH6, 4, [ 1.0, -2.0, 3.0, 4.0 ], 1.0e-8, 1, 0, uniform_only=.true.)
+  ! The largest error measured with gfortran is about 1e-14, and the tolerance allows for other compilers.
+  ! Only uniform columns are tested here: on non-uniform columns the edge values are wrong because of a misplaced
+  ! parenthesis in hMin for the right boundary in edge_values_implicit_h6 (regrid_edge_values.F90 L1395:
+  ! hMinFrac multiplies only h(N-3) + h(N-2), so hMin is about four cell widths).  The tridiagonal solve carries
+  ! the bad boundary row through the whole column.  On a uniform grid the fit depends only on width ratios, so
+  ! the result is unchanged there.  The left boundary (L1338) is parenthesized correctly.
+  call check_polynomial(error, SCHEME_IH6, 6, [ 1.0, -2.0, 3.0, 4.0, -1.0, 2.0 ], 1.0e-11, 1, 0, uniform_only=.true.)
+  call check_polynomial(error, SCHEME_IH6, 4, [ 1.0, -2.0, 3.0, 4.0 ], 1.0e-11, 1, 0, uniform_only=.true.)
 end subroutine test_ih6_quintic
 
 !> Check that the implicit h3 slopes are exact for quadratics.
@@ -607,8 +611,9 @@ end subroutine test_slope_ih3_quadratic
 subroutine test_slope_ih5_quartic(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
-  call check_polynomial(error, SCHEME_SLOPE_IH5, 5, [ 1.0, -2.0, 3.0, 4.0, -1.0 ], 1.0e-7, 1, 0)
-  call check_polynomial(error, SCHEME_SLOPE_IH5, 2, [ 1.0, -2.0 ], 1.0e-7, 1, 0)
+  ! The largest error measured with gfortran is about 3e-13, and the tolerance allows for other compilers.
+  call check_polynomial(error, SCHEME_SLOPE_IH5, 5, [ 1.0, -2.0, 3.0, 4.0, -1.0 ], 1.0e-10, 1, 0)
+  call check_polynomial(error, SCHEME_SLOPE_IH5, 2, [ 1.0, -2.0 ], 1.0e-10, 1, 0)
 end subroutine test_slope_ih5_quartic
 
 !> Check that the right edge of each cell equals the left edge of its neighbor for every scheme that is
@@ -649,9 +654,9 @@ subroutine test_reversal_symmetry(error)
     ! The h6 scheme is not symmetric on non-uniform columns (see test_ih6_quintic)
     if (scheme == SCHEME_IH6) cycle
     sgn = 1.0 ; if (scheme >= SCHEME_SLOPE_IH3) sgn = -1.0
-    ! The mirror image problem differs only by the order of operations, which changes round-off.  For the
-    ! schemes that solve a 6x6 system the round-off is magnified by the conditioning of the system.
-    tol = 1.0e-10 ; if (scheme == SCHEME_SLOPE_IH5) tol = 1.0e-7
+    ! The mirror image problem differs only by the order of operations, which changes round-off.  The largest
+    ! difference measured with gfortran is about 6e-13, and the tolerance allows for other compilers.
+    tol = 1.0e-10
     do id = 1, 2
       call apply_scheme(scheme, N, h, u, edge, dates(id))
       call apply_scheme(scheme, N, hr, ur, edge_r, dates(id))
@@ -681,18 +686,20 @@ subroutine test_vanished_constant(error)
     if (vcase == 2) h = [ 0.10, 0.12, 0.15, 0.0, 0.0, 0.14, 0.09, 0.08, 0.08, 0.11 ]
     do scheme = 1, 7
       ! Constants are reproduced by all of the fits to within round-off of their weights, which sum to 1.
-      ! Thin layers are replaced by minimum thicknesses of order 1e-12 (ih4) or 1e-5 (ih6) of the stencil
-      ! width, so the implicit h4 tridiagonal system has a condition number of order 1e12 and amplifies
-      ! round-off of 1e-16 to as much as 1e-4 (the exact size varies with the compiler).  With ifx the largest
-      ! error seen for a constant of 3.5 is 1.3e-4 (4e-5 relative), which is far above round-off and suggests
-      ! that the thin-layer regularization of the h4 edge values in regrid_edge_values.F90 spoils the
-      ! exactness for constant data, so for ih4 the tolerance of 1e-3 only checks that nothing is wildly wrong.
+      ! With a single vanished layer (case 1) the implicit h4 error is about 1.3e-4 for a constant of 3.5, with
+      ! gfortran and with ifx.  A constant is still the exact solution of the system (Al + Ad + Au = a + b holds
+      ! in every row), but with the post-2019 expressions the rows for the two interfaces on either side of the
+      ! vanished cell are both close to x5 + x6 = 2*3.5, and differ only in terms of order 1e-12 (after the clamp
+      ! in regrid_edge_values.F90 L547-L548), so the system has a condition number of about 1e12.  This also
+      ! applies in the model, where h_neglect_edge is GV%H_subroundoff for these answer dates; it is a source
+      ! issue to raise separately.  So for ih4 in case 1 the tolerance of 1e-3 only checks that nothing is wildly
+      ! wrong.  With two adjacent vanished layers (case 2) the ih4 error is about 3e-15.
       ! The ih6 error is set by the hMinFrac regularization (1e-5).
       ! The other schemes only need 1e-9.
-      tol = 1.0e-9 ; if (scheme == SCHEME_IH4) tol = 1.0e-3 ; if (scheme == SCHEME_IH6) tol = 1.0e-6
+      tol = 1.0e-9 ; if (scheme == SCHEME_IH6) tol = 1.0e-6
+      if ((scheme == SCHEME_IH4) .and. (vcase == 1)) tol = 1.0e-3
       expected(:) = 3.5 ; if (scheme >= SCHEME_SLOPE_IH3) expected(:) = 0.0
-      ! Two adjacent vanished layers make the matrices of the h5 scheme singular, and the h2 scheme is
-      ! documented only to tolerate pairs of vanished layers by averaging, which is a different constant here.
+      ! Two adjacent vanished layers make the matrices of the h5 scheme singular.
       if ((vcase == 2) .and. (scheme == SCHEME_SLOPE_IH5)) cycle
       do id = 1, 2
         ! With the old expressions a vanished layer leaves the implicit h4 and h3 matrices singular, so only
@@ -797,6 +804,25 @@ subroutine test_bound_extrema(error)
     ! moved to the cell mean plus the limited slope times half a cell.  The slopes to the left, center and
     ! right are 1, 1 and 3 (in mean per half-cell units), so the limited slope is 1 and the edge is 2 + 1.
     call check_real(error, edge(2,2), 3.0, thr=0.0, more="overshoot of the neighbor mean, date "// &
+                    to_string(dates(id)))
+  enddo
+
+  ! In the case above the three slopes for cell 2 are 1, 1 and 3, so the min-of-three limiter and the center slope
+  ! alone give the same answer.  These two cases pin the limiter: in each the edge becomes 2 + 0.5.
+  do id = 1, 2
+    ! Non-uniform widths, where the center slope (0.5) binds.  This depends on the weight of the center slope.
+    h = [ 0.2, 0.1, 0.4, 0.15, 0.15 ]
+    u = [ 1.0, 2.0, 5.0, 1.0, 2.0 ]
+    edge(:,1) = [ 1.0, 1.5, 6.0, 0.5, 1.5 ] ; edge(:,2) = [ 1.5, 6.0, 0.5, 1.5, 2.0 ]
+    call bound_edge_values(N, h, u, edge, h_neglect, answer_date=dates(id))
+    call check_real(error, edge(2,2), 2.5, thr=1.0e-14, more="center slope limits the overshoot, date "// &
+                    to_string(dates(id)))
+    ! Uniform widths with a larger mean to the left, where the left slope (0.5) binds.
+    h(:) = 0.2
+    u = [ 1.5, 2.0, 5.0, 1.0, 2.0 ]
+    edge(:,1) = [ 1.5, 1.5, 6.0, 0.5, 1.5 ] ; edge(:,2) = [ 1.5, 6.0, 0.5, 1.5, 2.0 ]
+    call bound_edge_values(N, h, u, edge, h_neglect, answer_date=dates(id))
+    call check_real(error, edge(2,2), 2.5, thr=1.0e-14, more="left slope limits the overshoot, date "// &
                     to_string(dates(id)))
   enddo
 end subroutine test_bound_extrema
