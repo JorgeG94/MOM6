@@ -357,7 +357,9 @@ ifdef DO_REGRESSION_TESTS
 # Fetch the regression target codebase
 $(TARGET_CODEBASE):
 	git clone --recursive $(MOM_TARGET_URL) $@
-	cd $@ && git checkout --recurse-submodules $(MOM_TARGET_BRANCH)
+	# Update the submodules after the checkout, since a target branch may add a submodule that the default
+	# branch does not have, which "git checkout --recurse-submodules" cannot set up.
+	cd $@ && git checkout $(MOM_TARGET_BRANCH) && git submodule update --init --recursive
 endif
 
 
