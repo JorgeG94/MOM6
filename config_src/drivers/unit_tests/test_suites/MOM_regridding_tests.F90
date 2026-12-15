@@ -1612,6 +1612,9 @@ subroutine test_filter_sweep(error)
   ! the motion in filtered_grid_motion are tested.
   do p=1,2
   call init_regrid(fx, CS, "filter_sweep"//to_string(p), "ZSTAR", zstar_params)
+  ! The filter settings of the previous profile are kept in CS through end_regridding and initialize_regridding,
+  ! so the reference motion is found with explicitly no weight on the old grid, which is the full motion.
+  call set_regrid_params(CS, old_grid_weight=0.0)
   if (p == 1) then ; call set_layers(fx, h) ; else ; call set_layers(fx, h, layer_frac_down) ; endif
   call regrid_state(fx, CS, remapCS, h, tv, h0, dz0)
   sgn(p) = sign(1.0, dz0(fx%G%isc,fx%G%jsc,3))
