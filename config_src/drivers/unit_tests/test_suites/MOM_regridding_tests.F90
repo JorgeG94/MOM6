@@ -581,11 +581,16 @@ subroutine test_static_thickness(error)
 
   call init_regrid(fx, CS, "static_zstar", "ZSTAR", zstar_params)
   m_to_Z = fx%US%m_to_Z
-  ! The layers are stretched by 1 + ssh/depth = 1.01 and the last one is cut where it reaches the sea floor, 990 m
-  ! below the surface at 10 m, leaving 1000 - 818 = 182 m.
+  ! The layers are stretched by 1 + ssh/depth = 1.01, and the stretched layers 101, 151.5, 252.5, 303 and 202 m add
+  ! up to the 1010 m water column, so the clip at the sea floor should only act on round-off.  This check is expected
+  ! to fail: it demonstrates a bug.  getStaticThickness starts its z* loop at z = ssh (MOM_regridding.F90 L3025) and
+  ! clips each layer with dz = min(dz, depth - z), adding positive dz downward, so a positive SSH shortens the space
+  ! for the column and the last layer is cut to 1000 - 818 = 182 m, giving a 990 m column.  The SIGMA branch uses
+  ! depth + ssh, and z = -ssh would give 202 m here.  The only caller in the model (MOM_ALE.F90 L1853) passes
+  ! ssh = 0, so model answers are not affected.
   dz = getStaticThickness(CS, 10.0*m_to_Z, 1000.0*m_to_Z) * fx%US%Z_to_m
-  call check_real_array(error, dz, [101.0, 151.5, 252.5, 303.0, 182.0], &
-                        more="z* static thickness with the surface above rest, cut at the sea floor", thr=1.0e-9)
+  call check_real_array(error, dz, [101.0, 151.5, 252.5, 303.0, 202.0], &
+                        more="z* static thickness with the surface above rest fills the water column", thr=1.0e-9)
   dz = getStaticThickness(CS, -200.0*m_to_Z, 1000.0*m_to_Z) * fx%US%Z_to_m
   call check_real_array(error, dz, 0.8*[100., 150., 250., 300., 200.], &
                         more="z* static thickness with the surface below rest", thr=1.0e-9)
