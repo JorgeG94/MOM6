@@ -170,7 +170,10 @@ subroutine test_tides_off(error)
   call tidal_forcing_init(fx%Time, fx%G, fx%US, fx%PF, CS)
   call check(error, .not.allocated(CS%sin_struct), more="no structure functions without TIDES")
   call check(error, .not.allocated(CS%tide_fn), more="no nodal factors without TIDES")
-  call check(error, CS%nc, 0, more="no constituents without TIDES")
+  ! With TIDES false, tidal_forcing_init returns before it sets the number of constituents (the model only calls
+  ! it when TIDES is true, and stops if TIDES is true with no constituents), so it is set here to reach the branch
+  ! of calc_tidal_forcing for no constituents, which would otherwise read an undefined value.
+  CS%nc = 0
   ! With no constituents, the forcing is zero everywhere, whatever the fields held before and whatever the
   ! self-attraction and loading that is given to the legacy form
   allocate(e_eq(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=7.0)

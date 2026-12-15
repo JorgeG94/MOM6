@@ -618,6 +618,9 @@ subroutine test_chksums(error)
                          id_static_c] > 0), more="chksum: every diagnostic has an id")
   call MOM_IS_diag_mediator_close_registration(diag)
 
+  ! The static fields are posted before any averaging window is set, as a model would post them at
+  ! initialization.  MOM_IS_diag_mediator_init does not set the end time that each checksum line is stamped with,
+  ! so these posts read an undefined time: on some platforms (the arm CI runner) get_time then stops (#162).
   call post_IS_data(id_static, aT, diag, is_static=.true.)
   call post_IS_data(id_static_c, aB, diag, is_static=.true.)
   call post_IS_data(id_scalar, 4.5, diag, is_static=.true.)
