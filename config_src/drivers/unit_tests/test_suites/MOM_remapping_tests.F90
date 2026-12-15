@@ -195,14 +195,27 @@ subroutine test_core_h_ppm_h4(error)
   ! Profile 2: 6 layers of thickness 0.5 and total depth 3
   h2 = (/0.5, 0.5, 0.5, 0.5, 0.5, 0.5/)
 
+  ! The error bound net_err should be of the size of round-off in the column integral.  These checks are expected to
+  ! fail: they demonstrate a bug.  In remap_src_to_sub_grid (MOM_remapping.F90 L1091, and L951 in the OM4 version,
+  ! Recon1d_type.F90 L358 and Recon1d_MPLM_WA_poly.F90 L393) the Hallberg adjustment adds
+  ! max(abs(uh_sub(i_max)), abs(u0(i0)*h0(i0)), abs(duh)) to u02_err without the factor of epsilon that the
+  ! matching terms in remap_sub_to_tgt_grid have, so the bound is the sum of |h0*u0| (18 here) instead of a
+  ! round-off bound.  This bound is the uh_err that check_remapped_values uses, so with CHECK_REMAPPING the
+  ! conservation check allows an error as large as the column integral itself.
   call remapping_core_h(CS, 4, h0, u0, 6, h2, u2, net_err=err_net)
   call check_real_array(error, u2, (/10.,6.,2.,-2.,-6.,-10./), more='remapping_core_h() 2')
+  call check(error, abs(err_net) <= 10.*epsilon(1.)*sum(abs(h0*u0)), .true., &
+             more='remapping_core_h() 2: net_err is a round-off bound (shows the missing epsilon in u02_err)')
 
   call remapping_core_h(CS, 4, h0, u0, 6, (/.125,.125,.125,.125,.125,.125/), u2, net_err=err_net)
   call check_real_array(error, u2, (/11.5,10.5,9.5,8.5,7.5,6.5/), more='remapping_core_h() 3')
+  call check(error, abs(err_net) <= 10.*epsilon(1.)*sum(abs(h0*u0)), .true., &
+             more='remapping_core_h() 3: net_err is a round-off bound (shows the missing epsilon in u02_err)')
 
   call remapping_core_h(CS, 4, h0, u0, 3, (/2.25,1.5,1./), u3, net_err=err_net)
   call check_real_array(error, u3, (/3.,-10.5,-12./), more='remapping_core_h() 4')
+  call check(error, abs(err_net) <= 10.*epsilon(1.)*sum(abs(h0*u0)), .true., &
+             more='remapping_core_h() 4: net_err is a round-off bound (shows the missing epsilon in u02_err)')
 
   call end_remapping(CS)
 end subroutine test_core_h_ppm_h4

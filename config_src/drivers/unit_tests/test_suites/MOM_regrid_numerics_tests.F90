@@ -595,6 +595,12 @@ subroutine test_ih6_quintic(error)
   ! the result is unchanged there.  The left boundary (L1338) is parenthesized correctly.
   call check_polynomial(error, SCHEME_IH6, 6, [ 1.0, -2.0, 3.0, 4.0, -1.0, 2.0 ], 1.0e-11, 1, 0, uniform_only=.true.)
   call check_polynomial(error, SCHEME_IH6, 4, [ 1.0, -2.0, 3.0, 4.0 ], 1.0e-11, 1, 0, uniform_only=.true.)
+  ! These checks on non-uniform columns are expected to fail: they demonstrate the hMin bug described above, with
+  ! errors from 2e-4 to 0.25 in the right edge values.  With the parenthesis corrected they pass at this tolerance.
+  ! The fix changes answers for PQM_IH6IH5 remapping and P3M_IH6IH5 / PQM_IH6IH5 regridding on non-uniform grids,
+  ! so it needs an answer date or _BUG flag.
+  call check_polynomial(error, SCHEME_IH6, 6, [ 1.0, -2.0, 3.0, 4.0, -1.0, 2.0 ], 1.0e-8, 1, 0)
+  call check_polynomial(error, SCHEME_IH6, 4, [ 1.0, -2.0, 3.0, 4.0 ], 1.0e-8, 1, 0)
 end subroutine test_ih6_quintic
 
 !> Check that the implicit h3 slopes are exact for quadratics.
@@ -651,8 +657,8 @@ subroutine test_reversal_symmetry(error)
   hr(:) = h(N:1:-1) ; ur(:) = u(N:1:-1)
   dates = [ date_old, date_new ]
   do scheme = 1, 7
-    ! The h6 scheme is not symmetric on non-uniform columns (see test_ih6_quintic)
-    if (scheme == SCHEME_IH6) cycle
+    ! The h6 scheme is not symmetric on non-uniform columns because of the hMin bug described in
+    ! test_ih6_quintic, so its checks here are expected to fail until that is fixed.
     sgn = 1.0 ; if (scheme >= SCHEME_SLOPE_IH3) sgn = -1.0
     ! The mirror image problem differs only by the order of operations, which changes round-off.  The largest
     ! difference measured with gfortran is about 6e-13, and the tolerance allows for other compilers.
