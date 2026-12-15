@@ -966,9 +966,14 @@ end subroutine test_int_density_dz_horiz
 !> Check the horizontal integrals of the Wright specific volume integrals, including the mass weighted
 !! interpolation, as for the density integrals.
 !!
-!! The y integrals do not use the mass weights in the Wright forms (MOM_EOS_Wright*.F90, inty_dza: the
-!! interpolation uses wt_L and wt_R where the x integrals use wtT_L and wtT_R), so the y integrals are
-!! only checked here without mass weighting.
+!! The y integrals with mass weighting are expected to fail: they demonstrate a bug.  In the Wright forms
+!! (MOM_EOS_Wright.F90, MOM_EOS_Wright_full.F90 and MOM_EOS_Wright_red.F90, int_spec_vol_dp_wright) the y
+!! integral computes wtT_L and wtT_R but interpolates al0, p0 and lambda with the linear weights wt_L and wt_R,
+!! while the x integral, the Boussinesq y integral and the linear equation of state's y integral all use wtT_L and
+!! wtT_R.  So with MASS_WEIGHT_IN_PRESSURE_GRADIENT in a non-Boussinesq Wright run, mass weighting is applied only
+!! on x faces.  The expected values here are the symmetric (correct) ones, so these checks fail until the y
+!! integral is fixed, which will change answers and need a _BUG flag.  This is items 63 and 89 of the list of
+!! suspected bugs found while writing these tests.
 subroutine test_int_spec_vol_dp_horiz(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
@@ -1004,16 +1009,17 @@ subroutine test_int_spec_vol_dp_horiz(error)
       call check_real(error, intx_dza(i,j), expect, thr=tol, &
                       more=trim(get_EOS_name(ids(n)))//" intx_dza mass weighting "//to_string(mw))
     enddo ; enddo
-    ! The y integrals are checked without mass weighting only (see the description of this test).
-    if (mw == 0) then ; do j=HI%JscB,HI%JecB ; do i=HI%isc,HI%iec
+    ! The y integrals with mass weighting demonstrate a bug (see the description of this test).
+    do J=HI%JscB,HI%JecB ; do i=HI%isc,HI%iec
       hW = 0.0
       if (btest(mw,0)) hW = max(0., p_t(i,j+1)-bathyP(i,j), p_t(i,j)-bathyP(i,j+1))
       if (btest(mw,1)) hW = max(hW, P_surf(i,j)-p_b(i,j+1), P_surf(i,j+1)-p_b(i,j))
       expect = boole_dza(S(i,j), S(i,j+1), p_t(i,j), p_t(i,j+1), p_b(i,j), p_b(i,j+1), hW)
       tol = 1.0e-12 * alpha_ref * (p_b(i,j) - p_t(i,j))
-      call check_real(error, inty_dza(i,j), expect, thr=tol, &
-                      more=trim(get_EOS_name(ids(n)))//" inty_dza, no mass weighting")
-    enddo ; enddo ; endif
+      call check_real(error, inty_dza(i,J), expect, thr=tol, &
+                      more=trim(get_EOS_name(ids(n)))//" inty_dza mass weighting "//to_string(mw)// &
+                           " (mw > 0 shows the y mass-weighting bug)")
+    enddo ; enddo
   enddo ; enddo
 
 contains
