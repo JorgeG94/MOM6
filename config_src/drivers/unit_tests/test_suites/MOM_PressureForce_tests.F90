@@ -73,8 +73,8 @@ character(len=60), parameter :: opt_lines(n_opt) = [ character(len=60) :: 'DEBUG
     !! parameters that select the variants, which do not change the answers for a state with flat interfaces.
     !! USE_INACCURATE_PGF_RHO_ANOM (variant 6) is only used by int_density_dz_generic_plm, which is only called with
     !! a PLM reconstruction for the pressure (use_ALE in MOM_PressureForce_FV.F90), so here it only checks that the
-    !! flag does nothing without a reconstruction; test_ale tests the flag itself.  Option set 8 of
-    !! MOM_PressureForce_ext_tests.F90 sets this flag without a reconstruction too, so it has the same limitation.
+    !! flag does nothing without a reconstruction; test_ale tests the flag itself, as option set 8 of
+    !! MOM_PressureForce_ext_tests.F90 does with a PLM reconstruction.
 
 !> The model state and control structure that a test uses
 type :: pf_state
