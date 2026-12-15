@@ -119,6 +119,13 @@ function config_name(ic) result(name)
   enddo
 end function config_name
 
+!> True if configuration ic uses a continuous reconstruction of T and S
+logical function is_continuous(ic)
+  integer, intent(in) :: ic !< The configuration number, from 1 to n_cfg
+
+  is_continuous = (ic == 1 .or. ic == 7 .or. ic == 8)
+end function is_continuous
+
 !> Set up the grid, equation of state and neutral diffusion for a test, with the neutral diffusion
 !! parameters of configuration ic and any extra parameters, and allocate the model state.
 !! The thicknesses, temperature, salinity and tracer are filled with the default state, which has
@@ -259,22 +266,27 @@ end function domain_values
 
 !> An array of the expected change in the tracer from a unit anomaly at the interior point (isc+1, jsc+1) of
 !! layer kb, with the given layer and offset of the layer that each of the four neighboring columns, in the
-!! order west, east, south and north, takes its flux from.  The anomaly loses alpha for each connection.
-function bump_change(nc, kb, k_nb) result(d)
+!! order west, east, south and north, takes its flux from.  The anomaly loses alpha for each connection, or
+!! alpha times the weight of the connection if weights are given.
+function bump_change(nc, kb, k_nb, wt) result(d)
   type(ndiff_case_type), intent(in) :: nc !< The test case
   integer, intent(in) :: kb !< The layer of the tracer anomaly
   integer, intent(in) :: k_nb(4) !< The layer in each of the west, east, south and north columns that is
                                  !! connected by neutral surfaces to layer kb of the central column
+  real, optional, intent(in) :: wt(4) !< The ratios of the diffusivity of each of the connections with
+                                      !! the west, east, south and north columns to Coef_m2, by default 1 [nondim]
   real, allocatable :: d(:,:,:) !< The expected change in tracer concentration [conc]
   real :: alpha ! The fraction of the tracer difference that is moved by each connection [nondim]
+  real :: w(4)  ! The weights of the connections [nondim]
   integer :: i0, j0 ! The location of the anomaly
 
   alpha = face_fraction(nc)
+  w(:) = 1.0 ; if (present(wt)) w(:) = wt(:)
   i0 = nc%fx%G%isc + 1 ; j0 = nc%fx%G%jsc + 1
   allocate(d(nc%fx%G%isd:nc%fx%G%ied, nc%fx%G%jsd:nc%fx%G%jed, nc%fx%GV%ke), source=0.0)
-  d(i0,j0,kb) = -4.0 * alpha
-  d(i0-1,j0,k_nb(1)) = alpha ; d(i0+1,j0,k_nb(2)) = alpha
-  d(i0,j0-1,k_nb(3)) = alpha ; d(i0,j0+1,k_nb(4)) = alpha
+  d(i0,j0,kb) = -((w(1) + w(2)) + (w(3) + w(4))) * alpha
+  d(i0-1,j0,k_nb(1)) = w(1) * alpha ; d(i0+1,j0,k_nb(2)) = w(2) * alpha
+  d(i0,j0-1,k_nb(3)) = w(3) * alpha ; d(i0,j0+1,k_nb(4)) = w(4) * alpha
 end function bump_change
 
 !> The tolerance for the change in tracer where the neutral surfaces connect different layers.  Discontinuous
@@ -330,7 +342,7 @@ subroutine test_init_options(error)
     call check(error, nc%CS%deg, degree(ic), more="polynomial degree for "//what)
     call check(error, nc%CS%ndiff_answer_date, merge(20240101, 99991231, ic == 7), &
                more="NDIFF_ANSWER_DATE for "//what)
-    if (ic == 1 .or. ic == 7 .or. ic == 8) then
+    if (is_continuous(ic)) then
       call check(error, nc%CS%continuous_reconstruction, .true., more="continuous reconstruction for "//what)
       call check(error, nc%CS%nsurf, 2*nk + 2, more="surfaces per column pair, continuous, for "//what)
       call check(error, allocated(nc%CS%dRdT), .true., more="dRdT allocated, continuous, for "//what)
@@ -411,6 +423,13 @@ subroutine test_uniform_columns(error)
   real :: h_tot ! The total thickness of a column [H ~> m or kg m-2]
   real :: hEff_tot ! The sum of the effective thicknesses of the neutral layers at a face [H ~> m or kg m-2]
   character(len=:), allocatable :: what ! The configuration description
+  ! The number of stable cells in each column.  The continuous reconstructions do not set stable_cell, which
+  ! keeps its initial value of true.  The PLM and PPM_H4 schemes of the discontinuous reconstructions use
+  ! piecewise constant reconstructions in the top and bottom layers, which are not stable.  With
+  ! NDIFF_BOUNDARY_EXTRAP (configuration 6) the edge values of the top and bottom layers are extrapolated from
+  ! the interior, so that T falls from 18.8 to 17.1 degC across layer 1 and from 11.0 to 9.0 degC across layer 5,
+  ! and every layer is stable.
+  integer, parameter :: n_stable(n_cfg) = [5, 3, 3, 3, 3, 5, 5, 5, 3]
 
   do ic = 1, n_cfg
     what = config_name(ic)
@@ -423,6 +442,8 @@ subroutine test_uniform_columns(error)
                           more="uniform tracer unchanged for "//what)
     ! Cells with no stratification in the reconstruction of T (the top and bottom layers with piecewise constant
     ! reconstructions) are not stable, and are excluded from the discontinuous neutral surfaces.
+    call check(error, count(nc%CS%stable_cell(nc%fx%G%isc,nc%fx%G%jsc,:)), n_stable(ic), &
+               more="number of stable cells in a column for "//what)
     h_tot = sum(nc%h(nc%fx%G%isc,nc%fx%G%jsc,:), mask=nc%CS%stable_cell(nc%fx%G%isc,nc%fx%G%jsc,:))
     do j = nc%fx%G%jsc, nc%fx%G%jec ; do i = nc%fx%G%isc-1, nc%fx%G%iec
       if (nc%fx%G%mask2dCu(i,j) > 0.0) then
@@ -601,63 +622,112 @@ real function volume_weighted_square(nc)
   enddo ; enddo ; enddo
 end function volume_weighted_square
 
-!> A surface pressure shifts the pressures of the interfaces, which do not matter to a linear equation of
-!! state with no pressure dependence, so the result is unchanged.
+!> A surface pressure shifts the pressures of the interfaces, which are those that a pressure-dependent
+!! equation of state would use.  The pressures are checked directly, since they do not matter to a linear
+!! equation of state with no pressure dependence, with which the tracer diffuses as it does without a
+!! surface pressure.
 subroutine test_surface_pressure(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(ndiff_case_type), target :: nc ! The test case
   real, allocatable :: expected(:,:,:) ! The expected tracer [conc]
   logical :: ok ! The value returned by neutral_diffusion_init
-  integer :: ic ! The configuration
+  integer :: ic, i0, j0 ! The configuration and the central point
+  real :: RL2_T2_to_Pa ! A conversion factor of pressures to Pa [Pa T2 R-1 L-2 ~> 1]
+  ! The pressure difference across a 20 m layer, with the default RHO_0 of 1035 kg m-3 and G_EARTH of 9.8 m s-2 [Pa]
+  real, parameter :: dp_layer = (20.0 * 1035.0) * 9.8
+  real, parameter :: p_surf_Pa = 1.0e5 ! The surface pressure [Pa]
   character(len=:), allocatable :: what ! The configuration description
 
   do ic = 1, n_cfg
     what = config_name(ic)
     call case_init(nc, "ndiff_psurf", ic, ok=ok)
+    i0 = nc%fx%G%isc + 1 ; j0 = nc%fx%G%jsc + 1
+    RL2_T2_to_Pa = nc%fx%US%RL2_T2_to_Pa
     call set_state(nc, 1, 2)
-    allocate(nc%p_surf(nc%fx%G%isd:nc%fx%G%ied, nc%fx%G%jsd:nc%fx%G%jed), source=1.0e5 * nc%fx%US%Pa_to_RL2_T2)
-    nc%tr(nc%fx%G%isc+1, nc%fx%G%jsc+1, 3) = 1.0
+    allocate(nc%p_surf(nc%fx%G%isd:nc%fx%G%ied, nc%fx%G%jsd:nc%fx%G%jed), source=p_surf_Pa * nc%fx%US%Pa_to_RL2_T2)
+    nc%tr(i0, j0, 3) = 1.0
     expected = nc%tr + bump_change(nc, 3, [4, 2, 3, 3])
     call case_step(nc)
     call check_real_array(error, domain_values(nc, nc%tr), domain_values(nc, expected), thr=tilt_tol(nc), &
                           more="tracer with a surface pressure, "//what)
+    ! The measured relative differences in the pressures are at most 1.1e-16.
+    call check_real(error, nc%CS%Pint(i0,j0,1) * RL2_T2_to_Pa, p_surf_Pa, rel=.true., thr=1.0e-14, &
+                    more="the pressure at the surface is the surface pressure for "//what)
+    call check_real(error, (nc%CS%Pint(i0,j0,4) - nc%CS%Pint(i0,j0,3)) * RL2_T2_to_Pa, dp_layer, &
+                    rel=.true., thr=1.0e-14, more="the pressure difference across layer 3 for "//what)
+    call check_real(error, nc%CS%Pint(i0,j0,6) * RL2_T2_to_Pa, p_surf_Pa + 5.0*dp_layer, rel=.true., thr=1.0e-14, &
+                    more="the pressure at the bottom for "//what)
+    if (.not.is_continuous(ic)) then
+      call check_real(error, nc%CS%P_i(i0,j0,1,1) * RL2_T2_to_Pa, p_surf_Pa, rel=.true., thr=1.0e-14, &
+                      more="the pressure at the top of layer 1 is the surface pressure for "//what)
+      call check_real(error, nc%CS%P_i(i0,j0,1,2) * RL2_T2_to_Pa, p_surf_Pa + dp_layer, rel=.true., thr=1.0e-14, &
+                      more="the pressure at the bottom of layer 1 for "//what)
+      call check_real(error, nc%CS%P_i(i0,j0,3,1) * RL2_T2_to_Pa, p_surf_Pa + 2.0*dp_layer, rel=.true., &
+                      thr=1.0e-14, more="the pressure at the top of layer 3 for "//what)
+    endif
     call case_end(nc)
   enddo
 end subroutine test_surface_pressure
 
-!> Using a diffusivity that has its own vertical structure, which is averaged to the cell centers,
-!! gives the same result as a uniform diffusivity when the diffusivity is uniform.
+!> The diffusivity times the time step, Coef_x and Coef_y, is given at the interfaces, here as Coef_m2 times
+!! c(K) = 1/2 at the top interface (K = 1) and c(K) = 3/2 at the interfaces below.  Without a vertical structure of
+!! the diffusivity (KHTR_USE_EBT_STRUCT = False) the fluxes are scaled by the values at the top interface,
+!! Coef_x(I,j,1) and Coef_y(i,J,1), so every connection has a weight of c(1) = 1/2.  With a vertical structure, the
+!! values at the open faces of each cell are averaged to the cell, Coef_h, and the flux on each part of a neutral
+!! surface is scaled by the average of Coef_h at the interfaces indexed by the layers of the two columns above and
+!! below that part of the surface, which are all below the top interface for an anomaly in layer 3, so every
+!! connection has a weight of 3/2.  (Continuous reconstructions put the surface at the bottom of layer k in layer
+!! k+1 and discontinuous reconstructions put it in layer k, so the weights would differ between them if c varied
+!! below the top interface.)
 subroutine test_vert_struct(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(ndiff_case_type), target :: nc ! The test case
   real, allocatable :: expected(:,:,:) ! The expected tracer [conc]
+  real :: c(6) ! The ratio of the diffusivity at each interface to Coef_m2 [nondim]
+  real :: wt   ! The weight of each connection [nondim]
   logical :: ok ! The value returned by neutral_diffusion_init
-  integer :: ic, i0, j0 ! The configuration and the central point
+  integer :: ic, vs, i0, j0, K ! The configuration, vertical structure flag, central point and interface
   character(len=:), allocatable :: what ! The configuration description
+  character(len=60) :: extra(1) ! A parameter that selects the vertical structure of the diffusivity
 
-  do ic = 1, n_cfg
-    what = config_name(ic)
-    call case_init(nc, "ndiff_vstruct", ic, [character(len=60) :: 'KHTR_USE_EBT_STRUCT = True'], ok)
+  c(:) = [0.5, 1.5, 1.5, 1.5, 1.5, 1.5]
+  do ic = 1, n_cfg ; do vs = 0, 1
+    what = config_name(ic)//trim(merge(" with vertical structure", " uniform diffusivity    ", vs == 1))
+    extra(1) = merge('KHTR_USE_EBT_STRUCT = True ', 'KHTR_USE_EBT_STRUCT = False', vs == 1)
+    call case_init(nc, "ndiff_vstruct", ic, extra, ok)
     i0 = nc%fx%G%isc + 1 ; j0 = nc%fx%G%jsc + 1
-    call check(error, allocated(nc%CS%Coef_h), .true., more="Coef_h allocated for "//what)
+    call check(error, allocated(nc%CS%Coef_h), vs == 1, more="Coef_h allocated as needed for "//what)
+    do K = 1, nc%fx%GV%ke+1
+      nc%Coef_x(:,:,K) = c(K) * nc%Coef_x(:,:,K) ; nc%Coef_y(:,:,K) = c(K) * nc%Coef_y(:,:,K)
+    enddo
     call set_state(nc, 1, 2)
     nc%tr(i0, j0, 3) = 1.0
-    expected = nc%tr + bump_change(nc, 3, [4, 2, 3, 3])
+    wt = merge(c(3), c(1), vs == 1)
+    expected = nc%tr + bump_change(nc, 3, [4, 2, 3, 3], [wt, wt, wt, wt])
     call case_step(nc)
-    call check_real(error, nc%CS%Coef_h(i0,j0,2) * nc%fx%US%L_to_m**2, nc%Coef_m2, rel=.true., thr=1.0e-12, &
-                    more="Coef_h in an interior cell is the face diffusivity for "//what)
-    call check_real(error, nc%CS%Coef_h(nc%fx%G%isc,nc%fx%G%jsc,2) * nc%fx%US%L_to_m**2, nc%Coef_m2, &
-                    rel=.true., thr=1.0e-12, more="Coef_h in a corner cell is the face diffusivity for "//what)
-    call check_real_array(error, domain_values(nc, nc%tr), domain_values(nc, expected), thr=tilt_tol(nc), &
-                          more="tracer with a vertical structure of the diffusivity, "//what)
+    if (vs == 1) then
+      do K = 1, nc%fx%GV%ke+1
+        call check_real(error, nc%CS%Coef_h(i0,j0,K) * nc%fx%US%L_to_m**2, c(K) * nc%Coef_m2, rel=.true., &
+                        thr=1.0e-12, more="Coef_h in an interior cell is the face value at interface "// &
+                        to_string(K)//" for "//what)
+        call check_real(error, nc%CS%Coef_h(nc%fx%G%isc,nc%fx%G%jsc,K) * nc%fx%US%L_to_m**2, c(K) * nc%Coef_m2, &
+                        rel=.true., thr=1.0e-12, more="Coef_h in a corner cell is the face value at interface "// &
+                        to_string(K)//" for "//what)
+      enddo
+    endif
+    ! The tolerance for continuous reconstructions scales with the weight of the connections.
+    call check_real_array(error, domain_values(nc, nc%tr), domain_values(nc, expected), thr=wt*tilt_tol(nc), &
+                          more="tracer with a diffusivity that varies with depth, "//what)
     call case_end(nc)
-  enddo
+  enddo ; enddo
 end subroutine test_vert_struct
 
-!> The density difference between neighboring points that finds the neutral surfaces can be taken at the mean
-!! pressure, at the reference pressure ("full"), or with the derivatives at the local pressure.  The linear
-!! equation of state does not depend on pressure, so every form gives the same neutral surfaces, and the anomaly
-!! diffuses along isotherms that descend by one layer for each column in x, as with the default.
+!> The density difference that finds the discontinuous neutral surfaces (DELTA_RHO_FORM, which is only read for
+!! discontinuous reconstructions) can be the difference of the densities at the mean pressure ("full"), or be
+!! found from the derivatives of density at the two local pressures ("local_pressure") instead of those at the
+!! mean pressure (the default).  The linear equation of state does not depend on pressure, so all forms give the
+!! same neutral surfaces, and this checks that the two forms are accepted and that the anomaly diffuses along
+!! isotherms that descend by one layer for each column in x, as with the default form.
 subroutine test_delta_rho_form(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(ndiff_case_type), target :: nc ! The test case
@@ -669,6 +739,7 @@ subroutine test_delta_rho_form(error)
 
   form = [character(len=14) :: "full", "local_pressure"]
   do n = 1, 2 ; do ic = 1, n_cfg
+    if (is_continuous(ic)) cycle
     what = config_name(ic)//", "//trim(form(n))
     call case_init(nc, "ndiff_drho", ic, ([character(len=60) :: 'DELTA_RHO_FORM = "'//trim(form(n))//'"']), ok)
     call set_state(nc, 1, 2)
@@ -681,49 +752,66 @@ subroutine test_delta_rho_form(error)
   enddo ; enddo
 end subroutine test_delta_rho_form
 
-!> With tapering, the diffusivity is zero in the layers above the boundary layer depth and ramps up to
-!! its full value below it, so an anomaly in the top layer is not diffused, and one below the boundary
-!! layer diffuses as it does without tapering.  The boundary layer scheme that sets the depth in the
-!! model is not part of this test, so the control structure is set up for tapering here.
+!> With tapering, the diffusivity is zero down to the layer that contains the shallower boundary layer depth of the
+!! two columns at a face, and is full below the layer that contains the deeper one.  The boundary layer
+!! scheme that sets the depth in the model is not part of this test, so the control structure is set up here for
+!! two variants.  In the first, the diffusion is for the interior only and the boundary layer depth is 30 m, as set
+!! in visc%h_ML, so that it is in layer 2 and the tapering coefficients at the interfaces are [0, 0, 1, 1, 1, 1].
+!! An anomaly in layer 1 (in the continuous configuration 1) or in layer 2 (in the discontinuous configuration 3,
+!! whose top layer is never part of a neutral surface) stays put, and one in layer 4 diffuses as it would without
+!! the boundary layer.  In the second, only the tapering is on and the boundary layer depth is 50 m, set directly
+!! in CS%hbl, so that it is in layer 3 and the coefficients are [0, 0, 0, 1, 1, 1].  An anomaly in layer 2, which
+!! would diffuse without the tapering, stays put because the coefficients at its top and bottom interfaces are 0,
+!! and one in layer 4 diffuses as it would without the tapering.
 subroutine test_tapering_step(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(ndiff_case_type), target :: nc ! The test case
   real, allocatable :: expected(:,:,:) ! The expected tracer [conc]
   logical :: ok ! The value returned by neutral_diffusion_init
-  integer :: ic, kb, vs, i0, j0 ! The configuration, anomaly layer, vertical structure flag and central point
+  integer :: ic, kb, vs, n, i0, j0 ! The configuration, anomaly layer, vertical structure flag, variant and
+                                   ! central point
   character(len=:), allocatable :: what ! The description
   character(len=60) :: extra(1) ! A parameter that selects the vertical structure of the diffusivity
 
-  do ic = 1, 3, 2 ; do vs = 0, 1 ; do kb = 1, 4, 3
-    what = config_name(ic)//merge(" with vertical structure", " uniform diffusivity    ", vs == 1)
+  do ic = 1, 3, 2 ; do vs = 0, 1 ; do n = 1, 2 ; do kb = 1, 4
+    ! The layers with anomalies that stay put, and layer 4, which diffuses
+    if (n == 1 .and. ic == 1 .and. kb /= 1 .and. kb /= 4) cycle
+    if (n == 1 .and. ic == 3 .and. kb /= 2 .and. kb /= 4) cycle
+    if (n == 2 .and. kb /= 2 .and. kb /= 4) cycle
+    what = config_name(ic)//trim(merge(" with vertical structure", " uniform diffusivity    ", vs == 1))// &
+           merge(", interior only, boundary layer 30 m", ", tapering only, boundary layer 50 m", n == 1)// &
+           ", anomaly in layer "//to_string(kb)
     extra(1) = merge('KHTR_USE_EBT_STRUCT = True ', 'KHTR_USE_EBT_STRUCT = False', vs == 1)
     call case_init(nc, "ndiff_taper", ic, extra, ok)
     i0 = nc%fx%G%isc + 1 ; j0 = nc%fx%G%jsc + 1
-    nc%CS%interior_only = .true. ; nc%CS%tapering = .true.
-    allocate(nc%CS%hbl(nc%fx%G%isd:nc%fx%G%ied, nc%fx%G%jsd:nc%fx%G%jed), source=0.0)
+    nc%CS%interior_only = (n == 1) ; nc%CS%tapering = .true.
+    ! neutral_diffusion_calc_coeffs replaces hbl with visc%h_ML only if the diffusion is for the interior only.
+    allocate(nc%CS%hbl(nc%fx%G%isd:nc%fx%G%ied, nc%fx%G%jsd:nc%fx%G%jed), source=50.0*nc%fx%GV%m_to_H)
     allocate(nc%CS%coeff_l(nc%fx%GV%ke+1), source=1.0)
     allocate(nc%CS%coeff_r(nc%fx%GV%ke+1), source=1.0)
     allocate(nc%visc%h_ML(nc%fx%G%isd:nc%fx%G%ied, nc%fx%G%jsd:nc%fx%G%jed), source=30.0*nc%fx%GV%m_to_H)
     call set_state(nc, 1, 1)
     nc%tr(i0, j0, kb) = 1.0
-    if (kb == 1) then
-      expected = nc%tr
-    else
+    if (kb == 4) then
       expected = nc%tr + bump_change(nc, kb, [kb, kb, kb, kb])
+    else
+      expected = nc%tr
     endif
     call case_step(nc)
     call check_real_array(error, domain_values(nc, nc%tr), domain_values(nc, expected), thr=1.0e-12, &
-                          more="tracer with tapering, boundary layer 30 m, anomaly in layer "// &
-                          merge("1", "4", kb == 1)//", "//what)
+                          more="tracer with tapering, "//what)
     deallocate(nc%visc%h_ML)
     call case_end(nc)
-  enddo ; enddo ; enddo
+  enddo ; enddo ; enddo ; enddo
 end subroutine test_tapering_step
 
 !> If the diffusion is only for the ocean interior, the initialization needs the boundary layer scheme of the diabatic
 !! control structure, which is KPP or ePBL, and keeps an array of the boundary layer depth, which is also used for the
-!! coefficients of the tapering if the tapering is asked for.  With a boundary layer 30 m deep, an anomaly in the top
-!! layer stays put and one in layer 4 diffuses as it does without the boundary layer.
+!! coefficients of the tapering if the tapering is asked for.  With a boundary layer 30 m deep, which is in layer 2,
+!! layers 1 and 2 are taken out of the neutral surfaces, so an anomaly in layer 2 stays put, and one in layer 4
+!! diffuses as it does without the boundary layer.  (Layer 1 of this PLM configuration, whose reconstruction is
+!! piecewise constant in the top layer, is never part of a neutral surface, while layer 2 is when the diffusion
+!! is not for the interior only.)
 subroutine test_interior_only(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(ndiff_case_type), target :: nc ! The test case
@@ -741,7 +829,7 @@ subroutine test_interior_only(error)
     diab%use_energetic_PBL = (n == 1)
     if (n == 2) allocate(diab%KPP_CSp)
     what = merge("ePBL and tapering", "KPP, no tapering ", n == 1)
-    do kb = 1, 4, 3
+    do kb = 2, 4, 2
       call case_init(nc, "ndiff_interior", 2, extra, ok, diab=diab)
       nk = nc%fx%GV%ke ; i0 = nc%fx%G%isc + 1 ; j0 = nc%fx%G%jsc + 1
       call check(error, ok, .true., more="neutral_diffusion_init returns true with "//what)
@@ -756,7 +844,7 @@ subroutine test_interior_only(error)
       allocate(nc%visc%h_ML(nc%fx%G%isd:nc%fx%G%ied, nc%fx%G%jsd:nc%fx%G%jed), source=30.0*nc%fx%GV%m_to_H)
       call set_state(nc, 1, 1)
       nc%tr(i0, j0, kb) = 1.0
-      if (kb == 1) then
+      if (kb == 2) then
         expected = nc%tr
       else
         expected = nc%tr + bump_change(nc, kb, [kb, kb, kb, kb])
@@ -764,7 +852,7 @@ subroutine test_interior_only(error)
       call case_step(nc)
       call check_real_array(error, domain_values(nc, nc%tr), domain_values(nc, expected), thr=1.0e-12, &
                             more="tracer with interior-only diffusion, boundary layer 30 m, anomaly in layer "// &
-                            merge("1", "4", kb == 1)//", "//what)
+                            to_string(kb)//", "//what)
       deallocate(nc%visc%h_ML)
       call case_end(nc)
     enddo
@@ -782,8 +870,8 @@ subroutine test_underflow(error)
   integer :: ic, kb ! The configuration and the layer of the anomaly
   character(len=:), allocatable :: what ! The configuration description
 
-  do ic = 1, 3 ; do kb = 2, 3, 1
-    what = config_name(ic)
+  do ic = 1, 3 ; do kb = 2, 3
+    what = config_name(ic)//" layer "//to_string(kb)
     call case_init(nc, "ndiff_underflow", ic, ok=ok, underflow=0.05)
     call set_state(nc, 2, 1)
     nc%tr(nc%fx%G%isc+1, nc%fx%G%jsc+1, kb) = 1.0
