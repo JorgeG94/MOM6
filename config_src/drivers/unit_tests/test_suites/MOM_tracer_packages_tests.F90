@@ -119,7 +119,8 @@ subroutine test_tracer_example(error)
     enddo
   enddo ; enddo
 
-  ! A profile with a different value in each layer
+  ! A profile with a different value in each layer.  Known bug #169: tracer_column_physics adds dye_up*eb with dye_up
+  ! never set, so the checks after this step read undefined values and fail on some runs (seen on the x86 CI runners).
   allocate(before, mold=tr) ; allocate(expected, mold=tr)
   do k=1,p%fx%GV%ke ; before(:,:,k) = real(k)**2 ; enddo
   call pkg_put(p, "tr1", before)
