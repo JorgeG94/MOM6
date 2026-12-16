@@ -137,7 +137,8 @@ end subroutine setup_meke
 !> Allocate the field of the biharmonic friction source if it is needed and is not allocated.  The allocation routine
 !! looks for the parameter with the name MEKE_bhFRCOEFF, which does not match the name MEKE_BHFRCOEFF that
 !! the initialization reads, so this field is never allocated by the routine.  This is a production bug in
-!! MEKE_alloc_register (MOM_MEKE.F90, which reads "MEKE_bhFRCOEFF"), which this routine works around.
+!! MEKE_alloc_register_restart (MOM_MEKE.F90, which reads "MEKE_bhFRCOEFF"), bug #79, which this routine works
+!! around.  MOM_MEKE_diags_tests checks the behavior without this workaround.
 subroutine ensure_bh(fx, st)
   type(test_fixture_type), intent(in)    :: fx !< The model setup
   type(meke_state),        intent(inout) :: st !< The model state and control structures
@@ -1420,17 +1421,23 @@ end subroutine test_vertical_average
 
 !> A state with every term of the energy equation active, with patterns of values in the fields.
 !! The state is stepped twice and the energy, diffusivity, viscosities and length scale are returned in MKS units.
-subroutine run_full_scenario(fx, st, res)
+subroutine run_full_scenario(fx, st, res, alloc_bh)
   type(test_fixture_type), intent(inout) :: fx  !< The model setup
   type(meke_state),        intent(inout) :: st  !< The model state and control structures, after setup_meke
   real, allocatable,       intent(out)   :: res(:) !< The energy [m2 s-2], diffusivity [m2 s-1], viscosities
                                                  !! [m2 s-1], [m4 s-1] and length [m] of the computational domain
+  logical, optional,       intent(in)    :: alloc_bh !< If false, the field of the biharmonic friction source is
+                                                 !! left as MEKE_alloc_register_restart allocated it, as in a model
+                                                 !! run, rather than allocated by ensure_bh (bug #79).  By default
+                                                 !! it is allocated if MEKE_BHFRCOEFF is not negative.
   real :: w_to_int ! The conversion of W m-2 to the internal units [R Z L2 T-3 W-1 m2 ~> 1]
   real, allocatable :: E(:,:) ! The initial energy [m2 s-2]
-  integer :: i, j, ig, jg, k
+  logical :: do_alloc_bh ! True if the field of the biharmonic friction source is allocated here if needed
+  integer :: i, j, k
 
   w_to_int = fx%US%W_m2_to_RZ3_T3 * fx%US%Z_to_L**2
-  if (st%CS%MEKE_bhFrCoeff >= 0.0) call ensure_bh(fx, st)
+  do_alloc_bh = .true. ; if (present(alloc_bh)) do_alloc_bh = alloc_bh
+  if (do_alloc_bh .and. (st%CS%MEKE_bhFrCoeff >= 0.0)) call ensure_bh(fx, st)
   allocate(E(nx(fx),ny(fx)))
   do j=1,ny(fx) ; do i=1,nx(fx) ; E(i,j) = 0.03*pat(i,j) ; enddo ; enddo
   call set_E(fx, st, E)
@@ -1457,7 +1464,6 @@ subroutine run_full_scenario(fx, st, res)
   st%visc%Kv_bbl_u(:,:) = 2.0e-3 * fx%GV%m_to_H * fx%US%m_to_Z * fx%US%T_to_s
   st%visc%Kv_bbl_v(:,:) = 2.0e-3 * fx%GV%m_to_H * fx%US%m_to_Z * fx%US%T_to_s
   call do_step(fx, st, 2.0e3) ; call do_step(fx, st, 2.0e3)
-  ig = fx%G%isc ; jg = fx%G%jsc
   res = [ pack(st%MEKE%MEKE(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec), .true.) / (fx%US%m_s_to_L_T**2) ]
   if (allocated(st%MEKE%Kh)) res = [ res, pack(st%MEKE%Kh(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec), .true.) * &
                                           (fx%US%L_to_m**2 * fx%US%s_to_T) ]
