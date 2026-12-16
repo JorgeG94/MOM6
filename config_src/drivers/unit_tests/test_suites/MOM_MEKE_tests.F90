@@ -10,9 +10,10 @@
 !! The tests run on the shared grid of the test fixture, which a driver sets to an 8 x 8 x 5 Cartesian beta-plane
 !! with 100 km cells, 3 halo points and a flat bottom 1000 m deep.  The grid is zonally reentrant and has walls to
 !! the north and south.  The layers are 200 m thick and there is no flow, so the column mass and the depth are
-!! uniform.  The energy is E, per unit mass, with units of m2 s-2, and every source is a rate of change of E.  Each
-!! test turns on the terms that it examines, so that the new value of E follows from a short calculation that is
-!! written out in the test.  The expected values are calculated in MKS units and compared with results converted to
+!! uniform, except in the tests that vary the thicknesses (vary_mass) or slope the bottom (set_slope).  The energy
+!! is E, per unit mass, with units of m2 s-2, and every source is a rate of change of E.  Each test turns on the
+!! terms that it examines, so that the new value of E follows from a short calculation that is written out in the
+!! test.  The expected values are calculated in MKS units and compared with results converted to
 !! MKS units, so that a run with dimensional rescaling tests dimensional consistency.
 module MOM_MEKE_tests
 
@@ -70,6 +71,7 @@ subroutine collect_tests(tests)
 
   tests = [ &
     new_unittest("allocation follows the parameters", test_allocation), &
+    new_unittest("biharmonic friction source is allocated (bug #79)", test_allocation_bh), &
     new_unittest("parameters are read and scaled", test_init_parameters), &
     new_unittest("no sources leave MEKE at zero", test_zero_state), &
     new_unittest("a background source grows MEKE linearly", test_background_source), &
@@ -85,10 +87,13 @@ subroutine collect_tests(tests)
     new_unittest("mixing length with topographic beta", test_topographic_beta), &
     new_unittest("diffusivity and viscosities from MEKE", test_mixing_coefficients), &
     new_unittest("equilibrium value of the energy", test_equilibrium), &
+    new_unittest("equilibrium with the Rhines scale and topographic beta (bug #129)", &
+        test_equilibrium_rhines), &
     new_unittest("alternative equilibrium and restoring", test_equilibrium_alt), &
     new_unittest("restarted MEKE is not reset", test_restarted), &
     new_unittest("depth from the bathymetry or the layer thicknesses", test_total_depth), &
     new_unittest("energy read from a file", test_eke_file), &
+    new_unittest("mixing length from the energy read from a file (bug #192)", test_eke_file_lscale), &
     new_unittest("thickness-weighted average over interfaces", test_vertical_average), &
     new_unittest("debugging checksums do not change results", test_debug) ]
 end subroutine collect_tests
@@ -189,6 +194,55 @@ subroutine set_E(fx, st, E)
   st%MEKE%MEKE(:,:) = 0.0
   st%MEKE%MEKE(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec) = E(:,:) * (fx%US%m_s_to_L_T**2)
 end subroutine set_E
+
+!> Scale the layer thicknesses by the square of a pattern, so that the mass of the water column varies from one
+!! column to the next by a factor of up to about 15.  The pattern is periodic along x, as the grid is, so that the
+!! halos agree with the interior across the periodic boundary.  The depth of the bathymetry is not changed, so with
+!! MEKE_FIXED_TOTAL_DEPTH = True the length scales are not changed.
+subroutine vary_mass(fx, st)
+  type(test_fixture_type), intent(in)    :: fx !< The model setup
+  type(meke_state),        intent(inout) :: st !< The model state and control structures
+  integer :: i, j, k, iw ! Loop indices and the index of the interior point that a point is a copy of
+
+  do k=1,fx%GV%ke ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    iw = modulo(i - fx%G%isc, nx(fx)) + 1
+    st%h(i,j,k) = st%h(i,j,k) * pat(iw, j - fx%G%jsc + 1)**2
+  enddo ; enddo ; enddo
+end subroutine vary_mass
+
+!> The mass of the water columns of the interior points, with indices from 1 [kg m-2]
+function col_mass(fx, st) result(m)
+  type(test_fixture_type), intent(in) :: fx !< The model setup
+  type(meke_state),        intent(in) :: st !< The model state and control structures
+  real, allocatable :: m(:,:) !< The mass of each water column [kg m-2]
+  integer :: i, j, k
+
+  allocate(m(nx(fx),ny(fx)), source=0.0)
+  do k=1,fx%GV%ke ; do j=1,ny(fx) ; do i=1,nx(fx)
+    m(i,j) = m(i,j) + st%h(fx%G%isc+i-1,fx%G%jsc+j-1,k) * fx%GV%H_to_kg_m2
+  enddo ; enddo ; enddo
+end function col_mass
+
+!> The sum over the interior points of the energy times the mass of the water column, in m2 s-2 kg m-2, which the
+!! fluxes of energy conserve
+real function mass_weighted_sum(E, m)
+  real, intent(in) :: E(:,:) !< The energy [m2 s-2]
+  real, intent(in) :: m(:,:) !< The mass of the water columns [kg m-2]
+  integer :: i, j
+
+  mass_weighted_sum = 0.0
+  do j=1,size(E,2) ; do i=1,size(E,1)
+    mass_weighted_sum = mass_weighted_sum + m(i,j) * E(i,j)
+  enddo ; enddo
+end function mass_weighted_sum
+
+!> The harmonic mean of two masses that weights the flux of energy between two columns, 2 m1 m2 / (m1 + m2) [kg m-2]
+real function hmean(m1, m2)
+  real, intent(in) :: m1 !< The mass of one column [kg m-2]
+  real, intent(in) :: m2 !< The mass of the other column [kg m-2]
+
+  hmean = (2.0 * m1 * m2) / (m1 + m2)
+end function hmean
 
 !> A smooth pattern with no symmetries, for filling fields [nondim]
 real function pat(i, j)
@@ -410,6 +464,23 @@ subroutine test_allocation(error)
              more="nothing is allocated when MEKE is not used")
   call end_meke(fx, st)
 end subroutine test_allocation
+
+!> With MEKE_BHFRCOEFF set to a non-negative value, MEKE_alloc_register_restart allocates the field of the biharmonic
+!! friction source, which step_forward_MEKE only uses if it is allocated.  This test does not use ensure_bh.
+subroutine test_allocation_bh(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(meke_state), target :: st ! The model state and control structures
+
+  call setup_meke(fx, st, "meke_alloc_bh", [ character(len=80) :: 'MEKE_BHFRCOEFF = 0.3' ])
+  call check_real(error, st%CS%MEKE_bhFrCoeff, 0.3, more="MEKE_init reads MEKE_BHFRCOEFF")
+  ! Known bug #79: MEKE_alloc_register_restart reads the parameter "MEKE_bhFRCOEFF" where MEKE_init reads
+  ! "MEKE_BHFRCOEFF", so it does not allocate mom_src_bh, and the biharmonic friction source is ignored in a model run.
+  ! This check fails until the bug is fixed.
+  call check(error, allocated(st%MEKE%mom_src_bh), &
+             more="MEKE_alloc_register_restart allocates mom_src_bh for MEKE_BHFRCOEFF = 0.3 (bug #79)")
+  call end_meke(fx, st)
+end subroutine test_allocation_bh
 
 !> The parameters are read with their defaults, and are scaled to the internal units.
 subroutine test_init_parameters(error)
@@ -653,7 +724,8 @@ subroutine test_viscous_drag(error)
   Er = get_E(fx, st)
   call check_field(error, Er, Eexp, "drag from the bottom boundary layer and MEKE, with closed faces at the walls", &
                    1.0e-12)
-  call check(error, maxval(Eexp(:,2:ny(fx)-1)) < minval(Eexp(:,1)), more="the walls reduce the drag")
+  call check(error, maxval(Er(:,2:ny(fx)-1)) < minval(Er(:,1)) .and. maxval(Er(:,2:ny(fx)-1)) < minval(Er(:,ny(fx))), &
+             more="the walls reduce the drag, so more energy remains next to them")
   call end_meke(fx, st)
 end subroutine test_viscous_drag
 
@@ -738,7 +810,9 @@ subroutine test_diffusion(error)
   type(test_fixture_type), target :: fx ! The model setup
   type(meke_state), target :: st ! The model state and control structures
   real :: K, dt, r, tot0 ! The diffusivity [m2 s-1], the time step [s], the diffusion number [nondim] and the integral
+                         ! of the energy [m2 s-2], or of the energy times the mass [m2 s-2 kg m-2]
   real, allocatable :: E(:,:), Er(:,:), Eexp(:,:) ! The energy and its expected value [m2 s-2]
+  real, allocatable :: m(:,:) ! The mass of the water columns [kg m-2]
   integer :: a, b, n
 
   dt = 1.0e5 ; K = 2.0e3 ; r = dt*K/dx_m**2
@@ -773,6 +847,40 @@ subroutine test_diffusion(error)
   call check_near(error, sum(Eexp), tot0, "the integral of the energy is conserved", 1.0e-13)
   call check(error, maxval(Eexp) < maxval(E) .and. minval(Eexp) > minval(E), &
              more="diffusion reduces the extremes of the energy")
+  call end_meke(fx, st)
+
+  ! When the mass of the water column varies, the flux between two columns is weighted by the harmonic mean of their
+  ! masses, 2 m1 m2 / (m1 + m2), and the change of the energy of a column is the convergence of the flux divided by
+  ! its mass, so a point spreads the fraction r hmean(m0, mn) / mn to each neighbor n.
+  a = 3 ; b = 4
+  call setup_meke(fx, st, "meke_diff_mass", ([ character(len=80) :: nodamp_lines, 'MEKE_KH = '//rs(K) ]))
+  call vary_mass(fx, st)
+  m = col_mass(fx, st)
+  E(:,:) = 0.0 ; E(a,b) = 1.0
+  call set_E(fx, st, E)
+  call do_step(fx, st, dt)
+  Eexp = 0.0
+  Eexp(a+1,b) = r * hmean(m(a,b), m(a+1,b)) / m(a+1,b) ; Eexp(a-1,b) = r * hmean(m(a,b), m(a-1,b)) / m(a-1,b)
+  Eexp(a,b+1) = r * hmean(m(a,b), m(a,b+1)) / m(a,b+1) ; Eexp(a,b-1) = r * hmean(m(a,b), m(a,b-1)) / m(a,b-1)
+  Eexp(a,b) = 1.0 - r * ((hmean(m(a,b), m(a+1,b)) + hmean(m(a,b), m(a-1,b))) + &
+                         (hmean(m(a,b), m(a,b+1)) + hmean(m(a,b), m(a,b-1)))) / m(a,b)
+  Er = get_E(fx, st)
+  call check_field(error, Er, Eexp, "the flux is weighted by the harmonic mean of the masses of the columns", 1.0e-12)
+  call check(error, maxval(m) > 4.0*minval(m), more="the mass of the water column varies")
+  call end_meke(fx, st)
+
+  ! With a varying mass the energy times the mass is conserved, while the integral of the energy is not.
+  call setup_meke(fx, st, "meke_diff_mass_cons", ([ character(len=80) :: nodamp_lines, 'MEKE_KH = 1.0e3' ]))
+  call vary_mass(fx, st)
+  m = col_mass(fx, st)
+  do b=1,ny(fx) ; do a=1,nx(fx) ; E(a,b) = pat(a,b)**3 ; enddo ; enddo
+  call set_E(fx, st, E)
+  tot0 = mass_weighted_sum(E, m)
+  do n=1,5 ; call do_step(fx, st, dt) ; enddo
+  Er = get_E(fx, st)
+  call check_near(error, mass_weighted_sum(Er, m), tot0, &
+                  "the energy times the mass of the column is conserved when the mass varies", 1.0e-13)
+  call check(error, abs(sum(Er) - sum(E)) > 1.0e-6*sum(E), more="the integral of the energy alone is not conserved")
   call end_meke(fx, st)
 
   ! A multiple of the diffusivity that is derived from MEKE is added to the diffusivity.
@@ -811,13 +919,16 @@ end subroutine test_diffusion
 
 !> With diffusion, the damping is applied in two half steps, before and after the diffusion, so that for a linear
 !! damping rate lambda a point of unit energy has f^2 (1 - 4 r) at the point and f^2 r at its neighbors, where
-!! f = 1 / (1 + lambda dt / 2).
+!! f = 1 / (1 + lambda dt / 2).  With quadratic bottom drag the damping rate depends on the energy, and the rate of
+!! the second half step is calculated from the energy after the diffusion.
 subroutine test_strang(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(meke_state), target :: st ! The model state and control structures
   real :: K, dt, r, lam, f ! The diffusivity [m2 s-1], time step [s], diffusion number [nondim], the damping [s-1]
                            ! and the damping of a half step [nondim]
+  real :: g2, Cd, Ub, E0, Ec ! gamma_b^2 [nondim], the drag coefficient [nondim], the background velocity [m s-1],
+                           ! the initial energy of the point and its energy after the first half step [m2 s-2]
   real, allocatable :: E(:,:), Er(:,:), Eexp(:,:) ! The energy and its expected value [m2 s-2]
 
   dt = 1.0e5 ; K = 2.0e3 ; r = dt*K/dx_m**2 ; lam = 4.0e-6 ; f = 1.0 / (1.0 + 0.5*lam*dt)
@@ -831,7 +942,36 @@ subroutine test_strang(error)
   Er = get_E(fx, st)
   call check_field(error, Er, Eexp, "damping in two half steps around the diffusion", 1.0e-12)
   call end_meke(fx, st)
+
+  ! With quadratic drag, the first half step damps the energy E0 to E1 = E0 / (1 + dt/2 rate(E0)), the diffusion
+  ! gives E2 from E1, and the second half step gives E2 / (1 + dt/2 rate(E2)), where the rate of the damping is
+  ! rate(E) = g2 Cd sqrt(2 g2 E + Ub^2) / H.  The points with no energy are damped at the rate for E = 0.
+  g2 = 0.6**2 ; Cd = 0.003 ; Ub = 0.05 ; E0 = 0.5
+  call setup_meke(fx, st, "meke_strang_drag", ([ character(len=80) :: nodamp_lines, 'MEKE_KH = '//rs(K), &
+      'MEKE_CD_SCALE = 0.6', 'MEKE_USCALE = '//rs(Ub), 'CDRAG = '//rs(Cd) ]))
+  E(:,:) = 0.0 ; E(3,4) = E0
+  call set_E(fx, st, E)
+  call do_step(fx, st, dt)
+  Ec = E0 / (1.0 + 0.5*dt*quad_rate(E0, g2, Cd, Ub))
+  Eexp = 0.0 ; Eexp(3,4) = (1.0 - 4.0*r) * Ec
+  Eexp(4,4) = r*Ec ; Eexp(2,4) = r*Ec ; Eexp(3,5) = r*Ec ; Eexp(3,3) = r*Ec
+  Eexp = Eexp / (1.0 + 0.5*dt*quad_rate(Eexp, g2, Cd, Ub))
+  Er = get_E(fx, st)
+  call check_field(error, Er, Eexp, "the drag of the second half step is calculated from the diffused energy", &
+                   1.0e-12)
+  call end_meke(fx, st)
 end subroutine test_strang
+
+!> The rate of the damping of the energy E by quadratic bottom drag, g2 Cd sqrt(2 g2 E + Ub^2) / H [s-1], where the
+!! depth H is that of the water column of the fixture
+elemental real function quad_rate(E, g2, Cd, Ub)
+  real, intent(in) :: E  !< The energy [m2 s-2]
+  real, intent(in) :: g2 !< The ratio of the bottom energy to the column energy, gamma_b^2 [nondim]
+  real, intent(in) :: Cd !< The drag coefficient [nondim]
+  real, intent(in) :: Ub !< The background velocity [m s-1]
+
+  quad_rate = g2 * Cd * sqrt(2.0*g2*E + Ub**2) / htot_m
+end function quad_rate
 
 !> Biharmonic diffusion of a point of unit energy with the diffusivity K4 changes the energy by -r4 times the
 !! discrete biharmonic operator, which has the weights 20 at the point, -8 at the four neighbors, 2 at the
@@ -844,7 +984,9 @@ subroutine test_biharmonic(error)
   real :: K4, dt, r4, K, r ! The biharmonic diffusivity [m4 s-1], time step [s], and diffusion number [nondim], and
                            ! the diffusivity [m2 s-1] and diffusion number [nondim] of the Laplacian
   real, allocatable :: E(:,:), Er(:,:), Eexp(:,:) ! The energy and its expected value [m2 s-2]
-  integer :: a, b, n
+  real, allocatable :: m(:,:) ! The mass of the water columns [kg m-2]
+  real, allocatable :: d2(:,:) ! The Laplacian of the energy times the square of the grid spacing [m2 s-2]
+  integer :: a, b, i, j, n
 
   dt = 2.0e3 ; K4 = 2.0e14 ; r4 = dt*K4/dx_m**4 ; a = 4 ; b = 4
   call setup_meke(fx, st, "meke_bih", ([ character(len=80) :: nodamp_lines, 'MEKE_K4 = '//rs(K4) ]))
@@ -883,6 +1025,43 @@ subroutine test_biharmonic(error)
   Eexp = get_E(fx, st)
   call check_near(error, sum(Eexp), sum(E), "the integral of the energy is conserved by biharmonic diffusion", &
                   1.0e-13)
+  call end_meke(fx, st)
+
+  ! With a varying mass of the water column, the flux of energy is K4 times the difference of the Laplacian of the
+  ! energy, weighted by the harmonic mean of the masses of the two columns, and the change of the energy is the
+  ! convergence of the flux divided by the mass of the column.  The Laplacian does not depend on the mass.
+  a = 4 ; b = 4
+  call setup_meke(fx, st, "meke_bih_mass", ([ character(len=80) :: nodamp_lines, 'MEKE_K4 = '//rs(K4) ]))
+  call vary_mass(fx, st)
+  m = col_mass(fx, st)
+  E(:,:) = 0.0 ; E(a,b) = 1.0
+  call set_E(fx, st, E)
+  call do_step(fx, st, dt)
+  allocate(d2(nx(fx),ny(fx)), source=0.0)
+  do j=2,ny(fx)-1 ; do i=2,nx(fx)-1
+    d2(i,j) = ((E(i+1,j) - E(i,j)) - (E(i,j) - E(i-1,j))) + ((E(i,j+1) - E(i,j)) - (E(i,j) - E(i,j-1)))
+  enddo ; enddo
+  ! The energy only changes within two points of (a,b), which is away from the walls and the periodic boundary.
+  Eexp = E
+  do j=2,ny(fx)-1 ; do i=2,nx(fx)-1
+    Eexp(i,j) = E(i,j) - (r4 / m(i,j)) * &
+        ((hmean(m(i,j), m(i+1,j)) * (d2(i+1,j) - d2(i,j)) - hmean(m(i,j), m(i-1,j)) * (d2(i,j) - d2(i-1,j))) + &
+         (hmean(m(i,j), m(i,j+1)) * (d2(i,j+1) - d2(i,j)) - hmean(m(i,j), m(i,j-1)) * (d2(i,j) - d2(i,j-1))))
+  enddo ; enddo
+  Er = get_E(fx, st)
+  call check_field(error, Er, Eexp, "the biharmonic flux is weighted by the harmonic mean of the masses", 1.0e-12)
+  call end_meke(fx, st)
+
+  ! With a varying mass of the water column, the energy times the mass is conserved.
+  call setup_meke(fx, st, "meke_bih_mass_cons", ([ character(len=80) :: nodamp_lines, 'MEKE_K4 = '//rs(K4) ]))
+  do b=1,ny(fx) ; do a=1,nx(fx) ; E(a,b) = pat(a,b)**2 ; enddo ; enddo
+  call vary_mass(fx, st)
+  m = col_mass(fx, st)
+  call set_E(fx, st, E)
+  do n=1,4 ; call do_step(fx, st, dt) ; enddo
+  Er = get_E(fx, st)
+  call check_near(error, mass_weighted_sum(Er, m), mass_weighted_sum(E, m), &
+                  "the energy times the mass is conserved by biharmonic diffusion when the mass varies", 1.0e-13)
   call end_meke(fx, st)
 end subroutine test_biharmonic
 
@@ -1003,38 +1182,56 @@ subroutine test_advection(error)
   call end_meke(fx, st)
 end subroutine test_advection
 
+!> Set the bathymetric depth so that it is htot_m at the first point of the computational domain and changes by
+!! slope_x meters from one cell to the next along x and by slope_y meters along y, including in the halos, and return
+!! the bathymetry that it replaces, to restore it
+subroutine set_slope(fx, slope_x, slope_y, bathy)
+  type(test_fixture_type), intent(inout) :: fx      !< The model setup
+  real,                    intent(in)    :: slope_x !< The change of the depth from one cell to the next along x [m]
+  real,                    intent(in)    :: slope_y !< The change of the depth from one cell to the next along y [m]
+  real, allocatable,       intent(out)   :: bathy(:,:) !< The bathymetry that is replaced [Z ~> m]
+  integer :: i, j
+
+  allocate(bathy, mold=fx%G%bathyT) ; bathy(:,:) = fx%G%bathyT(:,:)
+  do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    fx%G%bathyT(i,j) = ((htot_m + slope_x*real(i - fx%G%isc)) + slope_y*real(j - fx%G%jsc)) * fx%US%m_to_Z
+  enddo ; enddo
+end subroutine set_slope
+
 !> Run a step of MEKE with a uniform energy of 0.04 m2 s-2, which gives an eddy velocity of sqrt(0.08) m s-1, and
 !! return the mixing length that is stored in MEKE%Le, at a point away from the walls.  With MEKE_CT = 0 the
 !! barotropic factor is one.  The length scale is that of the energy before the step.  If a slope is given, the depth
-!! changes by that many meters from one cell to the next along x for the step.
-real function le_case(fx, st, name, lines, Rd_dx, SN, slope, c_beta, beta)
+!! changes by that many meters from one cell to the next along x for the step, and likewise along y for slope_y.
+real function le_case(fx, st, name, lines, Rd_dx, SN, slope, c_beta, beta, slope_y)
   type(test_fixture_type), target, intent(inout) :: fx !< The model setup
   type(meke_state), target, intent(inout) :: st !< The model state and control structures
   character(len=*),        intent(in)    :: name !< A name for the case
   character(len=*),        intent(in)    :: lines(:) !< Lines of MOM_input text for the case
   real,                    intent(in)    :: Rd_dx !< The deformation radius over the grid spacing [nondim]
   real,                    intent(in)    :: SN !< The Eady growth rate [s-1]
-  real,          optional, intent(in)    :: slope !< The change of the depth from one cell to the next [m]
+  real,          optional, intent(in)    :: slope !< The change of the depth from one cell to the next along x [m]
   real,          optional, intent(in)    :: c_beta !< The weight of the topographic beta, for beta [nondim]
   real,          optional, intent(out)   :: beta !< The vorticity gradient that the case should use [s-1 m-1]
+  real,          optional, intent(in)    :: slope_y !< The change of the depth from one cell to the next along y [m]
   real, allocatable :: E(:,:), bathy(:,:) ! The initial energy [m2 s-2] and the bathymetry to restore [Z ~> m]
-  integer :: i, j
+  real :: sx, sy ! The changes of the depth from one cell to the next along x and y [m]
+  logical :: sloped ! True if the bathymetry is changed for the case
 
   call setup_meke(fx, st, name, ([ character(len=80) :: nodamp_lines(1:2), 'SQG_USE_MEKE = True', &
                                   'MEKE_CT = 0.0', lines ]))
   allocate(E(nx(fx),ny(fx)), source=0.04) ; call set_E(fx, st, E)
   st%MEKE%Rd_dx_h(:,:) = Rd_dx
   call set_SN(fx, st, SN, SN)
-  if (present(slope)) then
-    allocate(bathy, mold=fx%G%bathyT) ; bathy(:,:) = fx%G%bathyT(:,:)
-    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
-      fx%G%bathyT(i,j) = (htot_m + slope*real(i - fx%G%isc)) * fx%US%m_to_Z
-    enddo ; enddo
+  sloped = present(slope) .or. present(slope_y)
+  if (sloped) then
+    sx = 0.0 ; if (present(slope)) sx = slope
+    sy = 0.0 ; if (present(slope_y)) sy = slope_y
+    call set_slope(fx, sx, sy, bathy)
   endif
   call do_step(fx, st, 1.0)
   le_case = st%MEKE%Le(fx%G%isc+2,fx%G%jsc+3) * fx%US%L_to_m
   if (present(beta) .and. present(c_beta)) call beta_expected(fx, fx%G%isc+2, fx%G%jsc+3, c_beta, beta)
-  if (present(slope)) fx%G%bathyT(:,:) = bathy(:,:)
+  if (sloped) fx%G%bathyT(:,:) = bathy(:,:)
   call end_meke(fx, st)
 end function le_case
 
@@ -1105,13 +1302,17 @@ subroutine test_length_scales(error)
 end subroutine test_length_scales
 
 !> The topographic beta, with the weight c_beta, is added to the planetary beta in the Rhines scale.  The depth varies
-!! linearly along x, so that the gradient of ln(D) is s / D with the larger of the two depths in each difference,
-!! and the vorticity gradient is the magnitude of the vector sum.
+!! linearly along x or y, so that the gradient of ln(D) is s / D with the larger of the two depths in each difference,
+!! and the vorticity gradient is the magnitude of the vector sum.  The planetary beta points north, so a slope along x
+!! changes the magnitude in the same way for either sign of the slope, but a slope along y adds to it or opposes it.
 subroutine test_topographic_beta(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(meke_state), target :: st ! The model state and control structures
-  real :: beta0, beta1, beta2, Ue, L, b ! The vorticity gradients [s-1 m-1], eddy velocity [m s-1] and length [m]
+  real :: beta0, beta1, beta2, Ue, L, b ! The vorticity gradients [s-1 m-1], eddy velocity [m s-1], length [m] and a
+                                        ! relative change [nondim]
+  real :: Lup, Ldown, beta_up, beta_down ! The mixing lengths [m] and vorticity gradients [s-1 m-1] for depths that
+                                        ! decrease and increase to the north
   integer :: sgn
 
   Ue = sqrt(2.0*0.04)
@@ -1129,6 +1330,23 @@ subroutine test_topographic_beta(error)
     call check(error, b > 0.05, more="the topography changes the vorticity gradient by a measurable amount")
     call check(error, beta2 > beta0 .and. beta2 < beta1, more="half of the weight is between none and all of it")
   enddo
+
+  ! In the northern hemisphere, a depth that decreases to the north makes f / D increase to the north, as the planetary
+  ! beta does, so the vorticity gradient is larger and the Rhines scale shorter than with no slope, while a depth that
+  ! increases to the north makes them smaller and longer.  This sets the sign of the topographic beta.
+  L = le_case(fx, st, "le_topo_y0", [ character(len=80) :: 'MEKE_ALPHA_RHINES = 1.0' ], 1.0, 0.0, &
+              slope_y=-5.0, c_beta=0.0, beta=beta0)
+  call check_near(error, L, sqrt(Ue/beta0), "Rhines scale with a slope along y and no topographic beta", 1.0e-12)
+  Lup = le_case(fx, st, "le_topo_y_up", [ character(len=80) :: 'MEKE_ALPHA_RHINES = 1.0', &
+      'MEKE_TOPOGRAPHIC_BETA = 1.0' ], 1.0, 0.0, slope_y=-5.0, c_beta=1.0, beta=beta_up)
+  call check_near(error, Lup, sqrt(Ue/beta_up), "Rhines scale for a depth that decreases to the north", 1.0e-12)
+  Ldown = le_case(fx, st, "le_topo_y_down", [ character(len=80) :: 'MEKE_ALPHA_RHINES = 1.0', &
+      'MEKE_TOPOGRAPHIC_BETA = 1.0' ], 1.0, 0.0, slope_y=5.0, c_beta=1.0, beta=beta_down)
+  call check_near(error, Ldown, sqrt(Ue/beta_down), "Rhines scale for a depth that increases to the north", 1.0e-12)
+  call check(error, Lup < sqrt(Ue/beta0) .and. Ldown > sqrt(Ue/beta0), &
+             more="a depth that decreases to the north shortens the Rhines scale, and one that increases lengthens it")
+  call check(error, beta_up > 1.2*beta0 .and. beta_down < 0.8*beta0, &
+             more="the topographic beta of a slope along y adds to or opposes the planetary beta measurably")
 end subroutine test_topographic_beta
 
 !> The diffusivity from MEKE is the coefficient times the barotropic eddy velocity sqrt(2 gamma_t^2 E) and the mixing
@@ -1210,7 +1428,9 @@ subroutine test_equilibrium(error)
   real :: SN, lam, dt, Eeq, Ub, Cd, g2, Kh, src, damp ! Eady growth rate [s-1], damping [s-1], time step [s],
                           ! the equilibrium [m2 s-2], background velocity [m s-1], drag coefficient [nondim], gamma_b^2
                           ! [nondim], the diffusivity [m2 s-1], the source [m2 s-3] and the damping [s-1]
+  real :: beta, beta0 ! The vorticity gradient with and without the topographic beta [s-1 m-1]
   real, allocatable :: Er(:,:), Eexp(:,:) ! The energy and its expected value [m2 s-2]
+  real, allocatable :: bathy(:,:) ! The bathymetry to restore [Z ~> m]
   character(len=80), allocatable :: lines(:) ! Parameters
 
   SN = 1.0e-6 ; lam = 1.0e-6 ; dt = 1.0e5
@@ -1243,12 +1463,18 @@ subroutine test_equilibrium(error)
   call end_meke(fx, st)
 
   ! The topographic beta is only used if the Rhines scale is, so it does not change this equilibrium, and neither
-  ! does a slope of the bottom.
+  ! does a slope of the bottom along x and y, which gives a topographic beta that is comparable to the planetary beta.
+  ! The drag depends on the mass of the column, which does not change, and here the bottom drag is zero anyway.
   call setup_meke(fx, st, "meke_eq_topo", [ lines, [ character(len=80) :: 'MEKE_TOPOGRAPHIC_BETA = 1.0' ] ])
+  call set_slope(fx, 10.0, -5.0, bathy)
   call set_SN(fx, st, SN, SN)
   call do_step(fx, st, 0.0)
   Er = get_E(fx, st) ; Eexp = Eeq
   call check_field(error, Er, Eexp, "topographic beta does not affect an equilibrium that has no Rhines scale", 1.0e-9)
+  call beta_expected(fx, fx%G%isc+2, fx%G%jsc+3, 0.0, beta0)
+  call beta_expected(fx, fx%G%isc+2, fx%G%jsc+3, 1.0, beta)
+  call check(error, abs(beta - beta0) > 0.2*beta0, more="the slope gives a topographic beta")
+  fx%G%bathyT(:,:) = bathy(:,:)
   call end_meke(fx, st)
 
   call setup_meke(fx, st, "meke_eq_zero", lines)
@@ -1272,6 +1498,69 @@ subroutine test_equilibrium(error)
   call check_real(error, maxval(abs(Er - Er(3,3))), 0.0, thr=1.0e-12, more="the equilibrium is uniform")
   call end_meke(fx, st)
 end subroutine test_equilibrium
+
+!> With the Rhines scale in the mixing length, MEKE_equilibrium calculates the planetary and topographic beta as
+!! MEKE_lengthScales does.  At each point the source Kh SN^2 balances the linear damping lambda E, where
+!! Kh = sqrt(2 E) L and L is the harmonic mean of the grid and Rhines scales.  The depth increases to the east and
+!! changes along y, so that the topographic beta has both components.  In the northern hemisphere a depth that
+!! decreases to the north adds to the planetary beta, which shortens the Rhines scale and reduces the equilibrium
+!! energy, and a depth that increases to the north does the opposite.
+subroutine test_equilibrium_rhines(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(meke_state), target :: st ! The model state and control structures
+  real :: SN, lam, src ! The Eady growth rate [s-1], the damping [s-1] and the source [m2 s-3]
+  real :: beta, beta0 ! The vorticity gradient with and without the topographic beta [s-1 m-1]
+  real :: rmax, rmax0 ! The largest imbalance of the source and the damping relative to the source, with and without
+                      ! the topographic beta [nondim]
+  real :: Ept(3) ! The equilibrium energy at a point for the depths that decrease, do not change and increase to the
+                 ! north [m2 s-2]
+  real, allocatable :: Er(:,:) ! The energy [m2 s-2]
+  real, allocatable :: bathy(:,:) ! The bathymetry to restore [Z ~> m]
+  character(len=80), allocatable :: lines(:) ! Parameters
+  integer :: i, j, n
+
+  SN = 1.0e-6 ; lam = 1.0e-6
+  lines = [ character(len=80) :: 'MEKE_CB = 0.0', 'MEKE_CD_SCALE = 0.0', 'MEKE_MIN_GAMMA2 = 0.0', 'MEKE_CT = 0.0', &
+            'MEKE_ALPHA_GRID = 1.0', 'MEKE_VISC_DRAG = False', 'MEKE_DAMPING = '//rs(lam), &
+            'MEKE_TOPOGRAPHIC_BETA = 1.0', 'MEKE_ALPHA_RHINES = 1.0' ]
+  do n=1,3
+    call setup_meke(fx, st, "meke_eq_rhines", lines)
+    call set_slope(fx, 10.0, 5.0*real(n-2), bathy)
+    call set_SN(fx, st, SN, SN)
+    call do_step(fx, st, 0.0)
+    Er = get_E(fx, st)
+    Ept(n) = Er(3,4)
+    if (n == 1) then
+      call check(error, minval(Er) > 0.0, more="the equilibrium energy with the Rhines scale is positive")
+      rmax = 0.0 ; rmax0 = 0.0
+      do j=2,ny(fx)-1 ; do i=1,nx(fx)
+        call beta_expected(fx, fx%G%isc+i-1, fx%G%jsc+j-1, 1.0, beta)
+        src = sqrt(2.0*Er(i,j)) * SN**2 * &
+              lmix_expected([0.0, 1.0, 0.0, 0.0, 1.0], 0.0, Er(i,j), SN, beta, 1.0, .false., 1.0e7)
+        rmax = max(rmax, abs(src - lam*Er(i,j)) / src)
+        ! The same balance with only the planetary beta, which should not hold
+        call beta_expected(fx, fx%G%isc+i-1, fx%G%jsc+j-1, 0.0, beta0)
+        src = sqrt(2.0*Er(i,j)) * SN**2 * &
+              lmix_expected([0.0, 1.0, 0.0, 0.0, 1.0], 0.0, Er(i,j), SN, beta0, 1.0, .false., 1.0e7)
+        rmax0 = max(rmax0, abs(src - lam*Er(i,j)) / src)
+      enddo ; enddo
+      ! Known bug #129: the bisection in MEKE_equilibrium does not call MEKE_lengthScales_0d for each new
+      ! estimate of the energy, so it uses the mixing length of the last estimate of the bracketing search (here
+      ! 0.01 m2 s-2) for every estimate, and the energy that it finds does not balance the source and the damping when
+      ! the mixing length depends on the energy, as the Rhines and Eady scales do.  This check fails until the bug is
+      ! fixed.
+      call check_real(error, rmax, 0.0, thr=1.0e-9, more="source and damping balance with the Rhines scale of the "//&
+                      "planetary and topographic beta (bug #129)")
+      call check(error, rmax0 > 1.0e-3, more="the balance does not hold without the topographic beta")
+    endif
+    fx%G%bathyT(:,:) = bathy(:,:)
+    call end_meke(fx, st)
+  enddo
+  call check(error, Ept(1) < Ept(2) .and. Ept(2) < Ept(3), more="a depth that decreases to the north gives "//&
+             "less equilibrium energy, and one that increases to the north more, than a depth that does not change")
+  call check(error, Ept(3) > 1.1*Ept(1), more="the slope along y changes the equilibrium by a measurable amount")
+end subroutine test_equilibrium_rhines
 
 !> The alternative equilibrium is (alpha SN D / Cd)^2, with the smallest Eady growth rate of the faces of the cell.
 !! With restoring, the energy is nudged to this value at the rate 1 / timescale in each step.
@@ -1306,8 +1595,8 @@ subroutine test_equilibrium_alt(error)
   call end_meke(fx, st)
 end subroutine test_equilibrium_alt
 
-!> MEKE that has been read from a restart file is not replaced by an equilibrium value, and a cold start keeps its
-!! initial value.
+!> MEKE that has been read from a restart file is not replaced by an equilibrium value: with no sources and no damping
+!! a restarted energy is unchanged by a step, although MEKE_COLD_START is false and the Eady growth rate is not zero.
 subroutine test_restarted(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1379,12 +1668,11 @@ subroutine write_field_file(filename, varname, a)
   call nc_check(nf90_close(ncid))
 end subroutine write_field_file
 
-!> With EKE_SOURCE = "file", the energy is read from a file in place of being stepped forward.
-subroutine test_eke_file(error)
-  type(error_type), allocatable, intent(out) :: error !< All failures, if any
-  type(test_fixture_type), target :: fx ! The model setup
-  type(meke_state), target :: st ! The model state and control structures
-  real, allocatable :: data(:,:), Er(:,:), Eexp(:,:) ! The energy in the file, and the energy in the model [m2 s-2]
+!> Write a file of the energy on the global grid, which is 0.01 m2 s-2 times a pattern, and return the values
+subroutine write_eke_file(filename, data)
+  character(len=*),  intent(in)  :: filename !< The name of the file
+  real, allocatable, intent(out) :: data(:,:) !< The energy in the file, with the indices of the global domain [m2 s-2]
+  type(test_fixture_type), target :: fx ! A model setup for the size of the global grid
   integer :: i, j
 
   call set_calendar_type(GREGORIAN)
@@ -1392,8 +1680,18 @@ subroutine test_eke_file(error)
   allocate(data(fx%G%ieg-fx%G%isg+1, fx%G%jeg-fx%G%jsg+1))
   do j=1,size(data,2) ; do i=1,size(data,1) ; data(i,j) = 0.01*pat(i,j) ; enddo ; enddo
   call test_fixture_end(fx)
-  call remove_file("meke_eke.nc")
-  call write_field_file("meke_eke.nc", "eke", data)
+  call remove_file(filename)
+  call write_field_file(filename, "eke", data)
+end subroutine write_eke_file
+
+!> With EKE_SOURCE = "file", the energy is read from a file in place of being stepped forward.
+subroutine test_eke_file(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(meke_state), target :: st ! The model state and control structures
+  real, allocatable :: data(:,:), Er(:,:), Eexp(:,:) ! The energy in the file, and the energy in the model [m2 s-2]
+
+  call write_eke_file("meke_eke.nc", data)
   call setup_meke(fx, st, "meke_file", [ character(len=80) :: 'EKE_SOURCE = "file"', 'EKE_FILE = "meke_eke.nc"', &
                                          'EKE_VARIABLE = "eke"' ])
   call do_step(fx, st, 1.0e4)
@@ -1402,6 +1700,37 @@ subroutine test_eke_file(error)
   call end_meke(fx, st)
   call remove_file("meke_eke.nc")
 end subroutine test_eke_file
+
+!> With EKE_SOURCE = "file", the mixing length that follows from the energy in the file is stored for the SQG
+!! vertical structure.  With only the frictional arrest scale, the mixing length is the bathymetric depth over the
+!! drag coefficient, as in test_total_depth.
+subroutine test_eke_file_lscale(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(meke_state), target :: st ! The model state and control structures
+  real, allocatable :: data(:,:), Er(:,:), Eexp(:,:) ! The energy in the file, and the energy in the model [m2 s-2]
+  real :: L ! The mixing length [m]
+
+  call write_eke_file("meke_eke_ls.nc", data)
+  call setup_meke(fx, st, "meke_file_ls", [ character(len=80) :: 'EKE_SOURCE = "file"', &
+      'EKE_FILE = "meke_eke_ls.nc"', 'EKE_VARIABLE = "eke"', 'SQG_USE_MEKE = True', 'MEKE_ALPHA_FRICT = 1.0' ])
+  call do_step(fx, st, 1.0e4)
+  Er = get_E(fx, st) ; allocate(Eexp, mold=Er) ; Eexp = data(1:nx(fx),1:ny(fx))
+  call check_field(error, Er, Eexp, "the energy is read from the file", 1.0e-12)
+  ! Known bug #192: in step_forward_MEKE, the case for EKE_FILE (and EKE_DBCLIENT) calls MEKE_lengthScales with
+  ! the local array depth_tot, which is only set in the case for EKE_PROG, so the mixing length is calculated from
+  ! memory that is not initialized.  Several parameters that MEKE_lengthScales and the calculation of the diffusivity
+  ! use (MEKE_CT, MEKE_CB, MEKE_CD_SCALE, MEKE_MIN_GAMMA2 and MEKE_GEOMETRIC, and also MEKE_POSITIVE) are only read
+  ! by MEKE_init when EKE_SOURCE = "prog", so they are not set either.  Because of this the diffusivity MEKE%Kh in
+  ! this case is not deterministic, and is not checked.  The mixing length that is calculated is also not copied to
+  ! MEKE%Le, which is only done for EKE_PROG, so MEKE%Le keeps the grid spacing that MEKE_init sets.  This check of
+  ! MEKE%Le is deterministic, and fails until the bug is fixed.
+  L = st%MEKE%Le(fx%G%isc+2,fx%G%jsc+3) * fx%US%L_to_m
+  call check_near(error, L, htot_m / cdrag_m, &
+                  "the mixing length from the energy in the file is the depth over the drag (bug #192)", 1.0e-12)
+  call end_meke(fx, st)
+  call remove_file("meke_eke_ls.nc")
+end subroutine test_eke_file_lscale
 
 !> The average of a quantity over the interior interfaces is weighted by the sum of the thicknesses of the layers on
 !! either side of each interface, and the first value, which is at the top, is not used.

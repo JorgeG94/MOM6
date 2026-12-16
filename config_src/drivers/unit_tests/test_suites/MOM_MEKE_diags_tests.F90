@@ -14,13 +14,15 @@
 !! test fixture writes asks for instantaneous values, so the file holds the values of the last post, after the
 !! second step.
 !!
-!! The three drivers run the same scenario in different ways:
+!! The four drivers run the same scenario in different ways:
 !!  - test_MOM_MEKE_diags allocates the field of the biharmonic friction source in the test (bug #79), and checks
 !!    that every diagnostic is registered.
 !!  - test_MOM_MEKE_diags_rescaled runs with dimensional rescaling, so that a wrong conversion factor in a
 !!    registration changes the values in the file, and does not allocate that field, as in a model run, so it
 !!    checks the effects of bug #79 on the diagnostics.
 !!  - test_MOM_MEKE_diags_oldlscale uses the old formula for the mixing length (MEKE_OLD_LSCALE = True).
+!!  - test_MOM_MEKE_diags_gmalt uses the alternative form of the GM source (MEKE_GM_SRC_ALT = True), and checks the
+!!    source from the GM scheme that is posted in that case.
 module MOM_MEKE_diags_tests
 
 use MOM_diag_mediator, only : enable_averaging, disable_averaging, diag_mediator_end
@@ -35,7 +37,8 @@ use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
 
-public :: collect_tests, collect_rescaled_tests, collect_old_lscale_tests, requested_diagnostics
+public :: collect_tests, collect_rescaled_tests, collect_old_lscale_tests, collect_gm_alt_tests
+public :: requested_diagnostics
 
 integer, parameter :: n_ids = 27 !< The number of diagnostics that MEKE_init can register
 character(len=20), parameter :: diag_names(n_ids) = [ character(len=20) :: &
@@ -72,6 +75,13 @@ subroutine collect_old_lscale_tests(tests)
 
   tests = [ new_unittest("MEKE diagnostics with the old mixing length", test_diagnostics_old_lscale) ]
 end subroutine collect_old_lscale_tests
+
+!> Collect the test of the diagnostics with the alternative form of the GM source
+subroutine collect_gm_alt_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("MEKE diagnostics with the alternative GM source (bug #193)", test_diagnostics_gm_alt) ]
+end subroutine collect_gm_alt_tests
 
 !> The diagnostics that a driver requests: every diagnostic that MEKE_init can register
 function requested_diagnostics() result(fields)
@@ -165,15 +175,31 @@ subroutine test_diagnostics_old_lscale(error)
   call end_meke(fx, st)
 end subroutine test_diagnostics_old_lscale
 
+!> The diagnostics with the alternative form of the GM source, which divides the GM energy rate by the depth of the
+!! water column times the reference density, bounded below by MEKE_MIN_DEPTH_TOT, rather than by the mass of the
+!! column.  For the fixture these are the same, so the source from the GM scheme that is posted is the same as with
+!! the default form.  The posted values agree with the model state.
+subroutine test_diagnostics_gm_alt(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(meke_state), target :: st ! The model state and control structures
+
+  call setup_meke(fx, st, "meke_diags_gm_alt", ([ character(len=80) :: full_lines(), 'MEKE_GM_SRC_ALT = True' ]))
+  call check(error, st%CS%GM_src_alt, more="the alternative form of the GM source is used")
+  call run_and_check_posted(error, fx, st, .true., gm_alt=.true.)
+  call end_meke(fx, st)
+end subroutine test_diagnostics_gm_alt
+
 !> Run the scenario with the diagnostics and without them, check that the results are the same, close the
 !! diagnostics, and check the values in the file against the model state.
-subroutine run_and_check_posted(error, fx, st, alloc_bh, lmix_m)
+subroutine run_and_check_posted(error, fx, st, alloc_bh, lmix_m, gm_alt)
   type(error_type), allocatable, intent(inout) :: error !< All failures, if any
   type(test_fixture_type), intent(inout) :: fx !< The model setup
   type(meke_state),        intent(inout) :: st !< The model state and control structures, after setup_meke
   logical,                 intent(in)    :: alloc_bh !< If true, the field of the biharmonic friction source is
                                                      !! allocated by the test (bug #79)
   real,          optional, intent(in)    :: lmix_m   !< The expected mixing length at every point [m]
+  logical,       optional, intent(in)    :: gm_alt   !< If true, the alternative form of the GM source is used
   ! Local variables
   type(time_type) :: t_post ! The time at the end of the averaging interval, the end of the first output interval
   integer :: ids(n_ids) ! The diagnostic ids of the control structure, to restore after the run without them
@@ -198,7 +224,7 @@ subroutine run_and_check_posted(error, fx, st, alloc_bh, lmix_m)
   ierr = nf90_open("unit_test_diags.nc", nf90_nowrite, ncid)
   call check(error, ierr == nf90_noerr, more="the diagnostic file can be opened")
   if (ierr /= nf90_noerr) return
-  call check_posted_state(error, ncid, fx, st, ids, res_on, lmix_m)
+  call check_posted_state(error, ncid, fx, st, ids, res_on, lmix_m, gm_alt)
   ierr = nf90_close(ncid)
 end subroutine run_and_check_posted
 
@@ -206,8 +232,8 @@ end subroutine run_and_check_posted
 !! The energy, the eddy velocity, the diffusivity, the viscosities and the mixing length are those of the state.  The
 !! energy rates are the fields that run_full_scenario sets.  The sources of MEKE from the GM scheme and from the
 !! Laplacian and biharmonic friction are reduced by the same damping factor, which is taken from the source from the
-!! GM scheme, and must be between 0 and 1.
-subroutine check_posted_state(error, ncid, fx, st, ids, res, lmix_m)
+!! GM scheme, or from the Laplacian friction with the alternative form of the GM source, and must be between 0 and 1.
+subroutine check_posted_state(error, ncid, fx, st, ids, res, lmix_m, gm_alt)
   type(error_type), allocatable, intent(inout) :: error !< All failures, if any
   integer,                 intent(in) :: ncid !< The netCDF file
   type(test_fixture_type), intent(in) :: fx   !< The model setup
@@ -216,17 +242,23 @@ subroutine check_posted_state(error, ncid, fx, st, ids, res, lmix_m)
   real,                    intent(in) :: res(:) !< The energy [m2 s-2], diffusivity [m2 s-1], viscosities
                                               !! [m2 s-1] and [m4 s-1] and length [m] after the second step
   real,          optional, intent(in) :: lmix_m !< The expected mixing length at every point [m]
+  logical,       optional, intent(in) :: gm_alt !< If true, the alternative form of the GM source is used, so the
+                                              !! damping factor is taken from the source from the Laplacian friction,
+                                              !! which needs the field of the biharmonic friction source (bug #79)
   ! Local variables
   real, allocatable :: gm_w(:), mom_w(:), bh_w(:), gme_w(:) ! The energy rates that run_full_scenario sets [W m-2]
   real, allocatable :: mass(:)         ! The mass of the water column [kg m-2]
   real, allocatable :: src_GM(:)       ! The source from the GM scheme in the file [m2 s-3]
+  real, allocatable :: src_lp(:)       ! The source from the Laplacian friction in the file [m2 s-3]
   real, allocatable :: damp(:)         ! The mean damping factor of the sources [nondim]
   real, allocatable :: vals(:)         ! Values read from the file [various]
   real :: w_to_int ! The conversion of W m-2 to the internal units [R Z L2 T-3 W-1 m2 ~> 1]
+  logical :: alt ! True if the alternative form of the GM source is used
   integer :: npts, n, k, is, ie, js, je
 
   is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
   npts = (ie - is + 1) * (je - js + 1)
+  alt = .false. ; if (present(gm_alt)) alt = gm_alt
   ! Every point of the fixture grid is ocean, so no value in the file is masked.
   call check(error, all(fx%G%mask2dT(is:ie,js:je) > 0.0), more="every point of the grid is ocean")
 
@@ -268,6 +300,28 @@ subroutine check_posted_state(error, ncid, fx, st, ids, res, lmix_m)
   do k=1,fx%GV%ke
     mass(:) = mass(:) + pack(st%h(is:ie,js:je,k), .true.) * fx%GV%H_to_kg_m2
   enddo
+  if (alt) then
+    ! With the alternative form of the GM source, the damping factor is taken from the source from the Laplacian
+    ! friction, and the source from the GM scheme is checked with it.  For the fixture the depth of the water column,
+    ! 1000 m, is more than MEKE_MIN_DEPTH_TOT, and the depth times the reference density is the mass of the column.
+    if (.not.allocated(st%MEKE%mom_src_bh)) then
+      call check(error, .false., more="the alternative GM source is checked with the field of the biharmonic "//&
+                 "friction source allocated")
+      return
+    endif
+    call read_var(ncid, "MEKE_src_mom_lp", src_lp, n)
+    call check(error, n, npts, more="the number of values of MEKE_src_mom_lp in the file")
+    if (n /= npts) return
+    damp = src_lp / (-fr_coef * (mom_w - bh_w) / mass)
+    call check(error, all((damp > 0.0) .and. (damp <= 1.0)), &
+               more="the damping factor of the sources, from MEKE_src_mom_lp, is between 0 and 1")
+    ! Known bug #193: with MEKE_GM_SRC_ALT = True, step_forward_MEKE sets src_GM to zero and only calculates it
+    ! for the default form of the GM source, so MEKE_src_GM is posted as zero although the GM source is applied to
+    ! MEKE.  This check fails until the bug is fixed.
+    call check_posted(error, ncid, "MEKE_src_GM", -gm_coef * (gm_w / mass) * damp, note=" (bug #193)")
+    call check_posted(error, ncid, "MEKE_src_mom_bh", -bh_coef * (bh_w / mass) * damp)
+    return
+  endif
   call read_var(ncid, "MEKE_src_GM", src_GM, n)
   call check(error, n, npts, more="the number of values of MEKE_src_GM in the file")
   if (n /= npts) return
