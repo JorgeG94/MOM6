@@ -15,7 +15,7 @@ module MOM_Langmuir_mixing_tests
 
 use MOM_CVMix_KPP, only : KPP_CS, register_KPP_restarts, KPP_init, KPP_compute_BLD, KPP_calculate, KPP_end
 use MOM_CVMix_KPP, only : KPP_get_BLD
-use MOM_energetic_PBL, only : energetic_PBL_CS, energetic_PBL_end, ePBL_column, ePBL_column_diags
+use MOM_energetic_PBL, only : energetic_PBL_CS, energetic_PBL_end, ePBL_column, ePBL_column_diags, find_mstar
 use MOM_energetic_PBL_driver_tests, only : set_up_state, eos_lines, dt_s
 use MOM_EOS, only : EOS_type, EOS_init, calculate_specific_vol_derivs
 use MOM_restart, only : MOM_restart_CS
@@ -70,6 +70,7 @@ subroutine collect_tests(tests)
     new_unittest("KPP unresolved shear enhancement deepens the boundary layer as the Langmuir number falls", &
         test_kpp_vt2), &
     new_unittest("KPP with no Stokes drift recovers the solution without Langmuir turbulence", test_kpp_nowaves), &
+    new_unittest("KPP without the Langmuir shear enhancement after an RW16 init (bug #133)", test_kpp_lt_kept), &
     new_unittest("ePBL Langmuir number is the analytic Stokes drift value and includes misalignment", test_epbl_la), &
     new_unittest("ePBL mstar follows the rescaling and additive Langmuir formulas", test_epbl_mstar), &
     new_unittest("ePBL mixing increases monotonically as the Langmuir number falls", test_epbl_monotonic), &
@@ -169,9 +170,10 @@ subroutine kpp_setup(fx, name, kpp_lines, ux, CS, st, Waves, dTdk, uy, extra)
 
   uy_in = 0.0 ; if (present(uy)) uy_in = uy
   ! The Langmuir options of the CVMix parameters that are not enabled by the test are those of the previous
-  ! call of KPP_init, because they are initialized local variables there, which are saved.  So that each test is
-  ! independent of the order of the tests, any enhancement that a test does not use is enabled with a constant
-  ! factor of 1, which does not change the solution.
+  ! call of KPP_init, because they are initialized local variables there, which are saved (bug #133, which
+  ! test_kpp_lt_kept shows).  So that each test is independent of the order of the tests, any enhancement that a
+  ! test does not use is enabled with a constant factor of 1 (the LWF16 options of CVMix), which does not change
+  ! the solution.
   lines = [ character(len=80) :: 'USE_KPP = True', eos_lines, wave_lines(ux, uy_in, kw_band), 'KPP%', kpp_lines ]
   if (.not.any(index(kpp_lines, 'USE_KPP_LT_K') == 1)) &
     lines = [ character(len=80) :: lines, 'USE_KPP_LT_K = True', 'KPP_K_ENH_FAC = 1.0' ]
@@ -198,8 +200,9 @@ subroutine kpp_setup(fx, name, kpp_lines, ux, CS, st, Waves, dTdk, uy, extra)
 end subroutine kpp_setup
 
 !> Find the KPP boundary layer depth and then the diffusivities for a uniform friction velocity and no buoyancy
-!! forcing unless it is given, with the waves given, and return the results at the first computational point.
-subroutine kpp_run(fx, CS, st, Waves, ustar, res, bflux)
+!! forcing unless it is given, with the waves given and no currents unless they are given, and return the results
+!! at the first computational point.
+subroutine kpp_run(fx, CS, st, Waves, ustar, res, bflux, uvel)
   type(test_fixture_type), intent(inout) :: fx !< The model setup
   type(KPP_CS), pointer                  :: CS !< The KPP control structure
   type(kpp_state), intent(inout)         :: st !< The thermodynamic state
@@ -208,15 +211,24 @@ subroutine kpp_run(fx, CS, st, Waves, ustar, res, bflux)
   type(kpp_result),        intent(out)   :: res !< The boundary layer depth and diffusivities
   real,          optional, intent(in)    :: bflux !< The surface buoyancy flux, which is negative when
                                                   !! destabilizing [m2 s-3]
+  real,          optional, intent(in)    :: uvel(nz) !< The zonal velocity in each layer [m s-1]
   ! Local variables
-  real, allocatable :: h3(:,:,:), u3(:,:,:), v3(:,:,:), us(:,:), bf3(:,:,:), Kt(:,:,:), Ks(:,:,:), Kv(:,:,:)
-  real, allocatable :: nt(:,:,:), ns(:,:,:), bld_z(:,:)
-  integer :: isd, ied, jsd, jed, i0, j0
+  real, allocatable :: h3(:,:,:) ! Layer thicknesses [H ~> m or kg m-2]
+  real, allocatable :: u3(:,:,:), v3(:,:,:) ! Zonal and meridional velocities [L T-1 ~> m s-1]
+  real, allocatable :: us(:,:) ! The friction velocity [Z T-1 ~> m s-1]
+  real, allocatable :: bf3(:,:,:) ! The buoyancy flux [L2 T-3 ~> m2 s-3]
+  real, allocatable :: Kt(:,:,:), Ks(:,:,:), Kv(:,:,:) ! Diffusivities and viscosity [H Z T-1 ~> m2 s-1 or Pa s]
+  real, allocatable :: nt(:,:,:), ns(:,:,:) ! The non-local transports [nondim]
+  real, allocatable :: bld_z(:,:) ! The boundary layer depth [m]
+  integer :: isd, ied, jsd, jed, i0, j0, k
 
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed
   allocate(h3(isd:ied,jsd:jed,nz), source=dz_m * fx%GV%m_to_H)
   allocate(u3(fx%G%IsdB:fx%G%IedB,jsd:jed,nz), source=0.0)
   allocate(v3(isd:ied,fx%G%JsdB:fx%G%JedB,nz), source=0.0)
+  if (present(uvel)) then ; do k=1,nz
+    u3(:,:,k) = uvel(k) * fx%US%m_s_to_L_T
+  enddo ; endif
   allocate(us(isd:ied,jsd:jed), source=ustar * (fx%US%m_to_Z * fx%US%T_to_s))
   allocate(bf3(isd:ied,jsd:jed,nz+1), source=0.0)
   if (present(bflux)) bf3(:,:,1) = bflux * (fx%US%m_to_L**2 * fx%US%T_to_s**3)
@@ -246,7 +258,8 @@ end subroutine kpp_finish
 
 !> The surface layer Langmuir number that KPP uses is that of the wave interface: the Stokes drift of the band,
 !! averaged over 0.04 of the boundary layer depth guess (but not less than 0.1 m), where the guess is the larger
-!! of KPP_LT_MLD_GUESS_MIN and the depth of the previous boundary layer.  It is not smaller than MIN_LANGMUIR.
+!! of KPP_LT_MLD_GUESS_MIN and the depth of the previous boundary layer.  It is not smaller than MIN_LANGMUIR, and
+!! with LA_MISALIGNMENT it is divided by the square root of the cosine of the angle between the waves and the shear.
 subroutine test_kpp_la(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -255,8 +268,10 @@ subroutine test_kpp_la(error)
   type(wave_parameters_CS), pointer :: Waves => NULL() ! The waves
   type(kpp_result) :: res, res1 ! The results of the KPP calculation
   real :: ux, d, guess ! The surface Stokes drift [m s-1], the averaging depth and the guess of the depth [m]
+  real :: ang ! The angle between the Stokes drift and the shear [radians]
   integer :: n
   real, parameter :: amps(3) = [0.02, 0.05, 0.11] ! The surface Stokes drifts of the tests [m s-1]
+  real, parameter :: uvel(nz) = [0.0, -0.05, -0.1, -0.1, -0.1] ! The zonal velocity in each layer [m s-1]
 
   ! The first guess is the minimum, 5 m, so that the averaging depth is 0.2 m.
   do n=1,3
@@ -297,6 +312,26 @@ subroutine test_kpp_la(error)
   call kpp_run(fx, CS, st, Waves, 1.0e-3, res)
   call check_rel(error, res%La_SL, 0.2, "La_SL is bounded by the value of MIN_LANGMUIR")
   call kpp_finish(fx, CS, Waves)
+
+  ! With LA_MISALIGNMENT, KPP passes its velocities to the wave interface, and the shear direction is that of the
+  ! velocity at the surface relative to that of the second layer, which is along x.  With the waves at 60 degrees
+  ! from the shear, the Langmuir number is divided by sqrt(cos(60 degrees)) = sqrt(0.5), and with the waves at
+  ! 120 degrees, more than 90 degrees from the shear, the cosine is floored at 1e-8, so that it is multiplied by 1e4.
+  do n=1,2
+    ang = real(n) * 1.0471975511965976 ! 60 or 120 degrees [radians]
+    call kpp_setup(fx, "lang_kpp_la_ma", [character(len=60) :: 'USE_KPP_LT_K = True', 'KPP_LT_MLD_GUESS_MIN = 5.0'], &
+                   0.04 * cos(ang), CS, st, Waves, dTdk_kpp, uy=0.04 * sin(ang), &
+                   extra=[character(len=80) :: 'LA_MISALIGNMENT = True'])
+    call kpp_run(fx, CS, st, Waves, ustar_kpp, res, uvel=uvel)
+    if (n == 1) then
+      call check_real(error, res%La_SL, la_expect(ustar_kpp, band_mean(0.04, 0.2)) / sqrt(0.5), &
+                      more="La_SL with the waves at 60 degrees from the shear", thr=1.0e-12, rel=.true.)
+    else
+      call check_real(error, res%La_SL, la_expect(ustar_kpp, band_mean(0.04, 0.2)) * 1.0e4, &
+                      more="La_SL with the waves at 120 degrees from the shear", thr=1.0e-12, rel=.true.)
+    endif
+    call kpp_finish(fx, CS, Waves)
+  enddo
 end subroutine test_kpp_la
 
 !> The enhancement of the diffusivity with the K methods: the constant method multiplies the viscosity and the
@@ -310,14 +345,14 @@ subroutine test_kpp_k(error)
   type(KPP_CS), pointer :: CS => NULL() ! The KPP control structure
   type(wave_parameters_CS), pointer :: Waves => NULL() ! The waves
   type(kpp_result) :: base, res ! The results without and with the enhancement
-  real :: ux, La, enh, prev ! The Stokes drift [m s-1], Langmuir number, expected enhancement and previous one [nondim]
+  real :: ux, La, enh ! The surface Stokes drift [m s-1], the Langmuir number and the expected enhancement [nondim]
   real :: sigma, enh_K ! The fractional depth in the boundary layer and the enhancement at an interface [nondim]
   integer :: n, m, K
+  integer :: n_checked ! The number of interfaces below the surface at which the RW16 enhancement is checked
   real, parameter :: amps(5) = [0.0004, 0.004, 0.02, 0.06, 0.2] ! The surface Stokes drifts of the tests [m s-1]
   character(len=12), parameter :: methods(3) = [ character(len=12) :: 'CONSTANT', 'VR12', 'RW16' ]
 
   do m=1,3
-    prev = 0.0
     do n=1,5
       ux = amps(n)
       call kpp_setup(fx, "lang_kpp_k0", [character(len=60) :: 'KPP_LT_MLD_GUESS_MIN = 5.0'], &
@@ -337,11 +372,21 @@ subroutine test_kpp_k(error)
       end select
       call check_rel(error, res%BLD, base%BLD, "boundary layer depth is not changed by enhancing the diffusivity")
       call check(error, maxval(base%Kv) > 0.0, .true., more="the run without enhancement has a viscosity")
+      n_checked = 0
       do K=1,nz+1
         if (m == 3) then
           ! The RW16 enhancement is shaped by sigma (1 - sigma)^2 / (4/27) of the depth in the boundary layer, and
           ! is not applied below it.
           if (real(K-1)*dz_m >= res%BLD) cycle
+          ! With ENHANCE_DIFFUSION (the default), CVMix replaces the diffusivities at the interface ktup+1, where
+          ! ktup = nint(kOBL) - 1, by a blend of the unenhanced interior value and the boundary layer value.  The
+          ! LWF16 option (CONSTANT and VR12) scales both by the enhancement, but RWHGK16 (RW16) scales only the
+          ! boundary layer value, so the ratio there is not the shaped enhancement.  The interface ktup+1 is above
+          ! the boundary layer depth only when that depth is in the upper half of its layer, so the interface just
+          ! above the depth is skipped then.  The depth is 27.56 m in all of these cases, in the lower half of the
+          ! third layer, so that the interfaces at 10 m and 20 m are checked.
+          if (res%BLD - real(K-1)*dz_m < 0.5*dz_m) cycle
+          if (K > 1) n_checked = n_checked + 1
           sigma = real(K-1)*dz_m / res%BLD
           enh_K = 1.0 + (sigma * (1.0 - sigma)**2) / (4.0/27.0) * (enh - 1.0)
         else
@@ -352,12 +397,13 @@ subroutine test_kpp_k(error)
         call check_real(error, res%Kt(K), enh_K * base%Kt(K), more=trim(methods(m))//" enhanced heat diffusivity", &
                         thr=1.0e-7, rel=.true.)
       enddo
+      if (m == 3) call check(error, n_checked >= 1, .true., &
+                             more="RW16 enhancement is checked at an interface below the surface")
       call check(error, maxval(res%Kv) > maxval(base%Kv), .true., &
                  more=trim(methods(m))//" enhancement raises the viscosity")
-      ! The enhancement does not decrease as the Stokes drift grows and the Langmuir number falls
-      if (m > 1) call check(error, enh >= prev, .true., more=trim(methods(m))//" enhancement grows as La falls")
-      if (m > 1) call check(error, enh > 1.0, .true., more=trim(methods(m))//" enhancement is more than 1")
-      prev = enh
+      ! The Langmuir numbers of the five amplitudes are about 5.1, 1.6, 0.72, 0.42 and 0.23, so that the RW16
+      ! enhancement, min(2.25, 1 + 1/La), is at its cap of 2.25 for the last three, where the checks of the
+      ! viscosity above test the cap.
       call kpp_finish(fx, CS, Waves)
     enddo
   enddo
@@ -375,10 +421,6 @@ subroutine test_kpp_k(error)
     call check_real(error, res%Kv(K), base%Kv(K), more="scaled shape viscosity", thr=0.0)
   enddo
   call kpp_finish(fx, CS, Waves)
-
-  ! The RW16 enhancement is capped at 2.25 for La < 0.8, which the strongest waves reach.
-  call check_rel(error, min(2.25, 1.0 + 1.0/la_expect(ustar_kpp, band_mean(0.2, 0.2))), 2.25, &
-                 "the strongest waves reach the RW16 cap")
 end subroutine test_kpp_k
 
 !> The enhancement of the unresolved shear in the bulk Richardson number of KPP lowers the Richardson number
@@ -451,8 +493,13 @@ subroutine test_kpp_vt2(error)
   enddo
 
   ! The Li and Fox-Kemper 2017 enhancement is applied in unstable conditions, with a destabilizing buoyancy flux.
-  call kpp_setup(fx, "lang_kpp_vt5", [character(len=60) :: 'KPP_LT_MLD_GUESS_MIN = 5.0'], 0.0, CS, st, Waves, dTdk_kpp)
+  ! LF17 has its own unresolved shear, with convective, shear and Langmuir terms, c_CT B z + c_ST u*^3 +
+  ! c_LT u*^3 La^-2, so the base is LF17 with no Stokes drift, where La = 1e4 and the Langmuir term is 1e-9 of the
+  ! shear term, so that only the Langmuir term differs between the base and the runs with waves.
+  call kpp_setup(fx, "lang_kpp_vt5", [character(len=60) :: 'USE_KPP_LT_VT2 = True', &
+      'KPP_LT_VT2_METHOD = "LF17"', 'KPP_LT_MLD_GUESS_MIN = 5.0'], 0.0, CS, st, Waves, dTdk_kpp)
   call kpp_run(fx, CS, st, Waves, ustar_kpp, base, bflux=-2.0e-8)
+  call check_rel(error, base%La_SL, sqrt(ustar_kpp / La_stk_bg), "Langmuir number of the LF17 base")
   call kpp_finish(fx, CS, Waves)
   prev = base%BLD
   do n=1,5
@@ -462,8 +509,9 @@ subroutine test_kpp_vt2(error)
     call kpp_run(fx, CS, st, Waves, ustar_kpp, res, bflux=-2.0e-8)
     call check(error, res%BLD >= prev * (1.0 - 1.0e-12), .true., &
                more="LF17 convective boundary layer does not get shallower as the Langmuir number falls")
-    if (n == 5) call check(error, res%BLD > base%BLD, .true., &
-               more="LF17 boundary layer is deeper with the strongest waves than with none")
+    ! The deepening is small, 1.0e-3 m of 35 m with the strongest waves, as only the Langmuir term changes.
+    if (n == 5) call check(error, res%BLD > base%BLD * (1.0 + 1.0e-6), .true., &
+               more="LF17 boundary layer is deeper with the strongest waves than with no Stokes drift")
     prev = res%BLD
     call kpp_finish(fx, CS, Waves)
   enddo
@@ -472,6 +520,9 @@ end subroutine test_kpp_vt2
 !> With no Stokes drift the Langmuir number is sqrt(ustar / 1e-10 m s-1) = 1e4, which is huge, so that the VR12
 !! enhancements of the diffusivity and the unresolved shear are 1 to 1e-9 and the RW16 enhancement of the
 !! diffusivity is 1 + 1e-4.  (The RW16 enhancement of the unresolved shear, 1 + 2.3 La^-0.5, is still 2.3 percent.)
+!! Because of bug #133, the base run is KPP with the LWF16 options of CVMix and factors of 1 (see kpp_setup), not
+!! KPP with USE_KPP_LT_K and USE_KPP_LT_VT2 false, the path without Langmuir options that most configurations use.
+!! The two are the same, as the factors of 1 multiply exactly.
 subroutine test_kpp_nowaves(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -507,6 +558,45 @@ subroutine test_kpp_nowaves(error)
   enddo
   call kpp_finish(fx, CS, Waves)
 end subroutine test_kpp_nowaves
+
+!> KPP_init keeps the Langmuir options of CVMix of a previous call in saved local variables (bug #133), so that
+!! after an init with the RW16 enhancement of the unresolved shear, an init with USE_KPP_LT_VT2 = False still
+!! passes the RWHGK16 entrainment option to CVMix, which then enhances the unresolved shear by 1 + 2.3 La^-0.5 and
+!! deepens the boundary layer.  This fails until bug #133 is fixed.  The diffusivity enhancement with a factor of 1
+!! keeps the Langmuir number defined in the last init, and the reference is the run with a factor of 1 for both,
+!! which is the same as the run without the Langmuir options.  The test sets the options of every init, so it
+!! does not depend on the order of the tests.
+subroutine test_kpp_lt_kept(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(kpp_state), target :: st ! The thermodynamic state
+  type(KPP_CS), pointer :: CS => NULL() ! The KPP control structure
+  type(wave_parameters_CS), pointer :: Waves => NULL() ! The waves
+  type(kpp_result) :: ref, rw, res ! The results with factors of 1, with RW16 and after an init with RW16
+  real, parameter :: ux = 0.2 ! The surface Stokes drift [m s-1]
+
+  ! The reference, with factors of 1 for both enhancements (the LWF16 options of CVMix)
+  call kpp_setup(fx, "lang_kpp_kept0", [character(len=60) :: 'KPP_LT_MLD_GUESS_MIN = 5.0'], ux, CS, st, Waves, &
+                 dTdk_kpp)
+  call kpp_run(fx, CS, st, Waves, ustar_kpp, ref)
+  call kpp_finish(fx, CS, Waves)
+
+  ! RW16 enhancement of the unresolved shear, which deepens the boundary layer
+  call kpp_setup(fx, "lang_kpp_kept1", [character(len=60) :: 'USE_KPP_LT_VT2 = True', 'KPP_LT_VT2_METHOD = "RW16"', &
+                 'KPP_LT_MLD_GUESS_MIN = 5.0'], ux, CS, st, Waves, dTdk_kpp)
+  call kpp_run(fx, CS, st, Waves, ustar_kpp, rw)
+  call kpp_finish(fx, CS, Waves)
+  call check(error, rw%BLD > ref%BLD * (1.0 + 1.0e-3), .true., &
+             more="the RW16 enhancement of the unresolved shear deepens the boundary layer")
+
+  ! No enhancement of the unresolved shear, after the init with RW16
+  call kpp_setup(fx, "lang_kpp_kept2", [character(len=60) :: 'USE_KPP_LT_VT2 = False', &
+                 'KPP_LT_MLD_GUESS_MIN = 5.0'], ux, CS, st, Waves, dTdk_kpp)
+  call kpp_run(fx, CS, st, Waves, ustar_kpp, res)
+  call kpp_finish(fx, CS, Waves)
+  call check_real(error, res%BLD, ref%BLD, more="boundary layer depth with USE_KPP_LT_VT2 = False after an init "//&
+                  "with RW16 (bug #133)", thr=1.0e-12, rel=.true.)
+end subroutine test_kpp_lt_kept
 
 !> Run the ePBL column solver for the column at the first computational point with the friction velocity ustar
 !! [m s-1] for the waves given, without surface buoyancy forcing, and return the diffusivities and boundary
@@ -583,7 +673,7 @@ end subroutine epbl_setup
 
 !> The ePBL Langmuir number is the analytic one for a uniform Stokes drift (a band with a very long wave), and
 !! with the misalignment of the Stokes drift and the shear it is divided by the square root of the cosine of the
-!! angle between them.
+!! angle between them, with the cosine floored at 1e-8.
 subroutine test_epbl_la(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -623,11 +713,23 @@ subroutine test_epbl_la(error)
   call check_real(error, eCD%LA, La0 / sqrt(0.5), more="ePBL Langmuir number with misalignment", thr=1.0e-5, &
                   rel=.true.)
   call energetic_PBL_end(CS) ; call Waves_end(Waves) ; call test_fixture_end(fx)
+
+  ! With waves at 120 degrees from the shear, more than 90 degrees, the cosine is floored at 1e-8, so that the
+  ! Langmuir number is multiplied by 1e4.
+  call epbl_setup(fx, "lang_epbl_la_ma2", [character(len=80) :: 'EPBL_LT = True', 'LA_MISALIGNMENT = True', &
+      'EPBL_LANGMUIR_SCHEME = RESCALE', 'LT_MOD_LAC1 = 0.0'], &
+      0.04 * cos(2.0*ang), CS, EOS, tv, T3, S3, Waves, uy=0.04 * sin(2.0*ang))
+  call epbl_column_run(fx, CS, tv, Waves, ustar, Kd, MLD, eCD, uvel=uvel)
+  call check_real(error, eCD%LA, La0 * 1.0e4, more="ePBL Langmuir number with the waves against the shear", &
+                  thr=1.0e-5, rel=.true.)
+  call energetic_PBL_end(CS) ; call Waves_end(Waves) ; call test_fixture_end(fx)
 end subroutine test_epbl_la
 
 !> The enhancement of mstar by Langmuir turbulence is mstar0 min(5, 1 + 0.447 La^-1.33) with the RESCALE scheme,
 !! and mstar0 + 0.447 La^-1.33 with the ADDITIVE scheme, where mstar0 = 1.2 is the constant mstar, and the
-!! Langmuir turbulence part of mstar is the difference.  The coefficients can be changed.
+!! Langmuir turbulence part of mstar is the difference.  The coefficients can be changed.  The strongest waves,
+!! with La = sqrt(0.006 / 0.2) = 0.173, reach the cap of 5 of the RESCALE factor (1 + 0.447 La^-1.33 = 5.60), so
+!! that mstar is 6 and its Langmuir part is 4.8, while the ADDITIVE form is not capped and adds 4.60 > 4.
 subroutine test_epbl_mstar(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -640,12 +742,12 @@ subroutine test_epbl_mstar(error)
   real :: Kd(nz+1), MLD ! The diffusivities [m2 s-1] and boundary layer depth [m]
   real :: ustar, La, extra ! The friction velocity [m s-1], Langmuir number and expected increase of mstar [nondim]
   integer :: n, m
-  real, parameter :: amps(4) = [0.0006, 0.0096, 0.03, 0.06] ! The surface Stokes drifts [m s-1]
+  real, parameter :: amps(5) = [0.0006, 0.0096, 0.03, 0.06, 0.2] ! The surface Stokes drifts [m s-1]
   real, parameter :: mstar0 = 1.2 ! The constant mstar [nondim]
 
   ustar = 0.006
   do m=1,3
-    do n=1,4
+    do n=1,5
       select case (m)
         case (1)
           call epbl_setup(fx, "lang_epbl_ms", [character(len=80) :: 'EPBL_LT = True', &
@@ -673,6 +775,15 @@ subroutine test_epbl_mstar(error)
       end select
       call check_rel(error, eCD%mstar_LT, extra, "Langmuir turbulence part of mstar")
       call check_rel(error, eCD%mstar, mstar0 + extra, "mstar with Langmuir turbulence")
+      if (n == 5) then
+        ! The values at the cap, which do not depend on the formula of the uncapped factor
+        if (m == 1) call check_rel(error, eCD%mstar, 5.0 * mstar0, "RESCALE mstar is capped at 5 mstar0")
+        if (m == 1) call check_rel(error, eCD%mstar_LT, 4.0 * mstar0, "RESCALE Langmuir part of mstar at the cap")
+        ! The ADDITIVE term is the same 0.447 La^-1.33, which is more than the increase of 5 - 1 = 4 that the cap
+        ! allows the RESCALE factor.
+        if (m == 2) call check(error, eCD%mstar_LT > 4.0, .true., &
+                               more="ADDITIVE Langmuir part of mstar is not capped like the RESCALE factor")
+      endif
       call energetic_PBL_end(CS) ; call Waves_end(Waves) ; call test_fixture_end(fx)
     enddo
   enddo
@@ -720,7 +831,9 @@ end subroutine test_epbl_monotonic
 
 !> With no Stokes drift the Langmuir number is sqrt(ustar / 1e-10 m s-1), which is huge, so the enhancement
 !! of mstar is negligible and the solution is that without Langmuir turbulence, and with the Langmuir scheme NONE
-!! even strong waves leave the solution as it is without Langmuir turbulence.
+!! even strong waves leave the solution as it is without Langmuir turbulence.  With the scheme NONE, the Langmuir
+!! number modified by convection is the Langmuir number, as there is no modification, but find_mstar does not set
+!! it (bug #190), so that check fails until the bug is fixed.
 subroutine test_epbl_nowaves(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -732,6 +845,8 @@ subroutine test_epbl_nowaves(error)
   type(wave_parameters_CS), pointer :: NoWaves => NULL() ! No waves
   type(ePBL_column_diags) :: eCD ! The column diagnostics
   real :: Kd0(nz+1), MLD0, Kd(nz+1), MLD ! The diffusivities [m2 s-1] and depths [m] without and with Langmuir
+  real :: mstar, mstar_LT ! The mstar of find_mstar and its Langmuir turbulence part [nondim]
+  real :: LA_conv ! The Langmuir number modified by convection from find_mstar [nondim]
   integer :: K, m
   character(len=10), parameter :: schemes(2) = [ character(len=10) :: 'RESCALE', 'ADDITIVE' ]
 
@@ -763,6 +878,17 @@ subroutine test_epbl_nowaves(error)
   call check_real(error, eCD%mstar_LT, 0.0, more="no Langmuir part of mstar in the NONE scheme", thr=0.0)
   call check_real(error, MLD, MLD0, more="NONE scheme boundary layer depth with waves", thr=0.0)
   call check_real(error, maxval(abs(Kd - Kd0)), 0.0, more="NONE scheme diffusivity with waves", thr=0.0)
+  ! ePBL_column copies the modified Langmuir number of find_mstar to eCD%LAmod (and the LA_MOD diagnostic), but with
+  ! NONE find_mstar leaves it undefined, so that eCD%LAmod is an uninitialized local variable of ePBL_column, which
+  ! cannot be checked deterministically.  find_mstar is called directly here instead, with a negative sentinel,
+  ! which is kept if the argument is not set.
+  LA_conv = -1.0
+  call find_mstar(CS, fx%US, 0.0, 0.006 * (fx%US%m_to_Z * fx%US%T_to_s), dz_m * fx%US%m_to_Z, &
+                  1.0e-4 * fx%US%T_to_s, .false., mstar, Langmuir_Number=eCD%LA, mstar_LT=mstar_LT, &
+                  Convect_Langmuir_Number=LA_conv)
+  call check_real(error, mstar_LT, 0.0, more="no Langmuir part of mstar from find_mstar in the NONE scheme", thr=0.0)
+  call check_real(error, LA_conv, eCD%LA, more="NONE scheme modified Langmuir number is the Langmuir number "//&
+                  "(bug #190)", thr=0.0)
   call energetic_PBL_end(CS) ; call Waves_end(Waves) ; call test_fixture_end(fx)
 end subroutine test_epbl_nowaves
 
