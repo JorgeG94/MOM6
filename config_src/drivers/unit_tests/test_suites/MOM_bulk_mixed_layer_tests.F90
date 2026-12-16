@@ -230,14 +230,19 @@ real function col_pe(fx, bc, i, j, before)
   enddo
 end function col_pe
 
-!> Set the friction velocity of column i (counted from 1 at the first computational point) in all rows [m s-1]
-subroutine set_ustar(fx, bc, i, ustar_mks)
+!> Set the friction velocity of column i (counted from 1 at the first computational point) in all rows [m s-1], and
+!! optionally the matching magnitude of the wind stress, Rho0 ustar^2, which a non-Boussinesq grid uses instead
+subroutine set_ustar(fx, bc, i, ustar_mks, tau)
   type(test_fixture_type), intent(in)    :: fx !< The model setup
   type(bml_case),          intent(inout) :: bc !< The case
   integer,                 intent(in)    :: i  !< The column, from 1
   real,                    intent(in)    :: ustar_mks !< The friction velocity [m s-1]
+  logical,       optional, intent(in)    :: tau !< If true, also set the magnitude of the wind stress
 
   bc%st%fluxes%ustar(fx%G%isc+i-1,:) = ustar_mks * fx%US%m_to_Z * fx%US%T_to_s
+  if (present(tau)) then ; if (tau) then
+    bc%st%fluxes%tau_mag(fx%G%isc+i-1,:) = fx%GV%Rho0 * (ustar_mks * fx%US%m_to_Z * fx%US%T_to_s)**2
+  endif ; endif
 end subroutine set_ustar
 
 !> Set the heating of column i so that it gains X [degC m] of heat over a time step, as a net heat flux
@@ -1226,6 +1231,7 @@ subroutine reset_case(fx, bc)
 
   bc%st%h(:,:,:) = bc%h0(:,:,:) ; bc%st%tv%T(:,:,:) = bc%T0(:,:,:) ; bc%st%tv%S(:,:,:) = bc%S0(:,:,:)
   bc%st%fluxes%lw(:,:) = 0.0 ; bc%st%fluxes%sw(:,:) = 0.0 ; bc%st%fluxes%ustar(:,:) = 0.0
+  bc%st%fluxes%tau_mag(:,:) = 0.0
   bc%optics%sw_pen_band(:,:,:) = 0.0
 end subroutine reset_case
 
