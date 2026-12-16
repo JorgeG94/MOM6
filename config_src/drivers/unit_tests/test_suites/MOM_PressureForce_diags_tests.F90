@@ -57,7 +57,7 @@ use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
 
-public :: collect_tests, collect_van_only_tests
+public :: collect_tests, collect_van_only_tests, check_file
 
 real, parameter :: dt_s = 1800.0      !< The time step used for the test [s]
 real, parameter :: sal_scalar = 0.1   !< The constant of proportionality of the scalar SAL approximation [nondim]

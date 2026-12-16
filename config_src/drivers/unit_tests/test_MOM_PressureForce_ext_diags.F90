@@ -17,7 +17,7 @@ call set_test_diagnostics([character(len=60) :: 'ocean_model:MassWt_u', 'ocean_m
     'ocean_model:rho_pgf', 'ocean_model:rho_stanley_pgf', 'ocean_model:p_stanley'])
 call test_infra_init()
 call set_test_grid_params([character(len=40) :: 'NIGLOBAL = 8', 'NJGLOBAL = 6', 'NIHALO = 4', 'NJHALO = 4', &
-                          'LENLON = 800.0', 'LENLAT = 600.0', 'COORD_CONFIG = "layer_ref"'])
+                          'LENLON = 800.0', 'LENLAT = 480.0', 'COORD_CONFIG = "layer_ref"'])
 call set_variant(1)
 call run_unit_test_driver(collect_tests, "test_MOM_PressureForce_ext_diags")
 call test_infra_end()
