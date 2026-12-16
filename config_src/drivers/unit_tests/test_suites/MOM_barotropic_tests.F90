@@ -315,7 +315,7 @@ end subroutine end_bt
 
 !> Advance the standing wave recurrence of the barotropic scheme, for a zonal sea surface height of a*cos(kx) and a
 !! zonal velocity of U*sin(kx), with the transports found from the old and new velocities as the solver does.
-subroutine wave_recurrence(n_tot, nstep, dtbt, K, D, g, be, project, a, U, a_pred, aPF0, aPF1, dyn)
+subroutine wave_recurrence(n_tot, nstep, dtbt, K, D, g, be, project, a, U, a_pred, aPF0, aPF1, dyn, rem)
   integer, intent(in)  :: n_tot   !< The number of barotropic time steps
   integer, intent(in)  :: nstep   !< The number of barotropic time steps in a baroclinic step
   real,    intent(in)  :: dtbt    !< The barotropic time step [T ~> s]
@@ -336,22 +336,26 @@ subroutine wave_recurrence(n_tot, nstep, dtbt, K, D, g, be, project, a, U, a_pre
   real,    intent(in)  :: aPF1    !< The amplitude of the height that the input pressure force used at the end
                                   !! of the baroclinic step [H ~> m or kg m-2]
   real,    intent(in)  :: dyn     !< The coefficient of the dynamic surface pressure [L2 T-2 H-1 ~> m s-2]
+  real, optional, intent(in) :: rem !< The fraction of the velocity that remains after the update of each step,
+                                  !! as a linear wave drag gives, which is 1 by default [nondim]
   ! Local variables
   real :: trans ! The amplitude of the velocity used for the transport [L T-1 ~> m s-1]
   real :: a_div ! The amplitude of the predicted height [H ~> m or kg m-2]
   real :: aPF ! The amplitude of the height that the input pressure force used [H ~> m or kg m-2]
+  real :: q   ! The fraction of the velocity that remains after each step [nondim]
   integer :: n
 
+  q = 1.0 ; if (present(rem)) q = rem
   do n=1,n_tot
     aPF = aPF0 + (aPF1 - aPF0) * (real(n) / real(nstep))
     a_div = a(n-1) - dtbt * (D * K * U(n-1))
     if (project) then
       a_pred(n) = a(n-1)
-      U(n) = U(n-1) + dtbt * (K * ((g * (a_pred(n) - aPF)) + (dyn * (a_div - a(n-1)))))
+      U(n) = q * (U(n-1) + dtbt * (K * ((g * (a_pred(n) - aPF)) + (dyn * (a_div - a(n-1))))))
       trans = (1.0+be) * U(n) - be * U(n-1)
     else
       a_pred(n) = a_div
-      U(n) = U(n-1) + dtbt * (K * ((g * (a_pred(n) - aPF)) + (dyn * (a_div - a(n-1)))))
+      U(n) = q * (U(n-1) + dtbt * (K * ((g * (a_pred(n) - aPF)) + (dyn * (a_div - a(n-1))))))
       trans = be * U(n) + (1.0-be) * U(n-1)
     endif
     a(n) = a(n-1) - dtbt * (D * K * trans)
