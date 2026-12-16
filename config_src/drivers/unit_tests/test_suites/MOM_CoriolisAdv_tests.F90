@@ -23,11 +23,14 @@
 !!  - the discrete gradient of the kinetic energy of a flow that varies linearly in space is that of
 !!    d/dx(u**2/2) = u du/dx, exactly for the Arakawa form and for the third order upwind forms, and as the mean
 !!    of the two neighboring velocities for the first order Gudonov forms;
-!!  - the vorticity of a shear flow u = -S*y is S, and the no-slip condition doubles it on the walls;
+!!  - the vorticity of a shear flow u = -S*y is S, and with u = 0 on land the no-slip condition gives S on the wall
+!!    where u vanishes;
 !!  - the blend of Arakawa and Lamb, Arakawa and Hsu, and Sadourny energy schemes reduces to Arakawa and Lamb for
 !!    uniform thicknesses and to Sadourny's energy scheme where the ratio of the thicknesses is large;
-!!  - the energy dissipating form of Sadourny's scheme agrees with the energy conserving form when the transports
-!!    agree with the centered estimates, and the number of layers that are done at once does not change the answers.
+!!  - the energy dissipating form of Sadourny's scheme is the energy conserving form with each transport replaced by
+!!    the larger or the smaller of it and a centered estimate, as limited by the scheme, and it does net negative
+!!    work where these differ;
+!!  - the number of layers that are done at once does not change the answers.
 !! Results are compared in MKS units where that matters, so a run with dimensional rescaling tests dimensional
 !! consistency.
 module MOM_CoriolisAdv_tests
@@ -83,7 +86,7 @@ contains
 subroutine collect_weno_tests(tests)
   type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
 
-  tests = [ new_unittest("WENO schemes are exact for linear potential vorticity", test_weno), &
+  tests = [ new_unittest("WENO schemes reconstruct the potential vorticity to their order", test_weno), &
             new_unittest("WENO schemes at v points reduce their order next to land", test_weno_land) ]
 end subroutine collect_weno_tests
 
@@ -132,7 +135,7 @@ end function iwf
 !> The thickness of the test profiles at a point [H ~> m or kg m-2]
 !!
 !! The profiles are 1, uniform in x and y but different for each layer; 2, a smooth variation in both directions;
-!! and 3, alternating pairs of 1 m thin and 100 m thick columns in x.
+!! and 3, alternating pairs of 0.5 m thin and 100 m thick columns in x.
 real function h_prof(fx, kind, i, j, k)
   type(test_fixture_type), intent(in) :: fx   !< The model setup
   integer,                 intent(in) :: kind !< The profile
@@ -149,7 +152,7 @@ real function h_prof(fx, kind, i, j, k)
     case (1) ; hm = 10.0 * (1.0 + 0.5*real(k-1))
     case (2) ; hm = 20.0 + 5.0*real(k) + 8.0*sin(2.0*pi*real(iw(fx%G,i)-fx%G%isc+1)/real(ni)) + 4.0*cos(0.9*real(j))
     case (3)
-      hm = 1.0
+      hm = 0.5
       if (modulo(iw(fx%G,i) - fx%G%isc, 4) >= 2) hm = 100.0
     case default ; hm = 0.0
   end select
@@ -335,6 +338,19 @@ real function f_beta(fx, jj)
   f_beta = f0_mks + beta_mks * (dx_m * real(jj - (fx%G%jsc-1)))
 end function f_beta
 
+!> The absolute vorticity at a corner of a flow that has only a meridional velocity, with the free-slip condition
+!! that the grid's masks set at the walls [T-1 ~> s-1]
+real function abs_vort_v(fx, v, ii, jj, k)
+  type(test_fixture_type), intent(in) :: fx !< The model setup
+  real,                    intent(in) :: v(fx%G%isd:,fx%G%JsdB:,:) !< The meridional velocity [L T-1 ~> m s-1]
+  integer,                 intent(in) :: ii !< The I-index of the corner
+  integer,                 intent(in) :: jj !< The J-index of the corner
+  integer,                 intent(in) :: k  !< The layer
+
+  abs_vort_v = fx%G%CoriolisBu(ii,jj) + fx%G%mask2dBu(ii,jj) * &
+      (((v(ii+1,jj,k) * fx%G%dyCv(ii+1,jj)) - (v(ii,jj,k) * fx%G%dyCv(ii,jj))) * fx%G%IareaBu(ii,jj))
+end function abs_vort_v
+
 !> The total work done by the accelerations on the transports, as the sum of uh*CAu*dxCu + vh*CAv*dyCv over the
 !! computational domain and layers, leaving out the gradient of kinetic energy terms, and the sum of the absolute
 !! values of the terms, which sets the scale of round-off.  The meridional faces on the walls are not included.
@@ -485,13 +501,17 @@ end subroutine test_uniform_fplane
 
 !> On the beta plane of the grid the Coriolis parameter increases northward as set by F_0 and BETA, and the
 !! accelerations of a uniform meridional flow come from the Coriolis parameters at the corners of the u point.
+!! PV_ADV_SCHEME is only used by ROBUST_ENSTRO, which is run with both the centered and the upwind advection of
+!! potential vorticity, as only a beta plane tells the mean of the two corners from either one of them.
 subroutine test_beta_plane(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   ! Local variables
   type(test_fixture_type), target :: fx ! The model setup
   type(cor_state), target :: st ! The state
   real, allocatable :: eu(:,:,:) ! The expected zonal acceleration [L T-2 ~> m s-2]
-  integer :: n, i, j, k, sign_v
+  integer :: n, i, j, k, sign_v, pv ! The scheme, indices, the sign of the flow and the PV advection scheme
+  logical :: upwind ! True if the potential vorticity is advected upwind by ROBUST_ENSTRO
+  character(len=20), parameter :: pv_names(2) = [ character(len=20) :: 'PV_ADV_UPWIND1', 'PV_ADV_CENTERED' ]
   real :: v_mks ! The meridional velocity [m s-1]
   real :: fmean ! The mean of the Coriolis parameters at the corners [s-1]
   real :: err ! The largest error [nondim]
@@ -507,10 +527,13 @@ subroutine test_beta_plane(error)
   call CoriolisAdv_end(st%CS)
   call test_fixture_end(fx)
 
-  do n=1,n_scheme-3
+  do n=1,n_scheme-3 ; do pv=1,2
+    ! The PV advection scheme only changes the answers of ROBUST_ENSTRO, so only that scheme is run with both.
+    if ((pv == 2) .and. (n /= 3)) cycle
+    upwind = ((n == 3) .and. (pv == 1))
     do sign_v=1,2
-      call init_cor(fx, st, "cor_beta_"//to_string(n)//"_"//to_string(sign_v), ([character(len=60) :: &
-          'CORIOLIS_SCHEME = '//trim(scheme_names(n)), 'PV_ADV_SCHEME = PV_ADV_UPWIND1']))
+      call init_cor(fx, st, "cor_beta_"//to_string(n)//"_"//to_string(pv)//"_"//to_string(sign_v), &
+          ([character(len=60) :: 'CORIOLIS_SCHEME = '//trim(scheme_names(n)), 'PV_ADV_SCHEME = '//trim(pv_names(pv))]))
       ! Uniform meridional flow in uniform layers
       call fill_fields(fx, st, 1, 0, 1 + 2*(sign_v-1))
       call run_cor(fx, st)
@@ -518,7 +541,7 @@ subroutine test_beta_plane(error)
       eu(:,:,:) = 0.0
       v_mks = st%v(fx%G%isc,fx%G%jsc,1) * fx%US%L_T_to_m_s
       do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%IscB,fx%G%IecB
-        if (n == 3) then
+        if (upwind) then
           ! The upwind advection of pseudo-enstrophy takes the Coriolis parameter from the upstream corner: south
           ! (J-1) for a northward flow and north (J) for a southward flow.
           if (v_mks > 0.0) then ; fmean = f_beta(fx, j-1) ; else ; fmean = f_beta(fx, j) ; endif
@@ -529,12 +552,13 @@ subroutine test_beta_plane(error)
       enddo ; enddo ; enddo
       call check_real(error, max_rel_u(fx, st%CAu, eu, fx%GV%ke, fx%G%jsc+1, fx%G%jec-1), 0.0, &
                       thr=merge(1.0e-8, 1.0e-9, n == 3), &
-                      more="CAu of uniform v on a beta plane, "//trim(scheme_names(n))//" sign "//to_string(sign_v))
+                      more="CAu of uniform v on a beta plane, "//trim(scheme_names(n))//", "//trim(pv_names(pv))// &
+                      ", sign "//to_string(sign_v))
       deallocate(eu)
       call CoriolisAdv_end(st%CS)
       call test_fixture_end(fx)
     enddo
-  enddo
+  enddo ; enddo
 end subroutine test_beta_plane
 
 !> The zonal gradient of kinetic energy of a flow that is linear in x, as set by each of the kinetic energy schemes
@@ -594,7 +618,7 @@ subroutine test_ke_x(error)
 end subroutine test_ke_x
 
 !> The meridional gradient of kinetic energy of a flow that is linear in y, as set by each of the kinetic energy
-!! schemes, away from the walls where the third order upwind scheme falls back to first order
+!! schemes.  Next to the walls the third order upwind scheme falls back to the first order upstream value.
 subroutine test_ke_y(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   ! Local variables
@@ -625,9 +649,7 @@ subroutine test_ke_y(error)
     ev(:,:,:) = 0.0
     do k=1,fx%GV%ke ; do j=fx%G%JscB,fx%G%JecB ; do i=fx%G%isc,fx%G%iec
       select case (n)
-        case (1) ! The gradient of v**2/2 is v dv/dy
-          ev(i,j,k) = -slope * st%v(i,j,k)
-        case (4, 5)
+        case (1, 4, 5) ! The gradient of v**2/2 is v dv/dy
           ev(i,j,k) = -slope * st%v(i,j,k)
         case default
           if (m == 1) then
@@ -636,13 +658,16 @@ subroutine test_ke_y(error)
             ev(i,j,k) = -slope * (0.5 * (st%v(i,j,k) + st%v(i,j+1,k)))
           endif
       end select
+      ! The third order upwind scheme needs the four faces J-2 ... J+1 around the cell j to be open, which is so
+      ! only for the cells jsc+2 ... jec-2.  At the faces next to the other cells the gradient comes from the
+      ! kinetic energy of each cell, which is that of the upstream value there.
+      if ((n >= 4) .and. ((j < fx%G%jsc+2) .or. (j+1 > fx%G%jec-2))) &
+        ev(i,j,k) = -(up3_ke_v(fx, st%v, i, j+1, k) - up3_ke_v(fx, st%v, i, j, k)) * fx%G%IdyCv(i,j)
     enddo ; enddo ; enddo
-    ! The interior faces are J = jsc ... jec-1.  The third order upwind scheme needs the four faces J-1 ... J+2
-    ! to be open, so only the faces that are far enough from the walls are checked with it.
+    ! The interior faces are J = jsc ... jec-1.
     ! The areas of the faces on the walls are zero, which changes the kinetic energy of the cells next to them.
     j0 = fx%G%jsc ; j1 = fx%G%jec - 1
     if ((n == 1) .or. (n == 3)) then ; j0 = fx%G%jsc + 1 ; j1 = fx%G%jec - 2 ; endif
-    if (n >= 4) then ; j0 = fx%G%jsc + 2 ; j1 = fx%G%jsc + 2 ; endif
     call check_real(error, max_rel_v(fx, st%CAv, ev, fx%GV%ke, j0, j1), 0.0, thr=1.0e-12, &
                     more="-d(KE)/dy for linear v, "//trim(ke_names(n))//" case "//to_string(n)//" sign "//to_string(m))
     call check_real(error, max_rel_v(fx, st%AD%gradKEv, ev, fx%GV%ke, j0, j1), 0.0, thr=1.0e-12, &
@@ -656,8 +681,34 @@ subroutine test_ke_y(error)
   enddo ; enddo
 end subroutine test_ke_y
 
+!> The kinetic energy of a cell from the meridional velocity with the third order upwind scheme, for a velocity that
+!! is linear in y [L2 T-2 ~> m2 s-2].  The reconstruction of a linear profile is the mean of the two faces where the
+!! four faces J-2 ... J+1 around the cell are open, that is in the cells jsc+2 ... jec-2, and it is the value at the
+!! upstream face of the cell elsewhere.
+real function up3_ke_v(fx, v, i, j, k)
+  type(test_fixture_type), intent(in) :: fx !< The model setup
+  real,                    intent(in) :: v(fx%G%isd:,fx%G%JsdB:,:) !< The meridional velocity [L T-1 ~> m s-1]
+  integer,                 intent(in) :: i  !< The i-index of the cell
+  integer,                 intent(in) :: j  !< The j-index of the cell
+  integer,                 intent(in) :: k  !< The layer
+  ! Local variables
+  real :: vm ! The reconstructed velocity [L T-1 ~> m s-1]
+
+  if ((j >= fx%G%jsc+2) .and. (j <= fx%G%jec-2)) then
+    vm = 0.5 * (v(i,j-1,k) + v(i,j,k))
+  elseif (v(i,j-1,k) + v(i,j,k) > 0.0) then
+    vm = v(i,j-1,k)
+  else
+    vm = v(i,j,k)
+  endif
+  up3_ke_v = 0.5 * (vm * vm)
+end function up3_ke_v
+
 !> The schemes that conserve energy do no net work for any thicknesses, velocities and transports, and Sadourny's
-!! enstrophy conserving scheme does
+!! enstrophy conserving scheme does.  The thin and thick columns of the thickness profile 3 make the weights of the
+!! blended scheme differ from point to point (Sadourny's energy scheme in the thin columns and Arakawa and Lamb's
+!! scheme in the thick ones), which does not change its conservation of energy, as the weights of a cell are used
+!! by both components of the acceleration.  The enstrophy conserving schemes are not run with these thicknesses.
 subroutine test_energy(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   ! Local variables
@@ -666,7 +717,8 @@ subroutine test_energy(error)
   real :: W, W_abs ! The work done and the sum of the absolute values of its terms [H L4 T-3 ~> m5 s-3 or kg m2 s-3]
   integer :: n, hk
 
-  do hk=1,2 ; do n=1,6
+  do hk=1,3 ; do n=1,6
+    if ((hk == 3) .and. ((n == 3) .or. (n == 4))) cycle
     call init_cor(fx, st, "cor_energy_"//to_string(hk)//"_"//to_string(n), ([character(len=60) :: &
         'CORIOLIS_SCHEME = '//trim(scheme_names(n))]))
     call alloc_gradKE(fx, st)
@@ -726,6 +778,7 @@ subroutine test_blend(error)
   type(cor_state), target :: st, st_ref ! The states of the blended scheme and of a reference scheme
   real, allocatable :: ref_u(:,:,:), ref_v(:,:,:) ! Reference accelerations [L T-2 ~> m s-2]
   real :: err ! The largest difference at the points where a limit applies [L T-2 ~> m s-2]
+  real :: err_al ! The largest difference from Arakawa and Lamb's scheme where it applies [L T-2 ~> m s-2]
   real :: scale ! The scale of the accelerations [L T-2 ~> m s-2]
   integer :: i, j, k
 
@@ -749,9 +802,20 @@ subroutine test_blend(error)
   call CoriolisAdv_end(st%CS)
   call test_fixture_end(fx)
 
-  ! Columns of 1 m and 100 m thickness in alternate pairs: at u points between two thin columns, the inverse
-  ! thicknesses at the neighboring vorticity points differ by a factor of about 50 from those at the vorticity
-  ! points of the thick-thin interface, so the blend is Sadourny's energy scheme there.
+  ! Columns of 0.5 m and 100 m thickness in alternate pairs.  In a thin cell the inverse thicknesses at its corners
+  ! differ by a factor of about 100 (rat_m1 = 99.5, well above 2 rat_lin = 48 for the default parameters), so the
+  ! weights of the cell give Sadourny's energy scheme, and in a thick cell by a factor of about 2 (rat_m1 = 0.99,
+  ! below F_eff_max - 2 = 2), so they give Arakawa and Lamb's scheme.  The zonal acceleration at a u point uses the
+  ! weights of the cells on either side, and the meridional acceleration at a v point those of the cells of its
+  ! column, so the blend is Sadourny's energy scheme between two thin cells and in thin columns, and Arakawa and
+  ! Lamb's scheme between two thick cells and in thick columns.
+  call init_cor(fx, st_ref, "cor_blend_ref_al3", [character(len=60) :: 'CORIOLIS_SCHEME = ARAKAWA_LAMB81'])
+  call fill_fields(fx, st_ref, 3, 2, 2)
+  call perturb_transports(fx, st_ref)
+  call run_cor(fx, st_ref)
+  allocate(ref_u, source=st_ref%CAu) ; allocate(ref_v, source=st_ref%CAv)
+  call CoriolisAdv_end(st_ref%CS)
+  call test_fixture_end(fx)
   call init_cor(fx, st_ref, "cor_blend_ref_sad", [character(len=60) :: 'CORIOLIS_SCHEME = SADOURNY75_ENERGY'])
   call fill_fields(fx, st_ref, 3, 2, 2)
   call perturb_transports(fx, st_ref)
@@ -762,19 +826,36 @@ subroutine test_blend(error)
   call fill_fields(fx, st, 3, 2, 2)
   call perturb_transports(fx, st)
   call run_cor(fx, st)
-  err = 0.0 ; scale = maxval(abs(st_ref%CAu(fx%G%IscB:fx%G%IecB,fx%G%jsc:fx%G%jec,:)))
+  ! The u point I is between cells I and I+1, which are both thin if their position in the pattern of 4 is 0, 1 and
+  ! both thick if it is 2, 3.
+  err = 0.0 ; err_al = 0.0 ; scale = maxval(abs(st_ref%CAu(fx%G%IscB:fx%G%IecB,fx%G%jsc:fx%G%jec,:)))
   do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%IscB,fx%G%IecB
-    ! The u point I is between cells I and I+1, which are both thin if their position in the pattern of 4 is 0, 1
     if (modulo(iw(fx%G, i) - fx%G%isc, 4) == 0) err = max(err, abs(st%CAu(i,j,k) - st_ref%CAu(i,j,k)))
+    if (modulo(iw(fx%G, i) - fx%G%isc, 4) == 2) err_al = max(err_al, abs(st%CAu(i,j,k) - ref_u(i,j,k)))
   enddo ; enddo ; enddo
   call check_real(error, err / scale, 0.0, thr=1.0e-12, &
                   more="blended zonal acceleration between thin columns equals that of Sadourny energy")
-  ! Away from those points the blend differs from the Sadourny scheme, so the comparison above is not vacuous
+  call check_real(error, err_al / scale, 0.0, thr=1.0e-12, &
+                  more="blended zonal acceleration between thick columns equals that of Arakawa and Lamb")
+  err = 0.0 ; err_al = 0.0 ; scale = maxval(abs(st_ref%CAv(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec-1,:)))
+  do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec-1 ; do i=fx%G%isc,fx%G%iec
+    if (modulo(iw(fx%G, i) - fx%G%isc, 4) < 2) then
+      err = max(err, abs(st%CAv(i,j,k) - st_ref%CAv(i,j,k)))
+    else
+      err_al = max(err_al, abs(st%CAv(i,j,k) - ref_v(i,j,k)))
+    endif
+  enddo ; enddo ; enddo
+  call check_real(error, err / scale, 0.0, thr=1.0e-12, &
+                  more="blended meridional acceleration in thin columns equals that of Sadourny energy")
+  call check_real(error, err_al / scale, 0.0, thr=1.0e-12, &
+                  more="blended meridional acceleration in thick columns equals that of Arakawa and Lamb")
+  ! The two schemes differ at the u points between thick columns, so the comparisons above are not vacuous
   err = 0.0
   do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%IscB,fx%G%IecB
     if (modulo(iw(fx%G, i) - fx%G%isc, 4) == 2) err = max(err, abs(st%CAu(i,j,k) - st_ref%CAu(i,j,k)))
   enddo ; enddo ; enddo
   call check(error, err > 1.0e-6*scale, more="blend differs from Sadourny energy between thick columns")
+  deallocate(ref_u, ref_v)
   call CoriolisAdv_end(st%CS)
   call test_fixture_end(fx)
 
@@ -823,7 +904,7 @@ end subroutine run_geometric
 !! weight is 0 when rat_m1 is above 1.5 (F_eff_max - 2) = 3, and the blend is then the mean of Sadourny's energy scheme
 !! with weight w and Arakawa and Hsu's scheme with weight 1 - w, with the same w at all the points.  For g = 10 and
 !! 1.5 (F_eff_max - 2) < rat_m1 <= rat_lin = 24 it is w = 1 - 3 / rat_m1 = 2/3.  For g = 37, with 24 < rat_m1 < 48, the
-!! blend is still such a mean at all points, but the weight is not checked (see the comment below).
+!! weight should go linearly from 1 - wt_lin at rat_lin to 1 at 2 rat_lin, which the code does not do (bug #108).
 subroutine test_blend_weights(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   ! Local variables
@@ -873,67 +954,102 @@ subroutine test_blend_weights(error)
       call check_real(error, w, 1.0 - 3.0/9.0, thr=1.0e-10, &
                       more="weight of the energy scheme for rat_m1 = 9 is 1 - 3 / rat_m1")
     else
-      ! The weight that the code uses between rat_lin and 2 rat_lin is 1 - (wt_lin / rat_lin) (rat_m1 - 2 rat_lin),
-      ! which is above 1 (it is 1.0625 here) and jumps from 1 - wt_lin at rat_lin to 1 + wt_lin, where the
-      ! comment of CORIOLIS_BLEND_WT_LIN and the continuity at the ends of the range require a weight that goes
-      ! from 1 - wt_lin to 1: this looks like a sign error in MOM_CoriolisAdv.F90 (AL_BLEND, Sad_wt), so
-      ! that weight is not checked, only that it is not the weight of the case below the range.
-      call check(error, abs(w - (1.0 - 3.0/36.0)) > 1.0e-3, &
-                 more="the weight between rat_lin and 2 rat_lin differs from that of the range below")
+      ! Between rat_lin and 2 rat_lin the weight should go linearly from 1 - wt_lin to 1, as the description of
+      ! CORIOLIS_BLEND_WT_LIN says and as continuity with the ranges on either side requires, which is
+      ! w = 1 + (wt_lin / rat_lin) (rat_m1 - 2 rat_lin) = 1 - (0.125 / 24) * 12 = 0.9375 for rat_m1 = 36.  The code
+      ! has a minus sign in place of the leading plus, which gives 1.0625, a weight above 1 that jumps from
+      ! 1 + wt_lin at rat_lin to 1 at 2 rat_lin (MOM6 issue #108), so this check fails until that is fixed.
+      call check_real(error, w, 1.0 - (0.125/24.0)*(48.0 - 36.0), thr=1.0e-10, &
+                      more="weight of the energy scheme for rat_m1 = 36 is 1 + (wt_lin / rat_lin) "// &
+                      "(rat_m1 - 2 rat_lin) (bug #108)")
     endif
     deallocate(sad_u, sad_v, hsu_u, hsu_v, bl_u, bl_v)
   enddo
 end subroutine test_blend_weights
 
-!> The energy dissipating form of Sadourny's scheme gives the energy conserving result if the transports are the
-!! centered estimates, and changes the result if they are not
+!> The energy dissipating form of Sadourny's scheme uses, at each corner, the larger or the smaller of the transport
+!! uh and a centered estimate of it, uhc = u*dy*(h(i)+h(i+1))/2, after the limiter changes them, depending on the sign
+!! of q times the velocity.  The transports are set to fac times uhc, so the ratio r = |uhc| / |uh| = 1 / fac takes
+!! each branch of the limiter in one of the cases, which gives the pairs (estimate, transport):
+!!  - fac = 1, r = 1, between 0.5 and 2: the estimate becomes the transport, which gives (uhc, uhc);
+!!  - fac = 0.4, r = 2.5, above 2: the estimate becomes 0.5 uhc + (1 - 2*0.5) uh, which gives (0.5 uhc, 0.4 uhc);
+!!  - fac = 3, r = 1/3, between 0.25 and 0.5: the estimate becomes 3 uhc - 0.5 uh, which gives (1.5 uhc, 3 uhc);
+!!  - fac = 6, r = 1/6, between 0.1 and 0.25: they are not changed, which gives (uhc, 6 uhc);
+!!  - fac = 100, r = 0.01, below 0.1: the transport becomes 10 uhc, which gives (uhc, 10 uhc).
+!! The potential vorticity is positive everywhere on the beta plane, so CAu uses the smaller of the pair where u is
+!! positive and the larger where it is negative, and CAv the larger where v is positive and the smaller where it is
+!! negative.  The expected accelerations are those of the energy conserving scheme with the transports replaced by
+!! the larger or the smaller of the pair.  The scheme dissipates energy, so the net work is negative unless the pair
+!! is a single value: it is -0.12 to -0.85 times the sum of the absolute values of its terms in cases 2 to 5.
 subroutine test_en_dis(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   ! Local variables
   type(test_fixture_type), target :: fx ! The model setup
   type(cor_state), target :: st, st_ref ! The states of the dissipating and conserving schemes
-  real, allocatable :: ref_u(:,:,:), ref_v(:,:,:) ! Reference accelerations [L T-2 ~> m s-2]
+  real, allocatable :: uh0(:,:,:), vh0(:,:,:) ! The centered estimates of the transports [H L2 T-1 ~> m3 s-1 or kg s-1]
+  real, allocatable :: max_u(:,:,:), max_v(:,:,:) ! Accelerations with the larger transports [L T-2 ~> m s-2]
+  real, allocatable :: eu(:,:,:), ev(:,:,:) ! The expected accelerations [L T-2 ~> m s-2]
   real :: fac(5) ! Factors by which the transports are changed to enter each branch [nondim]
+  real :: lo(5), hi(5) ! The smaller and larger of the limited pair, as multiples of the centered estimate [nondim]
   real :: W, W_abs ! The work done and the sum of the absolute values of its terms [H L4 T-3]
-  integer :: n
+  integer :: n, i, j, k
 
-  fac = [1.0, 0.4, 1.0e-3, 4.0, 1.0e2]
-  ! The reference is the energy conserving scheme, with the same fields
-  call init_cor(fx, st_ref, "cor_endis_ref", [character(len=60) :: 'CORIOLIS_SCHEME = SADOURNY75_ENERGY'])
-  call fill_fields(fx, st_ref, 2, 2, 2)
-  call run_cor(fx, st_ref)
-  allocate(ref_u, source=st_ref%CAu) ; allocate(ref_v, source=st_ref%CAv)
-  call CoriolisAdv_end(st_ref%CS)
-  call test_fixture_end(fx)
-
+  fac = [1.0, 0.4, 3.0, 6.0, 100.0]
+  lo = [1.0, 0.4, 1.5, 1.0, 1.0] ; hi = [1.0, 0.5, 3.0, 6.0, 10.0]
   do n=1,5
+    ! The energy conserving scheme with the larger and then the smaller of each pair as the transports
+    call init_cor(fx, st_ref, "cor_endis_ref_"//to_string(n), &
+                  [character(len=60) :: 'CORIOLIS_SCHEME = SADOURNY75_ENERGY'])
+    call fill_fields(fx, st_ref, 2, 2, 2)
+    allocate(uh0, source=st_ref%uh) ; allocate(vh0, source=st_ref%vh)
+    st_ref%uh(:,:,:) = merge(hi(n), lo(n), uh0(:,:,:) > 0.0) * uh0(:,:,:)
+    st_ref%vh(:,:,:) = merge(hi(n), lo(n), vh0(:,:,:) > 0.0) * vh0(:,:,:)
+    call run_cor(fx, st_ref)
+    allocate(max_u, source=st_ref%CAu) ; allocate(max_v, source=st_ref%CAv)
+    st_ref%uh(:,:,:) = merge(lo(n), hi(n), uh0(:,:,:) > 0.0) * uh0(:,:,:)
+    st_ref%vh(:,:,:) = merge(lo(n), hi(n), vh0(:,:,:) > 0.0) * vh0(:,:,:)
+    call run_cor(fx, st_ref)
+    allocate(eu, mold=st_ref%CAu) ; allocate(ev, mold=st_ref%CAv)
+    eu(:,:,:) = 0.0 ; ev(:,:,:) = 0.0
+    do k=1,fx%GV%ke
+      do j=fx%G%jsc,fx%G%jec ; do i=fx%G%IscB,fx%G%IecB
+        eu(i,j,k) = merge(st_ref%CAu(i,j,k), max_u(i,j,k), st_ref%u(i,j,k) > 0.0)
+      enddo ; enddo
+      do j=fx%G%jsc,fx%G%jec-1 ; do i=fx%G%isc,fx%G%iec
+        ev(i,j,k) = merge(max_v(i,j,k), st_ref%CAv(i,j,k), st_ref%v(i,j,k) > 0.0)
+      enddo ; enddo
+    enddo
+    call CoriolisAdv_end(st_ref%CS)
+    call test_fixture_end(fx)
+
     call init_cor(fx, st, "cor_endis_"//to_string(n), [character(len=60) :: 'CORIOLIS_SCHEME = SADOURNY75_ENERGY', &
                   'CORIOLIS_EN_DIS = True'])
     call alloc_gradKE(fx, st)
     call fill_fields(fx, st, 2, 2, 2)
+    st%uh(:,:,:) = fac(n) * st%uh(:,:,:) ; st%vh(:,:,:) = fac(n) * st%vh(:,:,:)
+    call run_cor(fx, st)
+    call check_real(error, max_rel_u(fx, st%CAu, eu, fx%GV%ke, fx%G%jsc, fx%G%jec), 0.0, thr=1.0e-12, &
+                    more="CAu of the dissipating scheme from the limited transports, case "//to_string(n))
+    call check_real(error, max_rel_v(fx, st%CAv, ev, fx%GV%ke, fx%G%jsc, fx%G%jec-1), 0.0, thr=1.0e-12, &
+                    more="CAv of the dissipating scheme from the limited transports, case "//to_string(n))
+    call work_done(fx, st, W, W_abs)
     if (n == 1) then
-      call run_cor(fx, st)
-      call check_real(error, max_rel_u(fx, st%CAu, ref_u, fx%GV%ke, fx%G%jsc, fx%G%jec), 0.0, thr=1.0e-12, &
-                      more="CAu of the dissipating scheme with centered transports equals the conserving scheme")
-      call check_real(error, max_rel_v(fx, st%CAv, ref_v, fx%GV%ke, fx%G%jsc, fx%G%jec-1), 0.0, thr=1.0e-12, &
-                      more="CAv of the dissipating scheme with centered transports equals the conserving scheme")
+      call check_real(error, W / W_abs, 0.0, thr=1.0e-12, &
+                      more="energy dissipating scheme with centered transports does no net work")
     else
-      ! The transports are scaled, which sends the centered estimate through the branches that limit it, and the
-      ! sum of the work must not be positive for the scheme that dissipates energy
-      st%uh(:,:,:) = fac(n) * st%uh(:,:,:) ; st%vh(:,:,:) = fac(n) * st%vh(:,:,:)
-      call run_cor(fx, st)
-      call work_done(fx, st, W, W_abs)
-      call check(error, W <= 1.0e-12 * W_abs, more="energy dissipating scheme does no net positive work, case "// &
-          to_string(n))
+      call check(error, W < -0.01 * W_abs, more="energy dissipating scheme does net negative work, case "// &
+                 to_string(n))
     endif
+    deallocate(uh0, vh0, max_u, max_v, eu, ev)
     call CoriolisAdv_end(st%CS)
     call test_fixture_end(fx)
   enddo
-  deallocate(ref_u, ref_v)
 end subroutine test_en_dis
 
-!> With BOUND_CORIOLIS the acceleration lies within the range of (f+rv)*v of the neighboring velocities, which for
-!! uniform flow is the single value f*v
+!> With BOUND_CORIOLIS the acceleration lies within the range of the four estimates of (f+rv)*v from the neighboring
+!! velocities.  Where the transports are much larger than the velocities imply, the unbounded acceleration is outside
+!! of that range, so the bound gives the end of the range on its side.  For the meridional acceleration only uniform
+!! flow is used, for which the range is the single value -f*u.
 subroutine test_bound(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   ! Local variables
@@ -942,25 +1058,52 @@ subroutine test_bound(error)
   real, allocatable :: eu(:,:,:), ev(:,:,:) ! The expected accelerations [L T-2 ~> m s-2]
   type(shared_grid_copy) :: gcopy ! A copy of the shared grid, to restore after the Coriolis parameter is set
   real :: f ! The Coriolis parameter [T-1 ~> s-1]
-  integer :: n, k
+  real :: fv(4) ! The four estimates of (f+rv)*v at a u point [L T-2 ~> m s-2]
+  real :: pi ! The ratio of the circumference of a circle to its diameter [nondim]
+  integer :: n, i, j, k, ni
 
+  pi = 4.0 * atan(1.0)
   do n=1,3
     call init_cor(fx, st, "cor_bound_"//to_string(n), ([character(len=60) :: 'BOUND_CORIOLIS = True', &
                   'CORIOLIS_SCHEME = '//trim(scheme_names(merge(1, 2, n < 3)))]))
     call save_shared_grid(fx, gcopy)
     call set_test_fplane(fx, 1.0e-4 * fx%US%T_to_s)
     f = 1.0e-4 * fx%US%T_to_s
+    call alloc_gradKE(fx, st)
     allocate(eu, mold=st%CAu) ; allocate(ev, mold=st%CAv)
     eu(:,:,:) = 0.0 ; ev(:,:,:) = 0.0
-    ! Uniform flow with transports that are 5 times as large as the velocity times the thickness would give, or
-    ! -5 times for the second case.  Without the bound the acceleration would be 5 f v, so the bound makes it f v.
+    ! A meridional flow v = 0.3 + 0.1 cos(2 pi x / L) + 0.05 (J - jsc) m s-1 that varies in x, so that the relative
+    ! vorticity and the velocities at the two sides differ, and in y, so that the velocities at the two rows differ,
+    ! so the four estimates of (f+rv)*v at a u point differ.  The transports are 5 times as large as the velocity
+    ! times the thickness would give (-5 times in the second case), so without the bound the acceleration would be
+    ! near 5 times the mean of the estimates, and the bound makes it the largest of them (the smallest in the second
+    ! case).  The kinetic energy gradient is added after the bound, so it is removed.
     call fill_fields(fx, st, 1, 0, 1)
+    ni = fx%G%iec - fx%G%isc + 1
+    do k=1,fx%GV%ke ; do j=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied
+      st%v(i,j,k) = (0.3 + 0.1*cos(2.0*pi*real(iw(fx%G,i)-fx%G%isc+1)/real(ni)) + 0.05*real(j - fx%G%jsc)) * &
+                    fx%US%m_s_to_L_T
+    enddo ; enddo ; enddo
+    call set_transports(fx, st)
     st%uh(:,:,:) = 5.0 * st%uh(:,:,:) ; st%vh(:,:,:) = 5.0 * st%vh(:,:,:)
     if (n == 2) then ; st%uh(:,:,:) = -st%uh(:,:,:) ; st%vh(:,:,:) = -st%vh(:,:,:) ; endif
     call run_cor(fx, st)
-    do k=1,fx%GV%ke ; eu(:,:,k) = f * st%v(fx%G%isc,fx%G%jsc,k) ; enddo
+    do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%IscB,fx%G%IecB
+      fv(1) = abs_vort_v(fx, st%v, i, j, k) * st%v(i+1,j,k)
+      fv(2) = abs_vort_v(fx, st%v, i, j, k) * st%v(i,j,k)
+      fv(3) = abs_vort_v(fx, st%v, i, j-1, k) * st%v(i+1,j-1,k)
+      fv(4) = abs_vort_v(fx, st%v, i, j-1, k) * st%v(i,j-1,k)
+      if (n == 2) then ; eu(i,j,k) = minval(fv) ; else ; eu(i,j,k) = maxval(fv) ; endif
+      ! The four estimates differ by at least 1% of the largest one
+      if (minval([abs(fv(1)-fv(2)), abs(fv(1)-fv(3)), abs(fv(1)-fv(4)), abs(fv(2)-fv(3)), abs(fv(2)-fv(4)), &
+                  abs(fv(3)-fv(4))]) < 0.01*maxval(abs(fv))) &
+        call check(error, .false., more="the estimates of (f+rv)*v differ at I = "//to_string(i)//", j = "// &
+                   to_string(j))
+    enddo ; enddo ; enddo
+    st%CAu(:,:,:) = st%CAu(:,:,:) - st%AD%gradKEu(:,:,:)
     call check_real(error, max_rel_u(fx, st%CAu, eu, fx%GV%ke, fx%G%jsc, fx%G%jec), 0.0, thr=1.0e-12, &
-                    more="zonal acceleration limited to f v, case "//to_string(n))
+                    more="zonal acceleration limited to the "//trim(merge('smallest', 'largest ', n == 2))// &
+                    " of the estimates of (f+rv) v, case "//to_string(n))
     call fill_fields(fx, st, 1, 1, 0)
     st%uh(:,:,:) = 5.0 * st%uh(:,:,:) ; st%vh(:,:,:) = 5.0 * st%vh(:,:,:)
     if (n == 2) then ; st%uh(:,:,:) = -st%uh(:,:,:) ; st%vh(:,:,:) = -st%vh(:,:,:) ; endif
@@ -975,8 +1118,11 @@ subroutine test_bound(error)
   enddo
 end subroutine test_bound
 
-!> A shear flow u = -S*y has a relative vorticity S at all of the corners that are not on a wall, and with the
-!! no-slip condition the vorticity at the walls is twice that
+!> A shear flow u = -S*y, with y the distance from the southern wall, has a relative vorticity S at all of the corners
+!! that are not on a wall.  The velocity on land is zero, and the free-slip condition gives zero vorticity on the
+!! walls.  The no-slip condition doubles the difference across a wall, which is from the velocity half a cell away,
+!! so it gives -2 u(jsc) / dy = S on the southern wall, where the profile vanishes, and 2 u(jec) / dy = -(2 nj - 1) S
+!! on the northern wall, with nj rows of cells.
 subroutine test_shear(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   ! Local variables
@@ -985,7 +1131,7 @@ subroutine test_shear(error)
   real, allocatable :: ev(:,:,:) ! The expected meridional acceleration [L T-2 ~> m s-2]
   type(shared_grid_copy) :: gcopy ! A copy of the shared grid, to restore after the Coriolis parameter is set
   real :: shear ! The shear, S [T-1 ~> s-1]
-  real :: wall_factor ! The factor on the vorticity on the walls [nondim]
+  real :: rv_s, rv_n ! The vorticity on the southern and northern walls [T-1 ~> s-1]
   integer :: n, i, j, k
 
   do n=1,2
@@ -995,11 +1141,13 @@ subroutine test_shear(error)
     call save_shared_grid(fx, gcopy)
     call set_test_fplane(fx, 0.0 * fx%US%T_to_s)
     call alloc_gradKE(fx, st)
-    ! u = -S y, with S = 1e-6 s-1 and y the distance from the southern wall
+    ! u = -S y, with S = 1e-6 s-1 and y the distance from the southern wall, in the ocean rows and zero on land
     shear = 1.0e-6 * fx%US%T_to_s
     do k=1,fx%GV%ke
       do j=fx%G%jsd,fx%G%jed ; do i=fx%G%IsdB,fx%G%IedB
-        st%u(i,j,k) = -shear * ((real(j - fx%G%jsc) + 0.5) * fx%G%dyCu(i,j))
+        st%u(i,j,k) = 0.0
+        if ((j >= fx%G%jsc) .and. (j <= fx%G%jec)) &
+          st%u(i,j,k) = -shear * ((real(j - fx%G%jsc) + 0.5) * fx%G%dyCu(i,j))
       enddo ; enddo
     enddo
     st%h(:,:,:) = 10.0 * fx%GV%m_to_H
@@ -1007,13 +1155,16 @@ subroutine test_shear(error)
     call run_cor(fx, st)
     allocate(ev, mold=st%CAv)
     ev(:,:,:) = 0.0
-    wall_factor = 0.0 ; if (n == 2) wall_factor = 2.0
+    rv_s = 0.0 ; rv_n = 0.0
+    if (n == 2) then
+      rv_s = shear ; rv_n = -real(2*(fx%G%jec - fx%G%jsc + 1) - 1) * shear
+    endif
     ! CAv = -q uh averaged over the two corners, with q = rv/h = S/h, so -S times the mean of the transports divided
     ! by h*dyCv, which is the mean u of the cells on either side except on the walls, where the transport on the
-    ! land side is zero.  The vorticity on the walls is zero, or twice the shear for the no-slip condition.
+    ! land side is zero and the vorticity is that of the wall.
     do k=1,fx%GV%ke ; do j=fx%G%JscB,fx%G%JecB ; do i=fx%G%isc,fx%G%iec
       if ((j == fx%G%JscB) .or. (j == fx%G%JecB)) then
-        ev(i,j,k) = -(wall_factor * shear) * (0.5 * (st%uh(i,j,k) + st%uh(i,j+1,k))) / &
+        ev(i,j,k) = -merge(rv_s, rv_n, j == fx%G%JscB) * (0.5 * (st%uh(i,j,k) + st%uh(i,j+1,k))) / &
                     (st%h(i,j,k) * fx%G%dyCv(i,j))
       else
         ev(i,j,k) = -shear * (0.5 * (st%u(i,j,k) + st%u(i,j+1,k)))
@@ -1030,34 +1181,55 @@ subroutine test_shear(error)
   enddo
 end subroutine test_shear
 
-!> The number of layers that are done at once does not change the answers
+!> The number of layers that are done at once does not change the answers, or the gradient of kinetic energy terms,
+!! for settings that take different paths through the blocks of layers: Arakawa and Lamb's scheme, the energy
+!! dissipating form of Sadourny's scheme (with transports that are not the centered estimates), a WENO scheme and the
+!! third order upwind kinetic energy.  Blocks of 2 layers leave a block of 1 layer at the bottom of the 5 layers.
 subroutine test_nkblock(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   ! Local variables
   type(test_fixture_type), target :: fx ! The model setup
   type(cor_state), target :: st ! The state
   real, allocatable :: ref_u(:,:,:), ref_v(:,:,:) ! Reference accelerations [L T-2 ~> m s-2]
-  integer :: n
+  real, allocatable :: ref_gu(:,:,:), ref_gv(:,:,:) ! Reference gradient of kinetic energy terms [L T-2 ~> m s-2]
+  integer :: n, m
   integer, parameter :: nkb(3) = [1, 2, 0] ! The layer block sizes: 1 layer, 2 layers, all of them
+  character(len=40), parameter :: sch(4) = [ character(len=40) :: 'CORIOLIS_SCHEME = ARAKAWA_LAMB81', &
+      'CORIOLIS_SCHEME = SADOURNY75_ENERGY', 'CORIOLIS_SCHEME = WENOVI5TH_PV_ENSTRO', &
+      'CORIOLIS_SCHEME = SADOURNY75_ENERGY' ] ! The Coriolis schemes of the settings
+  character(len=40), parameter :: opt(4) = [ character(len=40) :: 'KE_SCHEME = KE_ARAKAWA', &
+      'CORIOLIS_EN_DIS = True', 'KE_SCHEME = KE_ARAKAWA', 'KE_SCHEME = KE_UP3' ] ! The other option of the settings
 
-  do n=1,3
-    call init_cor(fx, st, "cor_nkblock_"//to_string(n), &
-                  ([character(len=60) :: 'CORIOLIS_ADV_NKBLOCK = '//to_string(nkb(n)), &
-                  'CORIOLIS_SCHEME = ARAKAWA_LAMB81']))
-    call fill_fields(fx, st, 2, 2, 2)
-    call run_cor(fx, st)
-    if (n == 1) then
-      allocate(ref_u, source=st%CAu) ; allocate(ref_v, source=st%CAv)
-    else
-      call check_real(error, maxval(abs(st%CAu - ref_u)), 0.0, thr=0.0, &
-                      more="CAu does not depend on the layer block size "//to_string(nkb(n)))
-      call check_real(error, maxval(abs(st%CAv - ref_v)), 0.0, thr=0.0, &
-                      more="CAv does not depend on the layer block size "//to_string(nkb(n)))
-    endif
-    call CoriolisAdv_end(st%CS)
-    call test_fixture_end(fx)
+  do m=1,4
+    do n=1,3
+      call init_cor(fx, st, "cor_nkblock_"//to_string(m)//"_"//to_string(n), &
+                    ([character(len=60) :: 'CORIOLIS_ADV_NKBLOCK = '//to_string(nkb(n)), sch(m), opt(m)]))
+      call alloc_gradKE(fx, st)
+      call fill_fields(fx, st, 2, 2, 2)
+      call perturb_transports(fx, st)
+      call run_cor(fx, st)
+      if (n == 1) then
+        allocate(ref_u, source=st%CAu) ; allocate(ref_v, source=st%CAv)
+        allocate(ref_gu, source=st%AD%gradKEu) ; allocate(ref_gv, source=st%AD%gradKEv)
+      else
+        call check_real(error, maxval(abs(st%CAu - ref_u)), 0.0, thr=0.0, &
+                        more="CAu does not depend on the layer block size "//to_string(nkb(n))//", "//trim(sch(m))// &
+                        ", "//trim(opt(m)))
+        call check_real(error, maxval(abs(st%CAv - ref_v)), 0.0, thr=0.0, &
+                        more="CAv does not depend on the layer block size "//to_string(nkb(n))//", "//trim(sch(m))// &
+                        ", "//trim(opt(m)))
+        call check_real(error, maxval(abs(st%AD%gradKEu - ref_gu)), 0.0, thr=0.0, &
+                        more="gradKEu does not depend on the layer block size "//to_string(nkb(n))//", "// &
+                        trim(sch(m))//", "//trim(opt(m)))
+        call check_real(error, maxval(abs(st%AD%gradKEv - ref_gv)), 0.0, thr=0.0, &
+                        more="gradKEv does not depend on the layer block size "//to_string(nkb(n))//", "// &
+                        trim(sch(m))//", "//trim(opt(m)))
+      endif
+      call CoriolisAdv_end(st%CS)
+      call test_fixture_end(fx)
+    enddo
+    deallocate(ref_u, ref_v, ref_gu, ref_gv)
   enddo
-  deallocate(ref_u, ref_v)
 end subroutine test_nkblock
 
 !> A Stokes drift that equals the velocity removes the relative vorticity from the vortex force, and a passive
@@ -1242,50 +1414,81 @@ subroutine build_obc_segment(fx, OBC, dir, config, vel_t, tg, js_seg, is_seg)
   end associate
 end subroutine build_obc_segment
 
-!> The WENO reconstructions of the potential vorticity are exact for a profile that is linear in y, as every one of
-!! their stencils is, so with uniform thicknesses and a uniform meridional flow on a beta plane the zonal acceleration
-!! is the mean of the Coriolis parameters at the corners times v where the stencil of 3 or more points is open, and
-!! the upwind value elsewhere, near the walls.  The meridional acceleration only depends on the potential
+!> The WENO reconstructions of the potential vorticity at the u points, with uniform thicknesses and velocities (so
+!! that there is no relative vorticity) and a Coriolis parameter f0 P(s) that is a function of the distance s of the
+!! corner from the southern wall in grid cells.  The reconstructions take the values at the corners as the means of
+!! a function over the intervals around them, and each of their candidate stencils is exact in that sense for the
+!! polynomials of degree 1 (3rd order), 2 (5th order) or 3 (7th order): for a polynomial P of degree 3 or less they
+!! give the value at the u point of Q = P - P''/24, whose means over the intervals are the values of P.  So with the
+!! weights set by the smoothness of the potential vorticity, whatever the weights are:
+!!  - for a quadratic P (case 1) the 5th and 7th order schemes are exact and the 3rd order scheme is not;
+!!  - for a cubic P (case 2) the 7th order scheme is exact and the 3rd and 5th order schemes are not.
+!! The stencils are open at the rows r = 3 to nj-2 (3rd order), 4 to nj-3 (5th order) and 5 to nj-4 (7th order),
+!! where these are checked, and the schemes use the upstream value at the other rows.  With WENO_VELOCITY_SMOOTH
+!! (case 3, with the cubic P) the smoothness comes from the velocities, which are uniform.  The smoothness indicators
+!! of the 3rd and 5th order schemes are then zero, which gives their linear weights, so each scheme gives the linear
+!! upwind formula of the order that it uses at a row (for orders 5 and 7, the exact value for the cubic P).  Those
+!! of the 7th order scheme are round-off, as their coefficients only sum to zero in exact arithmetic, but any
+!! weights give the exact value for the cubic P.  The meridional acceleration only depends on the potential
 !! vorticity in x, which is uniform, so it is f(J) times the mean zonal transport (less the kinetic energy gradient).
 subroutine test_weno(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   ! Local variables
   type(test_fixture_type), target :: fx ! The model setup
   type(cor_state), target :: st ! The state
-  real :: err_u, err_v ! The largest errors in the zonal and meridional accelerations [L T-2 ~> m s-2]
+  type(shared_grid_copy) :: gcopy ! A copy of the shared grid, to restore after the Coriolis parameter is set
+  real, allocatable :: qc(:) ! The Coriolis parameter at the corners of a column [T-1 ~> s-1]
+  real :: err_top ! The largest error at the rows where a scheme uses its highest order [L T-2 ~> m s-2]
+  real :: err_low ! The largest error at the other rows [L T-2 ~> m s-2]
+  real :: err_v ! The largest error in the meridional acceleration [L T-2 ~> m s-2]
   real :: scale ! The scale of the accelerations [L T-2 ~> m s-2]
   real :: v_u ! The meridional transport divided by the thickness and averaged to the u point [L T-1 ~> m s-1]
-  real :: f_s, f_n ! The Coriolis parameters at the south and north corners of a u point [T-1 ~> s-1]
+  real :: s_m ! The distance of the u point from the southern wall [nondim]
+  real :: f_sc ! The Coriolis parameter scale in the units of the model [T-1 ~> s-1]
   real :: exp_u, exp_v ! The expected accelerations [L T-2 ~> m s-2]
-  integer :: n, smooth, i, j, k, r, nj
+  real :: acc ! The acceleration less the kinetic energy gradient [L T-2 ~> m s-2]
+  logical :: exact ! True if the scheme is exact for the profile at its highest order
+  integer :: n, pr, i, j, k, r, nj, mo, o ! The scheme, case, indices, row, rows, highest order and order used
 
-  do smooth=0,1 ; do n=7,9
-    call init_cor(fx, st, "cor_weno_"//to_string(smooth)//"_"//to_string(n), ([character(len=60) :: &
-        'CORIOLIS_SCHEME = '//trim(scheme_names(n)), 'WENO_VELOCITY_SMOOTH = '//merge('True ', 'False', smooth == 1)]))
-    nj = fx%G%jec - fx%G%jsc + 1
+  do pr=1,3 ; do n=7,9
+    call init_cor(fx, st, "cor_weno_"//to_string(pr)//"_"//to_string(n), ([character(len=60) :: &
+        'CORIOLIS_SCHEME = '//trim(scheme_names(n)), 'WENO_VELOCITY_SMOOTH = '//merge('True ', 'False', pr == 3)]))
+    call save_shared_grid(fx, gcopy)
+    nj = fx%G%jec - fx%G%jsc + 1 ; mo = 2*(n-7) + 3
+    f_sc = f0_mks * fx%US%T_to_s
+    allocate(qc(fx%G%JsdB:fx%G%JedB))
+    do j=fx%G%JsdB,fx%G%JedB
+      qc(j) = f_sc * weno_prof(min(pr, 2), real(j - (fx%G%jsc-1)), 0)
+      do i=fx%G%IsdB,fx%G%IedB ; fx%G%CoriolisBu(i,j) = qc(j) ; enddo
+    enddo
     call alloc_gradKE(fx, st)
     ! Uniform velocities, so that there is no relative vorticity, but transports that vary, so that the
     ! velocity of the flux that decides the upwinding varies in sign
     call fill_fields(fx, st, 1, 1, 1)
     call perturb_transports(fx, st)
     call run_cor(fx, st)
-    err_u = 0.0 ; err_v = 0.0 ; scale = 0.0
+    err_top = 0.0 ; err_low = 0.0 ; err_v = 0.0 ; scale = 0.0
     do k=1,fx%GV%ke
       do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
         r = j - fx%G%jsc + 1
+        ! The order that the scheme uses at this row
+        o = 1
+        if ((r >= 3) .and. (r <= nj-2)) o = 3
+        if ((r >= 4) .and. (r <= nj-3) .and. (mo >= 5)) o = 5
+        if ((r >= 5) .and. (r <= nj-4) .and. (mo >= 7)) o = 7
         v_u = 0.25 * ((st%vh(i+1,j,k) + st%vh(i,j,k)) + (st%vh(i,j-1,k) + st%vh(i+1,j-1,k))) / &
               (st%h(i,j,k) * fx%G%dxCu(i,j))
-        f_s = fx%G%CoriolisBu(i,j-1) ; f_n = fx%G%CoriolisBu(i,j)
-        if ((r >= 3) .and. (r <= nj-2)) then
-          exp_u = 0.5 * (f_s + f_n) * v_u
-        elseif (v_u > 0.0) then
-          exp_u = f_s * v_u
-        else
-          exp_u = f_n * v_u
-        endif
         ! The kinetic energy gradient is removed from the acceleration.
-        err_u = max(err_u, abs((st%CAu(i,j,k) - st%AD%gradKEu(i,j,k)) - exp_u))
-        scale = max(scale, abs(exp_u))
+        acc = st%CAu(i,j,k) - st%AD%gradKEu(i,j,k)
+        scale = max(scale, abs(qc(j) * v_u))
+        if ((pr == 3) .or. (o == 1)) then
+          exp_u = weno_linear(fx, qc, j, o, v_u > 0.0) * v_u
+          err_low = max(err_low, abs(acc - exp_u))
+        elseif (o == mo) then
+          s_m = real(r) - 0.5
+          exp_u = f_sc * (weno_prof(pr, s_m, 0) - weno_prof(pr, s_m, 2) / 24.0) * v_u
+          err_top = max(err_top, abs(acc - exp_u))
+        endif
       enddo ; enddo
       do j=fx%G%jsc,fx%G%jec-1 ; do i=fx%G%isc,fx%G%iec
         exp_v = -fx%G%CoriolisBu(i,j) * (0.25 * ((st%uh(i-1,j,k) + st%uh(i-1,j+1,k)) + &
@@ -1293,15 +1496,84 @@ subroutine test_weno(error)
         err_v = max(err_v, abs((st%CAv(i,j,k) - st%AD%gradKEv(i,j,k)) - exp_v))
       enddo ; enddo
     enddo
-    call check_real(error, err_u / scale, 0.0, thr=1.0e-9, &
-                    more="zonal acceleration of WENO scheme "//trim(scheme_names(n))//", smooth "//to_string(smooth))
+    if (pr == 3) then
+      call check_real(error, err_low / scale, 0.0, thr=1.0e-12, &
+                      more="linear WENO formula of the order used at each row with smoothness from the "// &
+                      "velocities, "//trim(scheme_names(n)))
+    else
+      call check_real(error, err_low / scale, 0.0, thr=1.0e-12, &
+                      more="upstream potential vorticity next to the walls, "//trim(scheme_names(n))// &
+                      ", case "//to_string(pr))
+      ! The candidate stencils are exact for polynomials of degree (mo - 1) / 2, and the profile has degree pr + 1.
+      exact = (pr + 1 <= (mo - 1) / 2)
+      if (exact) then
+        call check_real(error, err_top / scale, 0.0, thr=1.0e-12, &
+                        more="WENO scheme is exact for the polynomial, "//trim(scheme_names(n))//", case "// &
+                        to_string(pr))
+      else
+        call check(error, err_top > 1.0e-9*scale, more="WENO scheme is not exact for the polynomial, "// &
+                   trim(scheme_names(n))//", case "//to_string(pr))
+      endif
+    endif
     call check_real(error, err_v / scale, 0.0, thr=1.0e-9, &
-                    more="meridional acceleration of WENO scheme "//trim(scheme_names(n))//", smooth "// &
-                        to_string(smooth))
+                    more="meridional acceleration of WENO scheme "//trim(scheme_names(n))//", case "// &
+                        to_string(pr))
+    deallocate(qc)
+    call restore_shared_grid(fx, gcopy)
     call CoriolisAdv_end(st%CS)
     call test_fixture_end(fx)
   enddo ; enddo
 end subroutine test_weno
+
+!> The profiles of the Coriolis parameter of test_weno, or their second derivatives, as a function of the distance
+!! s from the southern wall in grid cells [nondim]: 1, a quadratic; and 2, a cubic.
+real function weno_prof(pr, s, nd)
+  integer, intent(in) :: pr !< The profile
+  real,    intent(in) :: s  !< The distance from the southern wall in grid cells [nondim]
+  integer, intent(in) :: nd !< The order of the derivative, 0 or 2
+
+  select case (pr)
+    case (1)
+      weno_prof = 0.02
+      if (nd == 0) weno_prof = 1.0 + s * (0.05 + 0.01 * s)
+    case default
+      weno_prof = 0.02 + 0.03 * s
+      if (nd == 0) weno_prof = 1.0 + s * (0.05 + s * (0.01 + 0.005 * s))
+  end select
+end function weno_prof
+
+!> The reconstruction with the linear weights of the WENO schemes of the order o (1 for the upstream value), at the
+!! u point between the corners J-1 and J, of values at the corners of a column [A ~> a].  With the flow toward
+!! increasing J, the formulas use the values at J-4 ... J+2 with the coefficients (1/420) [-3, 25, -101, 319, 214,
+!! -38, 4] (7th order), (1/60) [0, 2, -13, 47, 27, -3, 0] (5th order) and (1/6) [0, 0, -1, 5, 2, 0, 0] (3rd order),
+!! and with the flow toward decreasing J the mirror images of these.
+real function weno_linear(fx, qc, jj, o, up)
+  type(test_fixture_type), intent(in) :: fx !< The model setup
+  real,    intent(in) :: qc(fx%G%JsdB:) !< The values at the corners of a column [A ~> a]
+  integer, intent(in) :: jj !< The J-index of the corner north of the u point
+  integer, intent(in) :: o  !< The order of the reconstruction, 1, 3, 5 or 7
+  logical, intent(in) :: up !< True if the flow is toward increasing J
+  ! Local variables
+  real :: c(7) ! The coefficients of the values at J-4 ... J+2 [nondim]
+  integer :: m
+
+  select case (o)
+    case (7) ; c(:) = [-3.0, 25.0, -101.0, 319.0, 214.0, -38.0, 4.0] / 420.0
+    case (5) ; c(:) = [0.0, 2.0, -13.0, 47.0, 27.0, -3.0, 0.0] / 60.0
+    case (3) ; c(:) = [0.0, 0.0, -1.0, 5.0, 2.0, 0.0, 0.0] / 6.0
+    case default ; c(:) = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+  end select
+  ! Only the values that are used are read, as the stencils near the walls reach into the halos.
+  weno_linear = 0.0
+  do m=1,7
+    if (c(m) == 0.0) cycle
+    if (up) then
+      weno_linear = weno_linear + c(m) * qc(jj-5+m)
+    else
+      weno_linear = weno_linear + c(m) * qc(jj+4-m)
+    endif
+  enddo
+end function weno_linear
 
 !> The WENO schemes reconstruct a potential vorticity that is linear in x exactly, as the mean of the values at the two
 !! corners of a v point, if the stencil of 5 v points (3 for the third order scheme) that is centered on the point is
