@@ -9,13 +9,20 @@
 !! that every parameter is rescaled as documented.  The profiles that follow from the parameters are compared
 !! with their published formulas, which the tests of the calculation of the background mixing in
 !! MOM_bkgnd_mixing_tests use with a hand-made control structure.
+!!
+!! The fixture grid is cartesian, with the coordinates of the cell centers in km that the module reads as
+!! degrees, so that the rows of the grid are at "latitudes" of 50, 150 and 250 and the first column is at a
+!! "longitude" of 50.  The profiles with a latitude dependence are tested in every row, where the latitudes
+!! beyond 90 are used only as values that select the branches of the formulas.  The Banda Sea boxes and the
+!! equatorial taper of the horizontally varying background can not be reached on this grid, and are
+!! covered by MOM_bkgnd_mixing_tests, with a hand-made grid.
 module MOM_bkgnd_mixing_init_tests
 
 use MOM_bkgnd_mixing, only : bkgnd_mixing_cs, bkgnd_mixing_init, bkgnd_mixing_end, calculate_bkgnd_mixing
 use MOM_bkgnd_mixing, only : check_bkgnd_scheme, CVMix_bkgnd_is_used
 use MOM_file_parser, only : param_file_type
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
-use MOM_testdrive_utils, only : check, check_real, check_real_array
+use MOM_testdrive_utils, only : check, check_real, check_real_array, to_string
 use MOM_variables, only : thermo_var_ptrs
 use testdrive, only : error_type, new_unittest, unittest_type
 
@@ -70,8 +77,8 @@ subroutine finish(fx, CS)
   call test_fixture_end(fx)
 end subroutine finish
 
-!> Calculate the background mixing of the middle column of the fixture grid for layers 100 m thick, and
-!! return the layer and interface diffusivities and the viscosity in MKS units for column i of row j.
+!> Calculate the background mixing of row j of the fixture grid for layers 100 m thick, and return the layer
+!! and interface diffusivities and the viscosity in MKS units for column i of that row.
 subroutine background_profiles(fx, CS, i, j, Kd_lay, Kd_int, Kv)
   type(test_fixture_type),       intent(in)    :: fx !< The model setup
   type(bkgnd_mixing_cs), pointer               :: CS !< The control structure
@@ -107,6 +114,7 @@ subroutine test_defaults(error)
 
   call begin(fx, CS, "bkgnd_init_defaults", [character(len=60) :: 'KV = 3.0e-4', 'HMIX_FIXED = 50.0'], .false.)
   call check_real(error, CS%Kd * fx%GV%HZ_T_to_m2_s, 0.0, thr=0.0, more="default KD")
+  ! With KD = 0 this only shows that KD_MIN is 0; test_overrides checks that it is 1% of a nonzero KD.
   call check_real(error, CS%Kd_min * fx%GV%HZ_T_to_m2_s, 0.0, thr=0.0, more="default KD_MIN, 1% of KD")
   call check_real(error, CS%Kd_tot_ml * fx%GV%HZ_T_to_m2_s, 0.0, thr=0.0, more="default KD_ML_TOT, which is KD")
   call check_real(error, CS%Hmix * fx%GV%H_to_m, 50.0, rel=.true., thr=rtol, more="HMIX_FIXED [m]")
@@ -153,20 +161,53 @@ subroutine test_kdml(error)
   type(test_fixture_type) :: fx ! The model setup
   type(bkgnd_mixing_cs), pointer :: CS ! The control structure
   real, allocatable :: kdl(:), kdi(:), kv(:) ! The profiles in the first column [m2 s-1]
-  integer :: i, j
+  real :: ex_lay(5,2) ! The expected layer diffusivities in the two cases [m2 s-1]
+  real :: ex_int(6) ! The expected interface diffusivities [m2 s-1]
+  real :: hmix(2) ! The mixed layer depths of the two cases [m]
+  real :: tol ! The relative tolerance of the comparisons [nondim]
+  character(len=30) :: hmix_param(2) ! The parameter that sets the mixed layer depth in the two cases
+  integer :: i, j, k, n
 
-  call begin(fx, CS, "bkgnd_init_kdml", [character(len=60) :: 'KV = 3.0e-4', 'KD = 2.0e-5', 'KDML = 1.0e-3', &
-                                         'HMIX_FIXED = 150.0'], .false.)
-  i = fx%G%isc ; j = fx%G%jsc
-  call check_real(error, CS%Kd_tot_ml * fx%GV%HZ_T_to_m2_s, 1.0e-3, rel=.true., thr=rtol, more="KDML [m2 s-1]")
-  ! The profile is KD_ML_TOT in the layers above a depth of HMIX_FIXED and KD below it.  The layers are 100 m thick,
-  ! and the depth of the middle of a layer is used, so the first layer (50 m) is in the mixed layer and the
-  ! second (150 m) is at its bottom.  The interior diffusivity is reached from the second layer on.
-  call background_profiles(fx, CS, i, j, kdl, kdi, kv)
-  call check_real(error, kdl(1), 1.0e-3, rel=.true., thr=rtol, more="the top layer has the mixed layer diffusivity")
-  call check_real(error, kdl(fx%GV%ke), 2.0e-5, rel=.true., thr=rtol, &
-        more="the bottom layer has the interior diffusivity")
-  call finish(fx, CS)
+  ! The diffusivity of a layer is set from the depth of its middle, depth_c: it is KD_ML_TOT if depth_c is
+  ! no more than HMIX_FIXED, KD if depth_c is at least twice HMIX_FIXED, and in between it changes linearly
+  ! with depth_c from one to the other.  The layers are 100 m thick, so their middles are at 50, 150, 250, 350
+  ! and 450 m.  With HMIX_FIXED = 150 m, the first layer is in the mixed layer, the second is at its base,
+  ! where the linear change starts from KD_ML_TOT, the third is a third of the way from 150 to 300 m, with
+  ! KD_ML_TOT / 3 + 2 KD / 3, and the last two have KD.  With HMIX_FIXED = 200 m, the first two layers are in
+  ! the mixed layer, the third and fourth are a quarter and three quarters of the way from 200 to 400 m, and
+  ! the last has KD.  The thicknesses, and so the depths, are powers of 2 times the values in m in both the
+  ! unscaled and the rescaled units, so they are exact.
+  hmix(:) = [150.0, 200.0]
+  hmix_param(:) = [character(len=30) :: 'HMIX_FIXED = 150.0', 'HMIX_FIXED = 200.0']
+  ex_lay(:,1) = [1.0e-3, 1.0e-3, (1.0e-3 / 3.0) + (2.0 * 2.0e-5 / 3.0), 2.0e-5, 2.0e-5]
+  ex_lay(:,2) = [1.0e-3, 1.0e-3, (0.75 * 1.0e-3) + (0.25 * 2.0e-5), (0.25 * 1.0e-3) + (0.75 * 2.0e-5), 2.0e-5]
+  do n=1,2
+    call begin(fx, CS, "bkgnd_init_kdml"//to_string(n), [character(len=60) :: 'KV = 3.0e-4', 'KD = 2.0e-5', &
+               'KDML = 1.0e-3', 'PRANDTL_BKGND = 15.0', hmix_param(n)], .false.)
+    i = fx%G%isc ; j = fx%G%jsc
+    call check_real(error, CS%Kd_tot_ml * fx%GV%HZ_T_to_m2_s, 1.0e-3, rel=.true., thr=rtol, more="KDML [m2 s-1]")
+    call check_real(error, CS%Hmix * fx%GV%H_to_m, hmix(n), rel=.true., thr=rtol, more="HMIX_FIXED [m]")
+    call check(error, fx%GV%ke, 5, more="the expected profiles are for the 5 layers of the fixture")
+    ! The interior interface diffusivities are the averages of those of the two layers around them, and the
+    ! top and bottom interfaces have none.  The viscosities are PRANDTL_BKGND times the diffusivities.
+    ex_int(1) = 0.0 ; ex_int(6) = 0.0
+    do k=2,5 ; ex_int(k) = 0.5 * (ex_lay(k-1,n) + ex_lay(k,n)) ; enddo
+    ! The linear change uses 1 / (HMIX_FIXED + GV%H_subroundoff), which changes it by a relative amount of
+    ! about H_subroundoff / HMIX_FIXED, far less than the rounding that the tolerance allows for.
+    tol = rtol + (2.0 * fx%GV%H_subroundoff / CS%Hmix)
+    call background_profiles(fx, CS, i, j, kdl, kdi, kv)
+    do k=1,5
+      call check_real(error, kdl(k), ex_lay(k,n), rel=.true., thr=tol, &
+                      more="case "//to_string(n)//", the diffusivity of layer "//to_string(k)//" [m2 s-1]")
+    enddo
+    do k=1,6
+      call check_real(error, kdi(k), ex_int(k), rel=.true., thr=tol, &
+                      more="case "//to_string(n)//", the diffusivity at interface "//to_string(k)//" [m2 s-1]")
+      call check_real(error, kv(k), 15.0 * ex_int(k), rel=.true., thr=tol, &
+                      more="case "//to_string(n)//", the viscosity at interface "//to_string(k)//" [m2 s-1]")
+    enddo
+    call finish(fx, CS)
+  enddo
 
   call begin(fx, CS, "bkgnd_init_kdml_same", [character(len=60) :: 'KV = 3.0e-4', 'KD = 2.0e-5', 'KDML = 2.0e-5', &
                                               'HMIX_FIXED = 150.0'], .false.)
@@ -190,7 +231,7 @@ subroutine test_physical_obl(error)
                   more="the mixed layer diffusivity is KD [m2 s-1]")
   call background_profiles(fx, CS, fx%G%isc, fx%G%jsc, kdl, kdi, kv)
   do k=1,fx%GV%ke
-    call check_real(error, kdl(k), 2.0e-5, rel=.true., thr=rtol, more="layer diffusivity in layer "//char(48+k))
+    call check_real(error, kdl(k), 2.0e-5, rel=.true., thr=rtol, more="layer diffusivity in layer "//to_string(k))
   enddo
   call check_real_array(error, kdi(2:fx%GV%ke), spread(2.0e-5, 1, fx%GV%ke-1), thr=rtol*2.0e-5, &
                         more="interior interface diffusivities")
@@ -198,71 +239,133 @@ subroutine test_physical_obl(error)
   ! and the top and bottom interfaces have neither.
   call check_real_array(error, kv(2:fx%GV%ke), spread(2.0e-5, 1, fx%GV%ke-1), thr=rtol*2.0e-5, &
                         more="interior interface viscosities")
-  call check_real(error, kv(1) + kv(fx%GV%ke+1) + kdi(1) + kdi(fx%GV%ke+1), 0.0, thr=0.0, &
-                  more="the top and bottom interfaces have no diffusivity or viscosity")
+  call check_real(error, kdi(1), 0.0, thr=0.0, more="the top interface has no diffusivity")
+  call check_real(error, kdi(fx%GV%ke+1), 0.0, thr=0.0, more="the bottom interface has no diffusivity")
+  call check_real(error, kv(1), 0.0, thr=0.0, more="the top interface has no viscosity")
+  call check_real(error, kv(fx%GV%ke+1), 0.0, thr=0.0, more="the bottom interface has no viscosity")
   call finish(fx, CS)
 end subroutine test_physical_obl
 
 !> The Henyey parameters are read, with OMEGA in rad/s, and the diffusivity of each row follows the formula
-!! max(KD_MIN, KD |sin(lat)| acosh(N0_2Omega / |sin(lat)|) 2 / acosh(2 N0_2Omega)), which is Kd at 30 degrees.
+!! max(KD_MIN, KD |sin(lat)| acosh(N0_2Omega / |sin(lat)|) 2 / acosh(2 N0_2Omega)), which is KD at 30 degrees,
+!! or is KD_MIN poleward of HENYEY_MAX_LAT.  In the rows at 50, 150 and 250 the formula gives 2.745e-5 m2 s-1,
+!! KD = 2.0e-5 m2 s-1, as |sin(150 deg)| = sin(30 deg), and 3.179e-5 m2 s-1, with |sin(250 deg)| = 0.940.
+!! With HENYEY_MAX_LAT = 150 the first two rows have the formula, as the second is at that latitude and not
+!! poleward of it, and the last row is returned to KD_MIN.  With HENYEY_MAX_LAT = 260 and KD_MIN between the
+!! values of the formula in the first and last rows, the first two rows have KD_MIN and the last the formula.
 subroutine test_henyey(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
   type(bkgnd_mixing_cs), pointer :: CS ! The control structure
-  real, allocatable :: kdl(:), kdi(:), kv(:) ! The profiles in the first column [m2 s-1]
-  real :: s, ex ! The sine of the latitude [nondim] and the expected diffusivity [m2 s-1]
-  integer :: i, j
+  real, allocatable :: kdl(:), kdi(:), kv(:) ! The profiles in a column [m2 s-1]
+  real :: kd_min(2)  ! The minimum diffusivities of the two cases [m2 s-1]
+  real :: max_lat(2) ! The latitudes poleward of which KD_MIN is used in the two cases [degrees_N]
+  character(len=30) :: case_params(2,2) ! The parameters that differ between the two cases
+  logical :: floored(2,3) ! Whether each row of each case is expected to have KD_MIN
+  real :: s, ex ! The absolute value of the sine of latitude [nondim] and the expected diffusivity [m2 s-1]
+  real :: lat ! The latitude of a row [degrees_N]
+  integer :: i, j, n
 
-  call begin(fx, CS, "bkgnd_init_henyey", [character(len=60) :: 'KV = 3.0e-4', 'KD = 2.0e-5', &
-             'HENYEY_IGW_BACKGROUND = True', 'HENYEY_N0_2OMEGA = 15.0', 'OMEGA = 6.0e-5', &
-             'HENYEY_MAX_LAT = 70.0', 'KD_MIN = 1.0e-6'], .true.)
-  call check(error, CS%Henyey_IGW_background, .true., more="HENYEY_IGW_BACKGROUND")
-  call check_real(error, CS%N0_2Omega, 15.0, more="HENYEY_N0_2OMEGA")
-  call check_real(error, CS%omega * fx%US%s_to_T, 6.0e-5, rel=.true., thr=rtol, more="OMEGA [s-1]")
-  call check_real(error, CS%Henyey_max_lat, 70.0, more="HENYEY_MAX_LAT")
-  call check(error, trim(CS%bkgnd_scheme_str) == "HENYEY_IGW_BACKGROUND", .true., more="the scheme identifier")
-  i = fx%G%isc ; j = fx%G%jsc
-  call background_profiles(fx, CS, i, j, kdl, kdi, kv)
-  s = abs(sin(fx%G%geoLatT(i,j) * deg_to_rad))
-  ex = 2.0e-5 * (s * log((15.0 / s) + sqrt(((15.0 / s)**2) - 1.0))) * 2.0 / log(30.0 + sqrt((30.0**2) - 1.0))
-  ex = max(1.0e-6, ex)
-  if (abs(fx%G%geoLatT(i,j)) > 70.0) ex = 1.0e-6
-  call check_real(error, kdl(1), ex, rel=.true., thr=1.0e-10, &
-        more="the Henyey diffusivity at the latitude of the column")
-  call finish(fx, CS)
+  kd_min(:) = [1.0e-6, 2.8e-5] ; max_lat(:) = [150.0, 260.0]
+  case_params(:,1) = [character(len=30) :: 'HENYEY_MAX_LAT = 150.0', 'KD_MIN = 1.0e-6']
+  case_params(:,2) = [character(len=30) :: 'HENYEY_MAX_LAT = 260.0', 'KD_MIN = 2.8e-5']
+  floored(1,:) = [.false., .false., .true.] ; floored(2,:) = [.true., .true., .false.]
+  do n=1,2
+    call begin(fx, CS, "bkgnd_init_henyey"//to_string(n), [character(len=60) :: 'KV = 3.0e-4', 'KD = 2.0e-5', &
+               'HENYEY_IGW_BACKGROUND = True', 'HENYEY_N0_2OMEGA = 15.0', 'OMEGA = 6.0e-5', &
+               case_params(1,n), case_params(2,n)], .true.)
+    if (n == 1) then
+      call check(error, CS%Henyey_IGW_background, .true., more="HENYEY_IGW_BACKGROUND")
+      call check_real(error, CS%N0_2Omega, 15.0, more="HENYEY_N0_2OMEGA")
+      ! OMEGA is read and rescaled, but it is not currently used by the Henyey profile, which depends on the
+      ! rotation only through HENYEY_N0_2OMEGA.
+      call check_real(error, CS%omega * fx%US%s_to_T, 6.0e-5, rel=.true., thr=rtol, more="OMEGA [s-1]")
+      call check(error, trim(CS%bkgnd_scheme_str) == "HENYEY_IGW_BACKGROUND", .true., more="the scheme identifier")
+    endif
+    call check_real(error, CS%Henyey_max_lat, max_lat(n), more="HENYEY_MAX_LAT")
+    call check_real(error, CS%Kd_min * fx%GV%HZ_T_to_m2_s, kd_min(n), rel=.true., thr=rtol, more="KD_MIN [m2 s-1]")
+    call check(error, fx%G%jec - fx%G%jsc, 2, more="the expected values are for the 3 rows of the fixture")
+    call check(error, fx%G%geoLatT(fx%G%isc,fx%G%jsc+1) == 150.0, .true., &
+               more="the second row is exactly at the latitude of 150 that the first case uses")
+    i = fx%G%isc
+    do j=fx%G%jsc,fx%G%jec
+      lat = fx%G%geoLatT(i,j)
+      call background_profiles(fx, CS, i, j, kdl, kdi, kv)
+      if (abs(lat) > max_lat(n)) then
+        ex = kd_min(n)
+      else
+        s = abs(sin(lat * deg_to_rad))
+        ex = (2.0e-5 * (s * log((15.0 / s) + sqrt(((15.0 / s)**2) - 1.0)))) * &
+             (2.0 / log(30.0 + sqrt((30.0**2) - 1.0)))
+        ! Check that the case is set up to reach the floor only in the expected rows.
+        call check(error, ex < kd_min(n), floored(n,j-fx%G%jsc+1), &
+                   more="the case "//to_string(n)//" formula is below KD_MIN in row "//to_string(j-fx%G%jsc+1))
+        ex = max(kd_min(n), ex)
+      endif
+      call check_real(error, kdl(1), ex, rel=.true., thr=1.0e-10, &
+            more="case "//to_string(n)//", the Henyey diffusivity in row "//to_string(j-fx%G%jsc+1))
+      call check_real(error, kdl(fx%GV%ke), ex, rel=.true., thr=1.0e-10, &
+            more="case "//to_string(n)//", the Henyey diffusivity is uniform in depth in row "//to_string(j-fx%G%jsc+1))
+    enddo
+    call finish(fx, CS)
+  enddo
 end subroutine test_henyey
 
 !> The tanh latitude function has a scale that is read, and the diffusivity is
-!! max(KD_MIN, KD (1 + scale 0.5 tanh((|lat| - 35) / 5))).
+!! max(KD_MIN, KD (1 + scale 0.5 tanh((|lat| - 35) / 5))).  With a scale of 0.4 the formula is above KD_MIN
+!! in every row, and with a scale of -1.9 it is 1.094e-6 m2 s-1 in the first row (50) and 1.0e-6 m2 s-1 in
+!! the others, which are below KD_MIN = 1.05e-6 m2 s-1.
 subroutine test_tanh(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
   type(bkgnd_mixing_cs), pointer :: CS ! The control structure
-  real, allocatable :: kdl(:), kdi(:), kv(:) ! The profiles in the first column [m2 s-1]
+  real, allocatable :: kdl(:), kdi(:), kv(:) ! The profiles in a column [m2 s-1]
+  real :: scale(2)  ! The scales of the tanh function in the two cases [nondim]
+  real :: kd_min(2) ! The minimum diffusivities of the two cases [m2 s-1]
+  character(len=30) :: case_params(2,2) ! The parameters that differ between the two cases
   real :: ex ! The expected diffusivity [m2 s-1]
-  integer :: i, j
+  real :: lat ! The latitude of a row [degrees_N]
+  integer :: i, j, n
 
-  call begin(fx, CS, "bkgnd_init_tanh", [character(len=60) :: 'KV = 3.0e-4', 'KD = 2.0e-5', &
-             'KD_TANH_LAT_FN = True', 'KD_TANH_LAT_SCALE = 0.4', 'KD_MIN = 1.0e-6'], .true.)
-  call check(error, CS%Kd_tanh_lat_fn, .true., more="KD_TANH_LAT_FN")
-  call check_real(error, CS%Kd_tanh_lat_scale, 0.4, more="KD_TANH_LAT_SCALE")
-  call check(error, trim(CS%bkgnd_scheme_str) == "none", .true., more="the tanh function is not a scheme identifier")
-  i = fx%G%isc ; j = fx%G%jsc
-  call background_profiles(fx, CS, i, j, kdl, kdi, kv)
-  ex = max(1.0e-6, 2.0e-5 * (1.0 + (0.4 * 0.5 * tanh((abs(fx%G%geoLatT(i,j)) - 35.0) / 5.0))))
-  call check_real(error, kdl(1), ex, rel=.true., thr=1.0e-10, more="the tanh diffusivity at the latitude of the column")
-  call finish(fx, CS)
+  scale(:) = [0.4, -1.9] ; kd_min(:) = [1.0e-6, 1.05e-6]
+  case_params(:,1) = [character(len=30) :: 'KD_TANH_LAT_SCALE = 0.4', 'KD_MIN = 1.0e-6']
+  case_params(:,2) = [character(len=30) :: 'KD_TANH_LAT_SCALE = -1.9', 'KD_MIN = 1.05e-6']
+  do n=1,2
+    call begin(fx, CS, "bkgnd_init_tanh"//to_string(n), [character(len=60) :: 'KV = 3.0e-4', 'KD = 2.0e-5', &
+               'KD_TANH_LAT_FN = True', case_params(1,n), case_params(2,n)], .true.)
+    if (n == 1) then
+      call check(error, CS%Kd_tanh_lat_fn, .true., more="KD_TANH_LAT_FN")
+      call check(error, trim(CS%bkgnd_scheme_str) == "none", .true., &
+                 more="the tanh function is not a scheme identifier")
+    endif
+    call check_real(error, CS%Kd_tanh_lat_scale, scale(n), more="KD_TANH_LAT_SCALE")
+    i = fx%G%isc
+    do j=fx%G%jsc,fx%G%jec
+      lat = fx%G%geoLatT(i,j)
+      call background_profiles(fx, CS, i, j, kdl, kdi, kv)
+      ex = 2.0e-5 * (1.0 + (scale(n) * 0.5 * tanh((abs(lat) - 35.0) / 5.0)))
+      ! Check that the second case reaches the floor in every row but the first.
+      call check(error, ex < kd_min(n), (n == 2) .and. (j > fx%G%jsc), &
+                 more="the case "//to_string(n)//" formula is below KD_MIN in row "//to_string(j-fx%G%jsc+1))
+      ex = max(kd_min(n), ex)
+      call check_real(error, kdl(1), ex, rel=.true., thr=1.0e-10, &
+            more="case "//to_string(n)//", the tanh diffusivity in row "//to_string(j-fx%G%jsc+1))
+    enddo
+    call finish(fx, CS)
+  enddo
 end subroutine test_tanh
 
 !> The Bryan-Lewis parameters are read, with C3 in 1/m, and the profile at the interfaces is
-!! c1 + (c2 / pi) atan(c3 (z - c4)), with the depth z of the interface in m, and the viscosity is the
-!! diffusivity times PRANDTL_BKGND, which has to be KV / KD.
+!! c1 + (c2 / pi) atan(c3 (z - c4)), with the depth z of the interface in m, from the surface, where z = 0,
+!! to the bottom, and the viscosity is the diffusivity times PRANDTL_BKGND, which has to be KV / KD.  The
+!! diffusivity of a layer is KD plus the average of the profile at its two interfaces.
 subroutine test_bryan_lewis(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
   type(bkgnd_mixing_cs), pointer :: CS ! The control structure
   real, allocatable :: kdl(:), kdi(:), kv(:) ! The profiles in the first column [m2 s-1]
-  real :: ex, z ! The expected diffusivity [m2 s-1] and the depth of an interface [m]
+  real :: ex(6) ! The expected diffusivities at the interfaces [m2 s-1]
+  real :: z ! The depth of an interface [m]
   integer :: k
 
   call begin(fx, CS, "bkgnd_init_bl", [character(len=60) :: 'KV = 2.0e-4', 'KD = 1.0e-5', &
@@ -276,21 +379,30 @@ subroutine test_bryan_lewis(error)
   call check_real(error, CS%Bryan_Lewis_c3 * fx%US%m_to_Z, 4.5e-3, rel=.true., thr=rtol, more="BRYAN_LEWIS_C3 [m-1]")
   call check_real(error, CS%Bryan_Lewis_c4 * fx%US%Z_to_m, 250.0, rel=.true., thr=rtol, more="BRYAN_LEWIS_C4 [m]")
   call check(error, trim(CS%bkgnd_scheme_str) == "BRYAN_LEWIS_DIFFUSIVITY", .true., more="the scheme identifier")
+  call check(error, fx%GV%ke, 5, more="the expected profiles are for the 5 layers of the fixture")
   call background_profiles(fx, CS, fx%G%isc, fx%G%jsc, kdl, kdi, kv)
-  do k=2,fx%GV%ke+1
+  do k=1,6
     z = 100.0 * real(k-1)
-    ex = 8.0e-5 + ((1.05e-4 / pi) * atan(4.5e-3 * (z - 250.0)))
-    call check_real(error, kdi(k), ex, rel=.true., thr=1.0e-9, &
-          more="Bryan-Lewis diffusivity at the interface "//char(48+k))
-    call check_real(error, kv(k), 20.0 * ex, rel=.true., thr=1.0e-9, &
-          more="Bryan-Lewis viscosity at the interface "//char(48+k))
+    ex(k) = 8.0e-5 + ((1.05e-4 / pi) * atan(4.5e-3 * (z - 250.0)))
+    call check_real(error, kdi(k), ex(k), rel=.true., thr=1.0e-9, &
+          more="Bryan-Lewis diffusivity at the interface "//to_string(k))
+    call check_real(error, kv(k), 20.0 * ex(k), rel=.true., thr=1.0e-9, &
+          more="Bryan-Lewis viscosity at the interface "//to_string(k))
+  enddo
+  ! The layer diffusivities are KD plus the average of the Bryan-Lewis profile at the interfaces around them,
+  ! while the interface diffusivities are the profile alone, without KD.  This asymmetry is how the module
+  ! works, and a nonzero KD with BRYAN_LEWIS_DIFFUSIVITY gives a warning, so it is pinned here.
+  do k=1,5
+    call check_real(error, kdl(k), 1.0e-5 + (0.5 * (ex(k) + ex(k+1))), rel=.true., thr=1.0e-9, &
+          more="Bryan-Lewis layer diffusivity, with KD added, in layer "//to_string(k))
   enddo
   call finish(fx, CS)
 end subroutine test_bryan_lewis
 
 !> The parameters of the horizontally varying background are read.  The diffusivity does not vary with depth, and is
-!! the sum of the equatorial value, the PSI values of the two hemispheres, and the Ledwell value, which is
-!! reduced within 10 degrees of the equator.
+!! the sum of the equatorial value, the PSI values of the two hemispheres, and the Ledwell value.  The reduction
+!! of the Ledwell value within 10 degrees of the equator and the Banda Sea value are not reached on the fixture
+!! grid, and are tested in MOM_bkgnd_mixing_tests.
 subroutine test_horiz_varying(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -312,16 +424,20 @@ subroutine test_horiz_varying(error)
   call check_real(error, CS%bckgrnd_vdc_Banda * fx%GV%HZ_T_to_m2_s, 2.0e-4, rel=.true., thr=rtol, &
                   more="BCKGRND_VDC_BAN [m2 s-1]")
   call check(error, trim(CS%bkgnd_scheme_str) == "HORIZ_VARYING_BACKGROUND", .true., more="the scheme identifier")
-  i = fx%G%isc ; j = fx%G%jsc
-  lat = fx%G%geoLatT(i,j)
-  call background_profiles(fx, CS, i, j, kdl, kdi, kv)
-  ex = 3.0e-6 + (1.5e-5 * exp(-(0.4 * (lat + 28.9))**2)) + (1.5e-5 * exp(-(0.4 * (lat - 28.9))**2))
-  if (abs(lat) <= 10.0) then ; ex = ex + (2.0e-5 * (lat / 10.0)**2) ; else ; ex = ex + 2.0e-5 ; endif
-  if (mod(fx%G%geoLonT(i,j) + 360.0, 360.0) > 103.0 .and. mod(fx%G%geoLonT(i,j) + 360.0, 360.0) < 142.0 .and. &
-      lat > -8.3 .and. lat < -1.0) ex = 2.0e-4
-  call check_real(error, kdi(2), ex, rel=.true., thr=1.0e-9, more="the diffusivity at the latitude of the column")
-  call check_real(error, kdl(fx%GV%ke), ex, rel=.true., thr=1.0e-9, more="the diffusivity does not depend on depth")
-  call check_real(error, kv(2), 20.0 * ex, rel=.true., thr=1.0e-9, more="the viscosity is PRANDTL_BKGND times Kd")
+  i = fx%G%isc
+  do j=fx%G%jsc,fx%G%jec
+    lat = fx%G%geoLatT(i,j)
+    call background_profiles(fx, CS, i, j, kdl, kdi, kv)
+    ! All of the rows are more than 10 degrees from the equator and outside of the Banda Sea.
+    ex = (3.0e-6 + (1.5e-5 * exp(-(0.4 * (lat + 28.9))**2))) + (1.5e-5 * exp(-(0.4 * (lat - 28.9))**2))
+    ex = ex + 2.0e-5
+    call check_real(error, kdi(2), ex, rel=.true., thr=1.0e-9, &
+                    more="the diffusivity at the latitude of row "//to_string(j-fx%G%jsc+1))
+    call check_real(error, kdl(fx%GV%ke), ex, rel=.true., thr=1.0e-9, &
+                    more="the diffusivity does not depend on depth in row "//to_string(j-fx%G%jsc+1))
+    call check_real(error, kv(2), 20.0 * ex, rel=.true., thr=1.0e-9, &
+                    more="the viscosity is PRANDTL_BKGND times Kd in row "//to_string(j-fx%G%jsc+1))
+  enddo
   call finish(fx, CS)
 end subroutine test_horiz_varying
 
