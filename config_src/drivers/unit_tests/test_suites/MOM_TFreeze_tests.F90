@@ -11,21 +11,35 @@
 !! that every form must satisfy (monotonicity, consistency of the scalar and array interfaces, and
 !! leaving elements outside of the requested index range alone) are checked for all four forms, and the
 !! dimensional rescaling and the salinity and temperature conversions in calculate_TFreeze are checked
-!! with the options that EOS_set_test_options provides.
+!! with the options that EOS_set_test_options provides.  The defaults that EOS_init sets for these
+!! conversions are checked through a parameter file by the tests that collect_init_tests gives, which need
+!! the infrastructure of the test fixture and so have a driver of their own.
+!!
+!! Known bugs, shown by deliberately failing checks:
+!!  - bug #198: with conservative temperature and absolute salinity, calculate_TFreeze_array and
+!!    calculate_TFreeze_1d convert the whole array from potential to conservative temperature, including the
+!!    elements outside of the requested index range.
+!!  - bug #199: calculate_TFreeze_teos10 skips salinities below -1e-10 as missing values, but passes
+!!    salinities between -1e-10 and 0 to the GSW library, which gives NaN for any negative salinity.
+!!
+!! A further problem that is documented but not checked, because its effect is not deterministic: the scalar
+!! form of calculate_TFreeze_teos10 returns an uninitialized value when the salinity is a missing value, as
+!! the array form that it calls leaves its local result unset (bug #200, see test_teos10_missing).
 module MOM_TFreeze_tests
 
-use MOM_EOS, only : EOS_type, EOS_manual_init, EOS_set_test_options, calculate_TFreeze
+use MOM_EOS, only : EOS_type, EOS_init, EOS_manual_init, EOS_set_test_options, calculate_TFreeze
 use MOM_EOS, only : TFREEZE_LINEAR, TFREEZE_MILLERO, TFREEZE_TEOS10, TFREEZE_TEOSPOLY
 use MOM_TFreeze, only : calculate_TFreeze_linear, calculate_TFreeze_Millero
 use MOM_TFreeze, only : calculate_TFreeze_teos10, calculate_TFreeze_TEOS_poly
+use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
 use gsw_mod_toolbox, only : gsw_ct_freezing_exact, gsw_ct_freezing_poly, gsw_t_freezing_exact
-use gsw_mod_toolbox, only : gsw_ct_from_t, gsw_pt_from_t, gsw_sr_from_sp, gsw_sp_from_sr, gsw_ct_from_pt
+use gsw_mod_toolbox, only : gsw_pt_from_t, gsw_sr_from_sp, gsw_sp_from_sr, gsw_ct_from_pt
 use testdrive, only : error_type, new_unittest, unittest_type
 use MOM_testdrive_utils, only : check, check_real, check_real_array
 
 implicit none ; private
 
-public :: collect_tests
+public :: collect_tests, collect_init_tests
 
 integer, parameter :: nS = 8 !< The number of salinities in the test grid [nondim]
 integer, parameter :: nP = 6 !< The number of pressures in the test grid [nondim]
@@ -57,17 +71,36 @@ subroutine collect_tests(tests)
     new_unittest("Millero: potential temperature pressure term against GSW", test_millero_potential_vs_gsw), &
     new_unittest("TEOS10: agrees with GSW conservative temperature freezing point", test_teos10_vs_gsw), &
     new_unittest("TEOS10: negative salinity is skipped as a missing value", test_teos10_missing), &
+    new_unittest("TEOS10: a tiny negative salinity gives a finite freezing point (bug #199)", &
+                 test_teos10_tiny_negative), &
     new_unittest("TEOS_POLY: agrees with the GSW polynomial", test_poly_vs_gsw_poly), &
     new_unittest("TEOS_POLY: within the documented fit error of TEOS10", test_poly_fit_accuracy), &
     new_unittest("all forms: freezing point at S=0 and p=0", test_zero_point), &
     new_unittest("all forms: freezing point decreases with salinity and pressure", test_monotonic), &
     new_unittest("all forms: scalar and array interfaces agree and respect the index range", test_interfaces), &
     new_unittest("calculate_TFreeze: scalar, 1-d and array interfaces agree with the forms", test_eos_interfaces), &
-    new_unittest("calculate_TFreeze: elements outside the index range are not modified", test_eos_range), &
+    new_unittest("calculate_TFreeze: elements outside the index range are not modified (bug #198)", &
+                 test_eos_range), &
     new_unittest("calculate_TFreeze: dimensional rescaling", test_eos_rescaling), &
     new_unittest("calculate_TFreeze: conservative temperature and absolute salinity", test_eos_conT_absS), &
     new_unittest("calculate_TFreeze: salinity and temperature conversion flags", test_eos_conversion_flags) ]
 end subroutine collect_tests
+
+!> Collect the tests of the freezing point settings of EOS_init, which read a parameter file through the
+!! test fixture, so the driver that runs them starts the infrastructure.
+subroutine collect_init_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ &
+    new_unittest("EOS_init: LINEAR and MILLERO_78 default to practical salinity and potential temperature", &
+                 test_init_defaults_prac_pot), &
+    new_unittest("EOS_init: TEOS10 and TEOS_POLY default to absolute salinity and conservative temperature", &
+                 test_init_defaults_abs_con), &
+    new_unittest("EOS_init: TFREEZE_S_IS_PRACS and TFREEZE_T_IS_POTT override the defaults", &
+                 test_init_override), &
+    new_unittest("EOS_init: without conservative temperature and absolute salinity there is no conversion", &
+                 test_init_no_conT_absS) ]
+end subroutine collect_init_tests
 
 !> Fill the salinities and pressures of the test grid, with salinity varying fastest.
 subroutine fill_grid(S, p)
@@ -145,6 +178,49 @@ subroutine init_EOS(EOS, form)
   call EOS_manual_init(EOS, form_of_TFreeze=form, TFr_S0_P0=lin_T0, dTFr_dS=lin_dS, dTFr_dp=lin_dp)
 end subroutine init_EOS
 
+!> Return true if a freezing point expression takes practical salinity and gives potential temperature, which
+!! is the default that EOS_init sets for the LINEAR and MILLERO_78 expressions, whereas the TEOS10 and
+!! TEOS_POLY expressions take absolute salinity and give conservative temperature.
+logical function prac_pot_default(form)
+  integer, intent(in) :: form !< The enumerated form of the freezing point expression
+
+  prac_pot_default = .not.((form == TFREEZE_TEOS10) .or. (form == TFREEZE_TEOSPOLY))
+end function prac_pot_default
+
+!> Set whether an equation of state structure uses conservative temperature and absolute salinity, with the
+!! salinity and temperature conversion flags set to the defaults of EOS_init for the freezing point expression.
+!! All three flags are set, as EOS_manual_init does not reset them.
+subroutine set_conT_absS(EOS, form, use_conT_absS)
+  type(EOS_type), intent(inout) :: EOS  !< The equation of state structure
+  integer,        intent(in)    :: form !< The enumerated form of the freezing point expression
+  logical,        intent(in)    :: use_conT_absS !< True to use conservative temperature and absolute salinity
+
+  call EOS_set_test_options(EOS, use_conT_absS=use_conT_absS, TFreeze_S_is_pracS=prac_pot_default(form), &
+                            TFreeze_T_is_potT=prac_pot_default(form))
+end subroutine set_conT_absS
+
+!> The freezing points that calculate_TFreeze should give, with the conversion flags set to the defaults of
+!! EOS_init.  With conservative temperature and absolute salinity, the LINEAR and MILLERO_78 expressions are
+!! evaluated with the practical salinity and their potential temperature is converted to conservative temperature,
+!! while the TEOS10 and TEOS_POLY expressions are evaluated directly with the absolute salinity.
+subroutine expected_TFreeze(form, S, p, use_conT_absS, T)
+  integer,            intent(in)  :: form !< The enumerated form of the freezing point expression
+  real, dimension(:), intent(in)  :: S    !< Salinity, absolute if use_conT_absS is true [ppt]
+  real, dimension(:), intent(in)  :: p    !< Pressure [Pa]
+  logical,            intent(in)  :: use_conT_absS !< True if conservative temperature and absolute salinity are used
+  real, dimension(:), intent(out) :: T    !< The freezing point, conservative if use_conT_absS is true [degC]
+
+  integer :: n
+
+  if (use_conT_absS .and. prac_pot_default(form)) then
+    do n=1,size(S)
+      T(n) = gsw_ct_from_pt(S(n), tf_scalar(form, gsw_sp_from_sr(S(n)), p(n)))
+    enddo
+  else
+    call tf_array(form, S, p, T, 1, size(S))
+  endif
+end subroutine expected_TFreeze
+
 !> The linear expression gives exactly TFr_S0_P0 + dTFr_dS*S + dTFr_dp*p.
 subroutine test_linear_exact(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
@@ -206,9 +282,9 @@ subroutine test_millero_published(error)
 
   real :: T ! The freezing point [degC]
   ! The published values are given to 1e-6 degC (the UNESCO value) and to 1e-3 degC (-1.922), and the
-  ! UNESCO value was computed from the same coefficients, so the first has an uncertainty of 1e-5
-  ! (it is ~5e-6 different from the sum of the terms evaluated here) and the second a rounding of 5e-4.
-  real, parameter :: tol_unesco = 1.0e-5 ! The tolerance for the UNESCO check value [degC]
+  ! UNESCO value was computed from the same coefficients, so the first is checked to its last digit (it is
+  ! 4.7e-7 different from the value evaluated here) and the second to its rounding of 5e-4.
+  real, parameter :: tol_unesco = 1.0e-6 ! The tolerance for the UNESCO check value [degC]
   real, parameter :: tol_round3 = 5.0e-4 ! The tolerance for the 3 digit check value [degC]
 
   call calculate_TFreeze_Millero(40.0, 5.0e6, T)
@@ -244,7 +320,8 @@ subroutine test_millero_terms(error)
                     more=pt_label("MILLERO_78", "pressure term", S(n), p(n)))
   enddo
 
-  ! The sqrt(S) term is not evaluated for negative salinities, so they give a finite value: S*(cS1 + cS2*S).
+  ! The S**1.5 term is evaluated as S*sqrt(max(S, 0)), so it is zero for negative salinities, which give a finite
+  ! value: S*(cS1 + cS2*S).
   call calculate_TFreeze_Millero(-1.0, 0.0, Ts)
   call check_real(error, Ts, -1.0 * (-0.0575 - 2.154996e-4 * (-1.0)), thr=tol, more="MILLERO_78 at S=-1, p=0")
 end subroutine test_millero_terms
@@ -262,10 +339,12 @@ subroutine test_millero_potential_vs_gsw(error)
   real :: t_fr ! The in-situ freezing temperature [degC]
   real :: pt_fr ! The potential temperature at the freezing point [degC]
   real :: T ! The Millero freezing point [degC]
-  ! The Millero (1978) fit and the TEOS-10 Gibbs function differ by up to a few mK, and the potential
-  ! temperature differs from the in-situ temperature by ~0.07 degC at 500 dbar, so agreement within
-  ! 3 mK confirms the potential temperature coefficient, whereas the in-situ coefficient 7.53e-8 would
-  ! be 1.1 mK different and the omission of the correction altogether ~70 mK different.
+  ! The Millero (1978) fit and the TEOS-10 Gibbs function differ by a few mK.  At this point the GSW
+  ! potential temperature of the freezing point minus its in-situ temperature is -9.75e-3 degC, and the
+  ! Millero value minus the GSW potential temperature is -2.81e-3 degC, so the tolerance of 3 mK has a
+  ! margin of only 0.19 mK.  The in-situ coefficient of 7.53e-8 Pa-1 would raise the Millero value by
+  ! 1.1e-2 degC (11 mK), to 8.2 mK above the GSW value, and omitting the pressure term altogether would
+  ! put it 0.38 degC above, so either would fail this check.
   real, parameter :: tol = 3.0e-3 ! The tolerance [degC]
 
   SA = gsw_sr_from_sp(35.0)
@@ -276,6 +355,13 @@ subroutine test_millero_potential_vs_gsw(error)
 end subroutine test_millero_potential_vs_gsw
 
 !> The TEOS10 expression is the conservative temperature of the exact GSW freezing point.
+!!
+!! gsw_ct_freezing_exact is itself gsw_ct_from_t of gsw_t_freezing_exact (the in-situ freezing temperature,
+!! from a fixed number of modified Newton-Raphson steps that start from the GSW polynomial), and gsw_ct_from_t
+!! converts the in-situ temperature to potential temperature with gsw_pt0_from_t and that to conservative
+!! temperature with gsw_ct_from_pt.  So, beyond the direct comparison, it is checked that the result is the
+!! conservative rather than the potential temperature of the in-situ freezing point, and that it is recovered
+!! from the potential temperature that gsw_pt_from_t gives, which is a separate iterative calculation.
 subroutine test_teos10_vs_gsw(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
@@ -283,12 +369,16 @@ subroutine test_teos10_vs_gsw(error)
   real :: T(nG) ! The freezing point [degC]
   real :: Ts ! The scalar freezing point [degC]
   real :: t_fr ! The in-situ freezing temperature [degC]
+  real :: pt_fr ! The potential temperature referenced to the surface at the freezing point [degC]
   ! The routine and the direct GSW call evaluate the same function of the same arguments.
   real, parameter :: tol_same = 1.0e-13 ! The tolerance for the same function [degC]
-  ! The exact GSW freezing point is the solution of an iterative (Newton-Raphson) problem that is converged
-  ! to ~1e-12 K, and the conversion of the in-situ freezing temperature to conservative temperature adds
-  ! a similar error.
-  real, parameter :: tol_iter = 1.0e-9 ! The tolerance for the iterative solution [degC]
+  ! The potential temperatures from gsw_pt_from_t and gsw_pt0_from_t are each found by two modified Newton-Raphson
+  ! steps.  They are observed to give identical conservative temperatures on this grid, and the tolerance
+  ! allows for roundoff differences.
+  real, parameter :: tol_path = 1.0e-12 ! The tolerance for the two paths to the conservative temperature [degC]
+  ! On the grid, the conservative temperature of the freezing point differs from its potential temperature by
+  ! between 4.8e-4 degC (at S=38, 500 dbar) and 0.52 degC (at S=0, 10000 dbar).
+  real, parameter :: min_ct_pt_diff = 1.0e-4 ! The smallest difference that is expected [degC]
   integer :: n
 
   call fill_grid(S, p)
@@ -296,11 +386,12 @@ subroutine test_teos10_vs_gsw(error)
   do n=1,nG
     call check_real(error, T(n), gsw_ct_freezing_exact(S(n), p(n)*1.0e-4, 0.0), thr=tol_same, &
                     more=pt_label("TEOS10", "against gsw_ct_freezing_exact", S(n), p(n)))
-    ! The result is a conservative temperature: converting the exact in-situ freezing temperature to
-    ! conservative temperature gives the same value.
     t_fr = gsw_t_freezing_exact(S(n), p(n)*1.0e-4, 0.0)
-    call check_real(error, T(n), gsw_ct_from_t(S(n), t_fr, p(n)*1.0e-4), thr=tol_iter, &
-                    more=pt_label("TEOS10", "against gsw_ct_from_t of the in-situ freezing point", S(n), p(n)))
+    pt_fr = gsw_pt_from_t(S(n), t_fr, p(n)*1.0e-4, 0.0)
+    call check(error, abs(T(n) - pt_fr) > min_ct_pt_diff, &
+               more=pt_label("TEOS10", "is the potential instead of the conservative temperature", S(n), p(n)))
+    call check_real(error, T(n), gsw_ct_from_pt(S(n), pt_fr), thr=tol_path, &
+                    more=pt_label("TEOS10", "against gsw_ct_from_pt of the potential freezing point", S(n), p(n)))
   enddo
 
   ! The scalar form with a hand-picked point: absolute salinity of 35 g kg-1 at 1000 dbar.
@@ -309,7 +400,15 @@ subroutine test_teos10_vs_gsw(error)
                   more="TEOS10 scalar at S=35, p=1000 dbar")
 end subroutine test_teos10_vs_gsw
 
-!> A negative salinity (below -1e-10) is treated as a missing value and leaves the output unchanged.
+!> A negative salinity below -1e-10 is treated as a missing value by the array form, which leaves the output
+!! unchanged.  The threshold lets negative salinities between -1e-10 and 0 through to the GSW library, which
+!! gives NaN for them (bug #199, see test_teos10_tiny_negative).
+!!
+!! The scalar form is not checked with a missing value: it copies the result of the array form for a local
+!! array of one element, which the array form does not set for a missing value, so the scalar form returns an
+!! uninitialized value (valgrind reports "Conditional jump or move depends on uninitialised value(s)" where the
+!! result is used, with the value created by a stack allocation in calculate_TFreeze_teos10_scalar).  That
+!! value is whatever is on the stack, so no check of it would fail reliably (bug #200).
 subroutine test_teos10_missing(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
@@ -323,6 +422,39 @@ subroutine test_teos10_missing(error)
   call check_real(error, T(3), gsw_ct_freezing_exact(0.0, 100.0, 0.0), thr=1.0e-13, &
                   more="TEOS10 at S=0 beside a missing value")
 end subroutine test_teos10_missing
+
+!> A negative salinity between -1e-10 and 0 is not treated as a missing value by calculate_TFreeze_teos10, so
+!! it should give a finite freezing point, but it is passed to gsw_ct_freezing_exact, which gives NaN for any
+!! negative salinity (bug #199).
+!!
+!! Such a salinity is zero to within roundoff, so the expected value is the freezing point at S=0.  The
+!! freezing point changes with salinity by ~-0.06 degC ppt-1 near S=0, so a salinity of -5e-11 ppt changes it
+!! by only ~3e-12 degC, and 1e-10 degC is a generous tolerance for whether a fix evaluates the expression at
+!! S=0 or extrapolates it to the negative salinity.  The TEOS_POLY expression does the latter, evaluating its
+!! square root term with max(S, 0), and is checked in the same way.
+subroutine test_teos10_tiny_negative(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  real :: S(2), p(2), T(2) ! The salinity [ppt], pressure [Pa] and freezing point [degC]
+  real :: Ts ! The scalar freezing point [degC]
+  real :: T_S0 ! The freezing point at S=0 [degC]
+  real, parameter :: S_tiny = -5.0e-11 ! A negative salinity above the missing value threshold [ppt]
+  real, parameter :: tol = 1.0e-10 ! The tolerance [degC]
+
+  call calculate_TFreeze_TEOS_poly(S_tiny, 1.0e6, Ts)
+  call calculate_TFreeze_TEOS_poly(0.0, 1.0e6, T_S0)
+  call check_real(error, Ts, T_S0, thr=tol, more="TEOS_POLY at S=-5e-11 against S=0, p=100 dbar")
+
+  T_S0 = gsw_ct_freezing_exact(0.0, 100.0, 0.0)
+  S = (/ S_tiny, 0.0 /) ; p = (/ 1.0e6, 1.0e6 /) ; T = sentinel
+  call calculate_TFreeze_teos10(S, p, T, 1, 2)
+  call check_real(error, T(1), T_S0, thr=tol, &
+                  more="TEOS10 array at S=-5e-11, p=100 dbar, against S=0 (NaN from GSW, bug #199)")
+  call check_real(error, T(2), T_S0, thr=1.0e-13, more="TEOS10 array at S=0, p=100 dbar")
+  call calculate_TFreeze_teos10(S_tiny, 1.0e6, Ts)
+  call check_real(error, Ts, T_S0, thr=tol, &
+                  more="TEOS10 scalar at S=-5e-11, p=100 dbar, against S=0 (NaN from GSW, bug #199)")
+end subroutine test_teos10_tiny_negative
 
 !> The TEOS_POLY expression is a rescaled and refactored version of the GSW polynomial.
 subroutine test_poly_vs_gsw_poly(error)
@@ -481,7 +613,14 @@ subroutine test_eos_interfaces(error)
   enddo
 end subroutine test_eos_interfaces
 
-!> calculate_TFreeze only modifies the elements within the requested range.
+!> calculate_TFreeze only modifies the elements within the requested range, both without and with conservative
+!! temperature and absolute salinity (with the conversion flags set to the defaults of EOS_init).
+!!
+!! With conservative temperature and absolute salinity, the LINEAR and MILLERO_78 expressions give a potential
+!! temperature that calculate_TFreeze_1d and calculate_TFreeze_array convert to conservative temperature, but they
+!! convert the whole array rather than the requested range, so the elements outside the range are changed
+!! (bug #198): the sentinel of -777 becomes gsw_ct_from_pt(S, -777), ~3.6e6.  The TEOS10 and TEOS_POLY
+!! expressions need no conversion, so they are not affected.
 subroutine test_eos_range(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
@@ -490,26 +629,41 @@ subroutine test_eos_range(error)
   real :: Tfull(nG), T1(nG), Ta(nG) ! The freezing points [degC]
   real :: expected(nG) ! The expected freezing points [degC]
   integer, parameter :: i0 = 10, i1 = 29 ! The first and last indices of the range [nondim]
-  integer :: f
+  character(len=:), allocatable :: label ! The start of the failure messages
+  character(len=:), allocatable :: bug ! A note of the known bug for the cases that it affects
+  integer :: c, f
+  logical :: conT_absS ! True if conservative temperature and absolute salinity are used
 
   call fill_grid(S, p)
-  do f=1,4
+  do c=1,2 ; do f=1,4
+    conT_absS = (c == 2)
     call init_EOS(EOS, form_id(f))
-    call tf_array(form_id(f), S, p, Tfull, 1, nG)
+    call set_conT_absS(EOS, form_id(f), conT_absS)
+    call expected_TFreeze(form_id(f), S, p, conT_absS, Tfull)
     expected(:) = sentinel ; expected(i0:i1) = Tfull(i0:i1)
+    label = trim(form_names(f)) ; bug = ""
+    if (conT_absS) then
+      label = label//" with conservative temperature and absolute salinity,"
+      if (prac_pot_default(form_id(f))) bug = " (bug #198)"
+    endif
     T1(:) = sentinel ; Ta(:) = sentinel
     call calculate_TFreeze(S, p, T1, EOS, dom=(/ i0, i1 /))
     call calculate_TFreeze(S, p, Ta, i0, i1-i0+1, EOS)
-    call check_real_array(error, T1, expected, thr=0.0, more=trim(form_names(f))//" calculate_TFreeze 1-d with dom")
+    call check_real_array(error, T1, expected, thr=0.0, more=label//" calculate_TFreeze 1-d with dom"//bug)
     call check_real_array(error, Ta, expected, thr=0.0, &
-                          more=trim(form_names(f))//" calculate_TFreeze array with start, npts")
-  enddo
+                          more=label//" calculate_TFreeze array with start, npts"//bug)
+  enddo ; enddo
 end subroutine test_eos_range
 
-!> calculate_TFreeze with dimensionally rescaled arguments gives correspondingly rescaled results.
+!> calculate_TFreeze with dimensionally rescaled arguments gives correspondingly rescaled results, both without
+!! and with conservative temperature and absolute salinity (with the conversion flags set to the defaults of
+!! EOS_init, so that the salinity and temperature conversions are used by the LINEAR and MILLERO_78 expressions).
 !!
 !! The factors are powers of two so that the rescaling is exact: a model pressure of p/4 is p Pa,
-!! a model salinity of 2*S is S ppt, and a model temperature is 8 times the temperature in degC.
+!! a model salinity of 2*S is S ppt, and a model temperature is 8 times the temperature in degC.  The
+!! salinity conversions in calculate_TFreeze rescale the absolute salinity to ppt for the GSW functions and
+!! the practical salinity back to model units, so with exact rescaling the results are bitwise identical
+!! to those found in unscaled units.
 subroutine test_eos_rescaling(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
@@ -519,34 +673,39 @@ subroutine test_eos_rescaling(error)
   real :: expected(nG) ! The expected freezing points [degC]
   real :: expected_model(nG) ! The expected freezing points [C ~> degC]
   real :: T1(nG), Ta(nG), Ts(nG), Tp(nG) ! The freezing points from the different interfaces [C ~> degC]
-  integer :: f, n
+  character(len=:), allocatable :: label ! The start of the failure messages
+  integer :: c, f, n
+  logical :: conT_absS ! True if conservative temperature and absolute salinity are used
 
   call fill_grid(S, p)
   S_model(:) = 2.0 * S(:) ; p_model(:) = 0.25 * p(:)
-  do f=1,4
+  do c=1,2 ; do f=1,4
+    conT_absS = (c == 2)
     call init_EOS(EOS, form_id(f))
     call EOS_set_test_options(EOS, RL2_T2_to_Pa=4.0, S_to_ppt=0.5, degC_to_C=8.0)
-    call tf_array(form_id(f), S, p, expected, 1, nG)
+    call set_conT_absS(EOS, form_id(f), conT_absS)
+    call expected_TFreeze(form_id(f), S, p, conT_absS, expected)
     expected_model(:) = 8.0 * expected(:)
+    label = trim(form_names(f))
+    if (conT_absS) label = label//" with conservative temperature and absolute salinity,"
 
     T1(:) = sentinel
     call calculate_TFreeze(S_model, p_model, T1, EOS)
-    call check_real_array(error, T1, expected_model, thr=0.0, more=trim(form_names(f))//" rescaled 1-d interface")
+    call check_real_array(error, T1, expected_model, thr=0.0, more=label//" rescaled 1-d interface")
 
     do n=1,nG
       call calculate_TFreeze(S_model(n), p_model(n), Ts(n), EOS, scale_from_EOS=.true.)
       ! With only the pressure scale given, salinity and temperature are in ppt and degC.
       call calculate_TFreeze(S(n), p_model(n), Tp(n), EOS, pres_scale=4.0)
     enddo
-    call check_real_array(error, Ts, expected_model, thr=0.0, &
-                          more=trim(form_names(f))//" rescaled scalar, scale_from_EOS")
-    call check_real_array(error, Tp, expected, thr=0.0, more=trim(form_names(f))//" scalar with pres_scale")
+    call check_real_array(error, Ts, expected_model, thr=0.0, more=label//" rescaled scalar, scale_from_EOS")
+    call check_real_array(error, Tp, expected, thr=0.0, more=label//" scalar with pres_scale")
 
     ! The array interface takes salinity in ppt and returns degC, with only the pressure rescaled.
     Ta(:) = sentinel
     call calculate_TFreeze(S, p_model, Ta, 1, nG, EOS, pres_scale=4.0)
-    call check_real_array(error, Ta, expected, thr=0.0, more=trim(form_names(f))//" array with pres_scale")
-  enddo
+    call check_real_array(error, Ta, expected, thr=0.0, more=label//" array with pres_scale")
+  enddo ; enddo
 end subroutine test_eos_rescaling
 
 !> With conservative temperature and absolute salinity, the freezing point expression is evaluated with practical
@@ -621,5 +780,99 @@ subroutine test_eos_conversion_flags(error)
   call check_real_array(error, T1, expected, thr=0.0, more="LINEAR with temperature conversion only, 1-d")
   call check_real_array(error, Ts, expected, thr=0.0, more="LINEAR with temperature conversion only, scalar")
 end subroutine test_eos_conversion_flags
+
+!> Set up an equation of state with EOS_init from a parameter file with the given lines, through the test
+!! fixture and with its dimensional rescaling, and check that the rescaled 1-d and scalar interfaces of
+!! calculate_TFreeze give the expected freezing points.  The rescaling factors of the fixture are powers of two,
+!! so the results are bitwise identical to those found in unscaled units.
+subroutine check_init_TFreeze(error, name, params, use_conT_absS, form, prac_pot)
+  type(error_type), allocatable, intent(inout) :: error !< Accumulated failures for the test
+  character(len=*), intent(in) :: name      !< A name for the parameter file and the failure messages
+  character(len=*), intent(in) :: params(:) !< Lines of MOM_input text that set the freezing point
+  logical,          intent(in) :: use_conT_absS !< The use_conT_absS argument to EOS_init
+  integer,          intent(in) :: form      !< The enumerated form of the freezing point expression that is set
+  logical,          intent(in) :: prac_pot  !< True if the expression is expected to be evaluated with practical
+                                            !! salinity and its result converted from potential temperature
+
+  type(test_fixture_type) :: fx ! The parameter file and the shared unit scaling
+  type(EOS_type) :: EOS ! The equation of state structure
+  real :: S(nG), p(nG) ! The salinity [ppt] and pressure [Pa] of the grid
+  real :: S_model(nG) ! The salinity of the grid [S ~> ppt]
+  real :: p_model(nG) ! The pressure of the grid [R L2 T-2 ~> Pa]
+  real :: expected(nG) ! The expected freezing points [C ~> degC]
+  real :: T1(nG), Ts(nG) ! The freezing points from the 1-d and scalar interfaces [C ~> degC]
+  integer :: n
+
+  call fill_grid(S, p)
+  call test_fixture_init(fx, name, params)
+  call EOS_init(fx%PF, EOS, fx%US, use_conT_absS=use_conT_absS)
+  if (use_conT_absS .and. prac_pot) then
+    do n=1,nG
+      expected(n) = gsw_ct_from_pt(S(n), tf_scalar(form, gsw_sp_from_sr(S(n)), p(n)))
+    enddo
+  else
+    call tf_array(form, S, p, expected, 1, nG)
+  endif
+  do n=1,nG
+    expected(n) = fx%US%degC_to_C * expected(n)
+    S_model(n) = fx%US%ppt_to_S * S(n) ; p_model(n) = fx%US%Pa_to_RL2_T2 * p(n)
+  enddo
+
+  T1(:) = sentinel
+  call calculate_TFreeze(S_model, p_model, T1, EOS)
+  do n=1,nG ; call calculate_TFreeze(S_model(n), p_model(n), Ts(n), EOS, scale_from_EOS=.true.) ; enddo
+  call check_real_array(error, T1, expected, thr=0.0, more=name//" through EOS_init, 1-d")
+  call check_real_array(error, Ts, expected, thr=0.0, more=name//" through EOS_init, scalar")
+  call test_fixture_end(fx)
+end subroutine check_init_TFreeze
+
+!> With conservative temperature and absolute salinity, EOS_init sets TFREEZE_S_IS_PRACS and TFREEZE_T_IS_POTT
+!! to true by default for the LINEAR and MILLERO_78 expressions, so the absolute salinity is converted to
+!! practical salinity for them and their potential temperature to conservative temperature.
+subroutine test_init_defaults_prac_pot(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call check_init_TFreeze(error, "TFreeze_init_linear", ([character(len=40) :: 'TFREEZE_FORM = "LINEAR"', &
+          'TFREEZE_S0_P0 = 0.0125', 'DTFREEZE_DS = -0.0575', 'DTFREEZE_DP = -7.5e-8']), &
+          .true., TFREEZE_LINEAR, .true.)
+  call check_init_TFreeze(error, "TFreeze_init_millero", ([character(len=40) :: 'TFREEZE_FORM = "MILLERO_78"']), &
+          .true., TFREEZE_MILLERO, .true.)
+end subroutine test_init_defaults_prac_pot
+
+!> With conservative temperature and absolute salinity, EOS_init sets TFREEZE_S_IS_PRACS and TFREEZE_T_IS_POTT
+!! to false by default for the TEOS10 and TEOS_POLY expressions, which are evaluated directly with the absolute
+!! salinity and give conservative temperature.
+subroutine test_init_defaults_abs_con(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call check_init_TFreeze(error, "TFreeze_init_teos10", ([character(len=40) :: 'TFREEZE_FORM = "TEOS10"']), &
+          .true., TFREEZE_TEOS10, .false.)
+  call check_init_TFreeze(error, "TFreeze_init_teos_poly", ([character(len=40) :: 'TFREEZE_FORM = "TEOS_POLY"']), &
+          .true., TFREEZE_TEOSPOLY, .false.)
+end subroutine test_init_defaults_abs_con
+
+!> TFREEZE_S_IS_PRACS and TFREEZE_T_IS_POTT set in the parameter file take precedence over the defaults.
+subroutine test_init_override(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call check_init_TFreeze(error, "TFreeze_init_teos10_prac_pot", ([character(len=40) :: &
+          'TFREEZE_FORM = "TEOS10"', 'TFREEZE_S_IS_PRACS = True', 'TFREEZE_T_IS_POTT = True']), &
+          .true., TFREEZE_TEOS10, .true.)
+  call check_init_TFreeze(error, "TFreeze_init_millero_abs_con", ([character(len=40) :: &
+          'TFREEZE_FORM = "MILLERO_78"', 'TFREEZE_S_IS_PRACS = False', 'TFREEZE_T_IS_POTT = False']), &
+          .true., TFREEZE_MILLERO, .false.)
+end subroutine test_init_override
+
+!> Without conservative temperature and absolute salinity, the expressions are evaluated directly with the model
+!! salinity whatever the conversion flags are.
+subroutine test_init_no_conT_absS(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call check_init_TFreeze(error, "TFreeze_init_millero_no_conv", ([character(len=40) :: &
+          'TFREEZE_FORM = "MILLERO_78"']), .false., TFREEZE_MILLERO, .true.)
+  call check_init_TFreeze(error, "TFreeze_init_teos10_no_conv", ([character(len=40) :: &
+          'TFREEZE_FORM = "TEOS10"', 'TFREEZE_S_IS_PRACS = True', 'TFREEZE_T_IS_POTT = True']), &
+          .false., TFREEZE_TEOS10, .true.)
+end subroutine test_init_no_conT_absS
 
 end module MOM_TFreeze_tests
