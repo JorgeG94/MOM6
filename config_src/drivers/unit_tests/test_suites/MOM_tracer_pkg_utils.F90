@@ -18,6 +18,7 @@ use MOM_restart, only : MOM_restart_CS, restart_init, restart_end
 use MOM_sponge, only : sponge_CS, initialize_sponge, sponge_end
 use MOM_ALE_sponge, only : ALE_sponge_CS, initialize_ALE_sponge, ALE_sponge_end
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
+use MOM_test_fixture, only : shared_grid_copy, save_shared_grid, restore_shared_grid
 use MOM_time_manager, only : time_type, set_time
 use MOM_tracer_flow_control, only : tracer_flow_control_CS, call_tracer_register, tracer_flow_control_init
 use MOM_tracer_flow_control, only : call_tracer_column_fns, call_tracer_stocks, call_tracer_surface_state
@@ -52,14 +53,17 @@ type :: pkg_type
   real, allocatable :: eb(:,:,:) !< The fluid entrained into each layer from below [H ~> m or kg m-2]
   real, allocatable :: mld(:,:) !< The mixed layer depth [Z ~> m]
   real :: dt !< The time step, one day [T ~> s]
+  type(shared_grid_copy) :: grid_copy !< A copy of the shared grid, taken if a point is made land and given back
+                                      !! by pkg_end
 end type pkg_type
 
 contains
 
 !> Build the tracer registry and the packages that the parameters select, and initialize their tracers.
 !! The layers are each 200 m thick, the temperature is 10 degC, the salinity is 35 ppt, and the mixed layer is 150 m
-!! deep.  The time is given in seconds.
-subroutine pkg_setup(p, name, params, restart, time_sec, sponge_rate, ALE_sponge_rate, ALE_sponge_east_km)
+!! deep.  The time is given in seconds.  A point of the grid can be made land before the packages are
+!! initialized, and pkg_end gives the shared grid its mask back.
+subroutine pkg_setup(p, name, params, restart, time_sec, sponge_rate, ALE_sponge_rate, ALE_sponge_east_km, land_point)
   type(pkg_type), target,     intent(inout) :: p         !< The setup to build
   character(len=*),           intent(in)    :: name      !< A name for the test
   character(len=*),           intent(in)    :: params(:) !< Lines of MOM_input text for this test
@@ -73,6 +77,9 @@ subroutine pkg_setup(p, name, params, restart, time_sec, sponge_rate, ALE_sponge
   real,             optional, intent(in)    :: ALE_sponge_east_km !< The distance from the eastern edge of the domain
                                                          !! over which the ALE sponge applies, by default
                                                          !! 400 [km]
+  integer,          optional, intent(in)    :: land_point(2) !< The i- and j-indices on the global grid of a point
+                                                         !! whose tracer mask is set to zero before the packages
+                                                         !! are registered and initialized
   ! Local variables
   type(ocean_OBC_type), pointer :: OBC => NULL() ! No open boundaries
   real, allocatable :: data_h(:,:,:) ! The thicknesses of the target layers of the ALE sponge [H ~> m or kg m-2]
@@ -87,6 +94,10 @@ subroutine pkg_setup(p, name, params, restart, time_sec, sponge_rate, ALE_sponge
   call test_fixture_init(p%fx, name, params)
   associate (G => p%fx%G, GV => p%fx%GV, US => p%fx%US)
     isd = G%isd ; ied = G%ied ; jsd = G%jsd ; jed = G%jed
+    if (present(land_point)) then
+      call save_shared_grid(p%fx, p%grid_copy)
+      G%mask2dT(land_point(1) - G%idg_offset, land_point(2) - G%jdg_offset) = 0.0
+    endif
     call tracer_registry_init_and_restart(p)
     call call_tracer_register(G, GV, US, p%fx%PF, p%CS, p%tr_Reg, p%restart_CS)
 
@@ -158,6 +169,7 @@ subroutine pkg_end(p)
   deallocate(p%fluxes%p_surf_full)
   call deallocate_forcing_type(p%fluxes)
   deallocate(p%h, p%ea, p%eb, p%mld, p%tv%T, p%tv%S, p%sfc%SST, p%sfc%SSS)
+  if (allocated(p%grid_copy%G)) call restore_shared_grid(p%fx, p%grid_copy)
   call test_fixture_end(p%fx)
 end subroutine pkg_end
 
