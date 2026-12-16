@@ -25,7 +25,8 @@ call set_test_diagnostics([character(len=60) :: &
     'ice_shelf_model:isdm_scalar_ax', 'ice_shelf_model:isdm_static', 'ice_shelf_model:isdm_static_c', &
     'ice_shelf_model:isdm_static_plain', 'ice_shelf_model:isdm_obsolete', 'ice_shelf_model:isdm_Bc', &
     'ice_shelf_model:isdm_miss', 'ice_shelf_model:isdm_custom', 'ice_shelf_model:isdm_static_mask', &
-    'ice_shelf_model:isdm_scalar_xc', 'ice_shelf_model:isdm_static_xc'])
+    'ice_shelf_model:isdm_scalar_xc', 'ice_shelf_model:isdm_static_xc', 'ice_shelf_model:isdm_Cuc', &
+    'ice_shelf_model:isdm_Cvc'])
 call test_infra_init()
 call run_unit_test_driver(collect_tests, "test_MOM_IS_diag_mediator")
 call test_infra_end()
