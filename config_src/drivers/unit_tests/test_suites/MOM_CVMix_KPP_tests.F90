@@ -32,7 +32,7 @@ use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
 
-public :: collect_tests, collect_diag_tests
+public :: collect_tests, collect_match_tests, collect_diag_tests
 
 integer, parameter :: nz = 5 !< The number of layers in the fixture grid
 real, parameter :: dz_m = 10.0 !< The thickness of each layer [m]
@@ -88,7 +88,6 @@ subroutine collect_tests(tests)
     new_unittest("diffusivity vanishes at the base of the boundary layer without enhancement", test_profile_base), &
     new_unittest("non-local transport shapes follow their formulas", test_nlt_shapes), &
     new_unittest("shortwave methods choose the surface buoyancy flux", test_sw_methods), &
-    new_unittest("matching the interior diffusivity is continuous at the base of the boundary layer", test_matching), &
     new_unittest("additive, replacing, zero and passive modes change only the output diffusivity", test_modes), &
     new_unittest("the non-local tendency of a tracer only redistributes the surface flux", test_nlt_tracer), &
     new_unittest("the non-local transport options of tracers", test_nlt_options), &
@@ -97,10 +96,23 @@ subroutine collect_tests(tests)
     new_unittest("a vanished layer is inflated with the zero thickness work-around", test_vanished_layer), &
     new_unittest("KPP_get_BLD converts the depth and KPP_end releases the control structure", test_get_bld_end), &
     new_unittest("debugging output does not change the results", test_debug), &
-    new_unittest("ParabolicNonLocal gives a unit non-local coefficient", test_nlt_parabolic), &
+    new_unittest("the CS parameter does not change the results", test_cs_unused), &
     new_unittest("init maps the nonlocal shape and shortwave options", test_init_options), &
+    new_unittest("matching techniques after a ParabolicNonLocal init (bug #133)", test_match_after_init), &
     new_unittest("init reads the Langmuir options", test_init_langmuir) ]
 end subroutine collect_tests
+
+!> Collect the tests of the matching techniques of the KPP wrapper.  KPP_init keeps the settings of the non-local
+!! coefficient and of G'(1) from a previous call (bug #133), and a model calls it once, so these tests are in a
+!! program of their own, which starts with MatchBoth and MatchGradient and ends with ParabolicNonLocal.
+subroutine collect_match_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ &
+    new_unittest("matching the interior diffusivity is continuous at the base of the boundary layer", test_matching), &
+    new_unittest("MatchBoth matches the gradient of a varying interior diffusivity", test_matching_gradient), &
+    new_unittest("ParabolicNonLocal gives a unit non-local coefficient", test_nlt_parabolic) ]
+end subroutine collect_match_tests
 
 !> Collect the test of the diagnostics of the KPP wrapper.  The diagnostics are requested by the driver, and FMS stops
 !! if a diagnostic is registered twice, so there is a single test, which is in a program of its own.
@@ -202,21 +214,39 @@ real function expected_bld(ustar, B, dTdk, uvel, Ri_crit, Vt2_min, f_cor, ekman,
   expected_bld = min(max(expected_bld, dz_m), dz_m * real(nz))
 end function expected_bld
 
+!> The depths of the interfaces of the uniform column of 10 m layers [m]
+function uniform_interfaces() result(zi)
+  real :: zi(nz+1) !< The depths of the interfaces, from 0 at the surface [m]
+  integer :: k
+
+  do k=1,nz+1 ; zi(k) = dz_m * real(k-1) ; enddo
+end function uniform_interfaces
+
 !> The index (plus a fraction) of the layer that contains the boundary layer base, in the way that CVMix reports
 !! it: the layer index plus 0.25 if the depth is above the layer center, or plus 0.75 otherwise.
 real function expected_kobl(OBL)
   real, intent(in) :: OBL !< The boundary layer depth [m]
+
+  expected_kobl = expected_kobl_col(uniform_interfaces(), OBL)
+end function expected_kobl
+
+!> The index (plus a fraction) of the layer that contains the boundary layer base in a column with interfaces at
+!! the depths zi, as CVMix reports it: the index of the first layer whose bottom is deeper than the base, plus 0.25
+!! if the base is above the layer center, or plus 0.75 otherwise.
+real function expected_kobl_col(zi, OBL)
+  real, intent(in) :: zi(nz+1) !< The depths of the interfaces, from 0 at the surface [m]
+  real, intent(in) :: OBL !< The boundary layer depth [m]
   integer :: kw
 
-  expected_kobl = real(nz) + 0.75
+  expected_kobl_col = real(nz) + 0.75
   do kw=1,nz
-    if (OBL < dz_m * real(kw)) then
-      if (OBL < dz_m * (real(kw) - 0.5)) then ; expected_kobl = real(kw) + 0.25
-      else ; expected_kobl = real(kw) + 0.75 ; endif
+    if (OBL < zi(kw+1)) then
+      if (OBL < 0.5 * (zi(kw) + zi(kw+1))) then ; expected_kobl_col = real(kw) + 0.25
+      else ; expected_kobl_col = real(kw) + 0.75 ; endif
       exit
     endif
   enddo
-end function expected_kobl
+end function expected_kobl_col
 
 !> The diffusivity or viscosity at interfaces in a boundary layer of depth OBL, using the simple shape function
 !! sigma (1 - sigma)^2, with no interior diffusivity, and with the enhanced diffusion of the interface below the
@@ -228,19 +258,41 @@ function expected_K(OBL, ustar, B, momentum, enhance) result(K)
   logical, intent(in) :: momentum !< If true, find the viscosity, otherwise the scalar diffusivity
   logical, intent(in) :: enhance !< If true, apply the enhanced diffusion of Large et al. (1994) appendix D
   real :: K(nz+1) !< The diffusivity at interfaces [m2 s-1]
+
+  K = expected_K_col(uniform_interfaces(), OBL, ustar, B, momentum, enhance)
+end function expected_K
+
+!> The diffusivity or viscosity at interfaces in a boundary layer of depth OBL in a column with interfaces at the
+!! depths zi, using the simple shape function sigma (1 - sigma)^2, with no interior diffusivity, and with the
+!! enhanced diffusion of the interface below the boundary layer, when asked for.
+function expected_K_col(zi, OBL, ustar, B, momentum, enhance) result(K)
+  real,    intent(in) :: zi(nz+1) !< The depths of the interfaces, from 0 at the surface [m]
+  real,    intent(in) :: OBL   !< The boundary layer depth [m]
+  real,    intent(in) :: ustar !< The friction velocity [m s-1]
+  real,    intent(in) :: B     !< The surface buoyancy flux [m2 s-3]
+  logical, intent(in) :: momentum !< If true, find the viscosity, otherwise the scalar diffusivity
+  logical, intent(in) :: enhance !< If true, apply the enhanced diffusion of Large et al. (1994) appendix D
+  real :: K(nz+1) !< The diffusivity at interfaces [m2 s-1]
   ! Local variables
-  real :: kobl, sig, delta, K_top, K_old
-  integer :: kw, kwup, ktup
+  real :: zc(nz+1) ! The depths of the layer centers, and of the bottom below the last one [m]
+  real :: kobl  ! The level of the base [nondim]
+  real :: sig   ! A fractional depth in the boundary layer [nondim]
+  real :: delta ! The fractional position of the base between the centers that bracket it [nondim]
+  real :: K_top ! The diffusivity at the center of the layer above the base [m2 s-1]
+  real :: K_old ! The diffusivity at the interface below that center [m2 s-1]
+  integer :: kl, kw, kwup, ktup
 
   K(:) = 0.0
-  kobl = expected_kobl(OBL) ; kwup = floor(kobl) ; ktup = nint(kobl) - 1
+  do kl=1,nz ; zc(kl) = 0.5 * (zi(kl) + zi(kl+1)) ; enddo
+  zc(nz+1) = zi(nz+1)
+  kobl = expected_kobl_col(zi, OBL) ; kwup = floor(kobl) ; ktup = nint(kobl) - 1
   do kw=2,kwup
-    sig = dz_m * real(kw-1) / OBL
+    sig = zi(kw) / OBL
     K(kw) = OBL * wscale(ustar, B, sig, OBL, momentum) * sig * (1.0 - sig)**2
   enddo
-  sig = dz_m * (real(ktup) - 0.5) / OBL
+  sig = zc(ktup) / OBL
   K_top = OBL * wscale(ustar, B, sig, OBL, momentum) * sig * (1.0 - sig)**2
-  delta = (OBL - dz_m * (real(ktup) - 0.5)) / dz_m
+  delta = (OBL - zc(ktup)) / (zc(ktup+1) - zc(ktup))
   if (enhance) then
     if (ktup == kwup) then
       K(ktup+1) = delta * ((1.0 - delta)**2 * K_top)
@@ -249,7 +301,7 @@ function expected_K(OBL, ustar, B, momentum, enhance) result(K)
       K(ktup+1) = delta * ((1.0 - delta)**2 * K_top + delta**2 * K_old)
     endif
   endif
-end function expected_K
+end function expected_K_col
 
 !> The CVMix non-local transport at interfaces, Cs G(sigma) with the cubic G = sigma (1-sigma)^2 for heat and salt
 !! of the simple shape, in a boundary layer of depth OBL, with the enhanced diffusion rescaling if asked for.  There
@@ -345,8 +397,9 @@ subroutine setup(fx, name, kpp_lines, CS, st, dTdk, passive, used, extra_lines)
 end subroutine setup
 
 !> Run the boundary layer depth calculation on every column, with uniform velocities by layer in the x-direction,
-!! and return the depth of the boundary layer in MKS units.
-subroutine run_bld(fx, CS, st, ustar, bf, BLD, uvel)
+!! and return the depth of the boundary layer in MKS units.  The layers are 10 m thick unless h_in is given, which
+!! should then be the same as for the run_calc that follows, so that the level of the base is found on its column.
+subroutine run_bld(fx, CS, st, ustar, bf, BLD, uvel, h_in)
   type(test_fixture_type), intent(inout) :: fx !< The model setup
   type(KPP_CS), pointer                  :: CS !< The KPP control structure
   type(column_state), intent(inout)      :: st !< The thermodynamic state
@@ -354,13 +407,19 @@ subroutine run_bld(fx, CS, st, ustar, bf, BLD, uvel)
   real, intent(in)  :: bf(:,:,:)   !< The buoyancy flux at interfaces, on the grid with halos [m2 s-3]
   real, allocatable, intent(out) :: BLD(:,:) !< The boundary layer depth [m]
   real, optional, intent(in) :: uvel(nz) !< The zonal velocity in each layer [m s-1]
+  real, optional, intent(in) :: h_in(nz) !< The layer thicknesses, if they are not uniform [m]
   ! Local variables
   type(wave_parameters_CS), pointer :: Waves => NULL() ! No waves
-  real, allocatable :: h3(:,:,:), u3(:,:,:), v3(:,:,:), us(:,:), bf3(:,:,:), bld_z(:,:)
+  real, allocatable :: h3(:,:,:)  ! Layer thicknesses [H ~> m]
+  real, allocatable :: u3(:,:,:), v3(:,:,:) ! Velocities [L T-1 ~> m s-1]
+  real, allocatable :: us(:,:)    ! The friction velocity [Z T-1 ~> m s-1]
+  real, allocatable :: bf3(:,:,:) ! The buoyancy flux [L2 T-3 ~> m2 s-3]
+  real, allocatable :: bld_z(:,:) ! The boundary layer depth [m]
   integer :: isd, ied, jsd, jed, k
 
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed
   allocate(h3(isd:ied,jsd:jed,nz), source=dz_m * fx%GV%m_to_H)
+  if (present(h_in)) then ; do k=1,nz ; h3(:,:,k) = h_in(k) * fx%GV%m_to_H ; enddo ; endif
   allocate(u3(fx%G%IsdB:fx%G%IedB,jsd:jed,nz), source=0.0)
   allocate(v3(isd:ied,fx%G%JsdB:fx%G%JedB,nz), source=0.0)
   if (present(uvel)) then ; do k=1,nz ; u3(:,:,k) = uvel(k) * fx%US%m_s_to_L_T ; enddo ; endif
@@ -375,7 +434,7 @@ end subroutine run_bld
 
 !> Run the diffusivity calculation on every column, after the boundary layer depth has been found, with initial
 !! diffusivities and a viscosity of the given values, and return the results in MKS units.
-subroutine run_calc(fx, CS, st, ustar, bf, res, K0, h_in)
+subroutine run_calc(fx, CS, st, ustar, bf, res, K0, h_in, K0_prof)
   type(test_fixture_type), intent(inout) :: fx !< The model setup
   type(KPP_CS), pointer                  :: CS !< The KPP control structure
   type(column_state), intent(inout)      :: st !< The thermodynamic state
@@ -384,6 +443,8 @@ subroutine run_calc(fx, CS, st, ustar, bf, res, K0, h_in)
   type(calc_result), intent(out) :: res !< The diffusivities and non-local transport in MKS units
   real, optional, intent(in) :: K0 !< The initial diffusivity and viscosity [m2 s-1]
   real, optional, intent(in) :: h_in(nz) !< The layer thicknesses, if they are not uniform [m]
+  real, optional, intent(in) :: K0_prof(nz+1) !< A profile of the initial diffusivity and viscosity at
+                                              !! interfaces, used instead of K0 [m2 s-1]
   ! Local variables
   type(wave_parameters_CS), pointer :: Waves => NULL() ! No waves
   real, allocatable :: h3(:,:,:), us(:,:), bf3(:,:,:), Kt(:,:,:), Ks(:,:,:), Kv(:,:,:), nt(:,:,:), ns(:,:,:)
@@ -398,6 +459,10 @@ subroutine run_calc(fx, CS, st, ustar, bf, res, K0, h_in)
   allocate(Kt(isd:ied,jsd:jed,nz+1), Ks(isd:ied,jsd:jed,nz+1), Kv(isd:ied,jsd:jed,nz+1), source=0.0)
   if (present(K0)) then
     Kt(:,:,:) = K0 * fx%GV%m2_s_to_HZ_T ; Ks(:,:,:) = Kt(:,:,:) ; Kv(:,:,:) = Kt(:,:,:)
+  endif
+  if (present(K0_prof)) then
+    do k=1,nz+1 ; Kt(:,:,k) = K0_prof(k) * fx%GV%m2_s_to_HZ_T ; enddo
+    Ks(:,:,:) = Kt(:,:,:) ; Kv(:,:,:) = Kt(:,:,:)
   endif
   allocate(nt(isd:ied,jsd:jed,nz+1), ns(isd:ied,jsd:jed,nz+1), source=0.0)
   call KPP_calculate(CS, fx%G, fx%GV, fx%US, h3, st%tv, us, bf3, Kt, Ks, Kv, nt, ns, Waves)
@@ -542,6 +607,8 @@ subroutine test_init_overrides(error)
   call check(error, trim(CS%interpType), "linear", more="interpolation of the bulk Richardson number")
   call check(error, trim(CS%interpType2), "linear", more="interpolation of the diffusivity at the base")
   call check(error, CS%computeEkman .and. CS%computeMoninObukhov, more="Ekman and Monin-Obukhov limits")
+  ! CS is read and stored, but nothing uses it: CVMix finds its own c_s, 24 sqrt(17), so test_cs_unused finds that
+  ! it does not change the results.
   call check_rel(error, CS%cs, 90.0, "velocity scale function parameter")
   call check_rel(error, CS%cs2, 5.0, "non-local term parameter")
   call check_rel(error, CS%deepOBLoffset * fx%US%Z_to_m, 3.0, "deep OBL offset [m]")
@@ -992,12 +1059,12 @@ subroutine test_profile_buoyancy(error)
   type(KPP_CS), pointer :: CS => NULL() ! The KPP control structure
   type(calc_result) :: res ! The diffusivities
   real, allocatable :: ustar(:,:), bf(:,:,:), BLD(:,:) ! ustar [m s-1], buoyancy flux [m2 s-3], depth [m]
-  real :: Bs(5), K_t(nz+1), K_v(nz+1), nlt(nz+1), us
+  real :: Bs(4), K_t(nz+1), K_v(nz+1), nlt(nz+1), us
   integer :: n, i, j
 
   us = 0.05
   ! Surface fluxes for which zeta = 0.1 h B kappa / ustar^3 (h = 29.8 m) is -0.095, -0.95, -2.9 and +0.95
-  Bs = [-1.0e-5, -1.0e-4, -3.0e-4, 1.0e-4, 0.0]
+  Bs = [-1.0e-5, -1.0e-4, -3.0e-4, 1.0e-4]
   do n=1,4
     call setup(fx, "kpp_buoy", [character(len=60) :: 'FIXED_OBLDEPTH = True', 'FIXED_OBLDEPTH_VALUE = 29.8'], &
                CS, st, 0.01)
@@ -1095,11 +1162,34 @@ subroutine test_nlt_shapes(error)
     call KPP_end(CS) ; call test_fixture_end(fx)
   enddo
 
+  ! CS2 is the coefficient of the CUBIC_LMD shape only: the CVMix shape uses the coefficient that CVMix computes
+  ! itself, C* kappa (kappa eps c_s)^(1/3), which is the default of CS2.
+  call setup(fx, "kpp_nlt_cs2_lmd", [character(len=60) :: 'FIXED_OBLDEPTH = True', 'FIXED_OBLDEPTH_VALUE = 29.8', &
+      'NLT_SHAPE = "CUBIC_LMD"', 'CS2 = 5.0'], CS, st, 0.01)
+  call uniform_forcing(fx, 0.05, -1.0e-5, ustar, bf)
+  call run_bld(fx, CS, st, ustar, bf, BLD)
+  call run_calc(fx, CS, st, ustar, bf, res)
+  expect(:) = 0.0
+  do k=2,nz
+    sig = min(1.0, dz_m * real(k-1) / 29.8)
+    expect(k) = 5.0 * sig * (1.0 - sig)**2
+  enddo
+  call check_profile(error, res%NLTt(i,j,:), expect, "CUBIC_LMD non-local shape with CS2 = 5", 1.0e-12)
+  call KPP_end(CS) ; call test_fixture_end(fx)
+
+  call setup(fx, "kpp_nlt_cs2_cvmix", [character(len=60) :: 'FIXED_OBLDEPTH = True', 'FIXED_OBLDEPTH_VALUE = 29.8', &
+      'CS2 = 5.0'], CS, st, 0.01)
+  call run_bld(fx, CS, st, ustar, bf, BLD)
+  call run_calc(fx, CS, st, ustar, bf, res)
+  expect(:) = expected_nlt(29.8, 0.05, -1.0e-5, .true.)
+  call check(error, maxval(expect) > 0.0, more="the expected CVMix non-local transport is nonzero")
+  call check_profile(error, res%NLTt(i,j,:), expect, "CVMix non-local shape does not use CS2 = 5", 1.0e-9)
+  call KPP_end(CS) ; call test_fixture_end(fx)
 end subroutine test_nlt_shapes
 
 !> With ParabolicNonLocal the non-local transport is (1-sigma)^2 with a unit coefficient and the diffusivity keeps the
-!! simple shape.  This test is last in the suite, because KPP_init keeps the unit coefficient (in a saved local
-!! variable) in later calls.
+!! simple shape.  This test is last in the program of the matching tests, because KPP_init keeps the unit coefficient
+!! and G'(1) = 0 (in saved local variables) in later calls (bug #133).
 subroutine test_nlt_parabolic(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -1151,6 +1241,54 @@ subroutine test_debug(error)
   call KPP_end(CS) ; call test_fixture_end(fx)
 end subroutine test_debug
 
+!> The CS parameter, which is documented as the parameter of the velocity scale function, is not used: CVMix
+!! computes its own c_s = 24 sqrt(17) from zeta_s, which sets the convective limit of the scalar velocity scale
+!! and the unresolved shear.  With cooling, so that the convective limit applies, the depth, the level of the
+!! base, the diffusivities and the non-local transport are the same for any value of CS (#183).
+subroutine test_cs_unused(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(column_state), target :: st ! The thermodynamic state
+  type(KPP_CS), pointer :: CS => NULL() ! The KPP control structure
+  type(calc_result) :: res, res_cs ! The diffusivities with the default CS and with another value
+  real, allocatable :: ustar(:,:), bf(:,:,:), BLD(:,:), BLD_cs(:,:) ! ustar [m s-1], buoyancy flux [m2 s-3],
+                                                                    ! depths [m]
+  real :: kobl ! The level of the base with the default CS [nondim]
+  character(len=12) :: cs_vals(2) ! The values of CS that are tried
+  integer :: i, j, n
+
+  cs_vals = [ character(len=12) :: '90.0', '1.0' ]
+  ! In a column that is more stratified than in other tests, cooling gives a depth of about 25.7 m, with
+  ! zeta = eps h B kappa / ustar^3 = -3.9 at the base, below the convective limit zeta_s = -1.
+  call setup(fx, "kpp_cs_default", [character(len=60) :: 'INTERP_TYPE = "linear"'], CS, st, 0.1)
+  i = fx%G%isc ; j = fx%G%jsc
+  call uniform_forcing(fx, 0.02, -3.0e-5, ustar, bf)
+  call run_bld(fx, CS, st, ustar, bf, BLD)
+  call run_calc(fx, CS, st, ustar, bf, res, K0=1.0e-5)
+  kobl = CS%kOBL(i,j)
+  call check_real(error, BLD(i,j), expected_bld(0.02, -3.0e-5, 0.1), thr=1.0e-6, rel=.true., &
+                  more="the depth with cooling against the emulation with c_s = 24 sqrt(17) [m]")
+  call check(error, -3.0e-5 * surf_ext * BLD(i,j) * kappa / 0.02**3 < -1.0, &
+             more="the convective limit of the scalar velocity scale applies at the base")
+  call KPP_end(CS) ; call test_fixture_end(fx)
+  do n=1,2
+    call setup(fx, "kpp_cs_"//to_string(n), ([character(len=60) :: 'INTERP_TYPE = "linear"', &
+        'CS = '//trim(cs_vals(n))]), CS, st, 0.1)
+    call check_rel(error, CS%cs, merge(90.0, 1.0, n == 1), "CS is read")
+    call run_bld(fx, CS, st, ustar, bf, BLD_cs)
+    call run_calc(fx, CS, st, ustar, bf, res_cs, K0=1.0e-5)
+    call check_real(error, BLD_cs(i,j), BLD(i,j), more="the depth with CS = "//trim(cs_vals(n))//" [m]", thr=0.0)
+    call check_real(error, CS%kOBL(i,j), kobl, more="the level of the base with CS = "//trim(cs_vals(n)), thr=0.0)
+    call check_real_array(error, res_cs%Kt(i,j,:), res%Kt(i,j,:), thr=0.0, &
+                          more="the heat diffusivity with CS = "//trim(cs_vals(n))//" [m2 s-1]")
+    call check_real_array(error, res_cs%Kv(i,j,:), res%Kv(i,j,:), thr=0.0, &
+                          more="the viscosity with CS = "//trim(cs_vals(n))//" [m2 s-1]")
+    call check_real_array(error, res_cs%NLTt(i,j,:), res%NLTt(i,j,:), thr=0.0, &
+                          more="the non-local transport with CS = "//trim(cs_vals(n))//" [nondim]")
+    call KPP_end(CS) ; call test_fixture_end(fx)
+  enddo
+end subroutine test_cs_unused
+
 !> The three shortwave methods choose the surface buoyancy flux, from the whole surface flux, the flux less what
 !! is absorbed below the boundary layer, or the flux less what is absorbed below the top layer.
 subroutine test_sw_methods(error)
@@ -1184,6 +1322,7 @@ end subroutine test_sw_methods
 
 !> With MatchBoth and a uniform interior diffusivity K0, the boundary layer diffusivity is continuous with the
 !! interior one, K = K0 at sigma = 1 with a vanishing slope, and so K = K0 wherever the diffusivity is replaced.
+!! MatchGradient keeps the simple shape, with the non-local coefficient of Large et al. (1994).
 subroutine test_matching(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -1191,7 +1330,11 @@ subroutine test_matching(error)
   type(KPP_CS), pointer :: CS => NULL() ! The KPP control structure
   type(calc_result) :: res ! The diffusivities
   real, allocatable :: ustar(:,:), bf(:,:,:), BLD(:,:) ! ustar [m s-1], buoyancy flux [m2 s-3], depth [m]
-  real :: K0, G1, w, sig, K_e(nz+1)
+  real :: K0   ! The interior diffusivity [m2 s-1]
+  real :: G1   ! The shape function at sigma = 1 [nondim]
+  real :: w    ! The velocity scale [m s-1]
+  real :: sig  ! The fractional depth in the boundary layer [nondim]
+  real :: K_e(nz+1) ! The expected diffusivity [m2 s-1]
   integer :: i, j, kw
 
   K0 = 2.0e-3
@@ -1217,7 +1360,7 @@ subroutine test_matching(error)
   call KPP_end(CS) ; call test_fixture_end(fx)
 
   ! MatchGradient uses the simple shape with the CVMix cubic shape for the non-local term: the same K as with no
-  ! matching
+  ! matching, as MOM6 passes no interior diffusivity to CVMix unless it is MatchBoth
   call setup(fx, "kpp_matchgrad", [character(len=60) :: 'FIXED_OBLDEPTH = True', 'FIXED_OBLDEPTH_VALUE = 30.0', &
       'ENHANCE_DIFFUSION = False', 'MATCH_TECHNIQUE = "MatchGradient"'], CS, st, 0.01)
   call run_bld(fx, CS, st, ustar, bf, BLD)
@@ -1226,7 +1369,147 @@ subroutine test_matching(error)
                   thr=1.0e-9 * res%Kt(i,j,3))
   call check(error, res%Kt(i,j,3) > 0.0, more="MatchGradient has diffusivity inside the boundary layer")
   call KPP_end(CS) ; call test_fixture_end(fx)
+
+  call check_match_nlt(error, "kpp_matchgrad_nlt")
 end subroutine test_matching
+
+!> Initialize KPP with MatchGradient and a fixed boundary layer depth of 29.8 m, and check that the non-local
+!! transport under cooling is that of Large et al. (1994), Cs sigma (1-sigma)^2, with the coefficient
+!! Cs = C* kappa (kappa eps c_s)^(1/3), as MOM6 passes no interior diffusivity to CVMix unless it is MatchBoth, so
+!! that the shape is the simple one.  The check gives the correct results, which differ from those if KPP_init kept
+!! the unit coefficient of an earlier call with ParabolicNonLocal (bug #133).
+subroutine check_match_nlt(error, name, more)
+  type(error_type), allocatable, intent(inout) :: error !< Accumulated failures for the test
+  character(len=*),           intent(in) :: name  !< The name of the fixture
+  character(len=*), optional, intent(in) :: more  !< Extra context added to the failure messages
+  ! Local variables
+  type(test_fixture_type) :: fx ! The model setup
+  type(column_state), target :: st ! The thermodynamic state
+  type(KPP_CS), pointer :: CS => NULL() ! The KPP control structure
+  type(calc_result) :: res ! The diffusivities
+  real, allocatable :: ustar(:,:), bf(:,:,:), BLD(:,:) ! ustar [m s-1], buoyancy flux [m2 s-3], depth [m]
+  real :: nlt(nz+1) ! The expected non-local transport [nondim]
+  character(len=80) :: ctx ! The context of the failure messages
+  integer :: i, j
+
+  ctx = "" ; if (present(more)) ctx = ", "//trim(more)
+  call setup(fx, name, [character(len=60) :: 'FIXED_OBLDEPTH = True', 'FIXED_OBLDEPTH_VALUE = 29.8', &
+      'MATCH_TECHNIQUE = "MatchGradient"'], CS, st, 0.01)
+  i = fx%G%isc ; j = fx%G%jsc
+  call uniform_forcing(fx, 0.05, -1.0e-5, ustar, bf)
+  call run_bld(fx, CS, st, ustar, bf, BLD)
+  call run_calc(fx, CS, st, ustar, bf, res)
+  nlt = expected_nlt(29.8, 0.05, -1.0e-5, .true.)
+  call check(error, maxval(nlt) > 0.5, more="the expected non-local transport has the coefficient of LMD94")
+  call check_profile(error, res%NLTt(i,j,:), nlt, "MatchGradient heat non-local transport"//trim(ctx), 1.0e-9)
+  call check_profile(error, res%NLTs(i,j,:), nlt, "MatchGradient salt non-local transport"//trim(ctx), 1.0e-9)
+  call check_profile(error, res%Kt(i,j,:), expected_K(29.8, 0.05, -1.0e-5, .false., .true.), &
+                     "MatchGradient heat diffusivity"//trim(ctx), 1.0e-9)
+  call KPP_end(CS) ; call test_fixture_end(fx)
+end subroutine check_match_nlt
+
+!> With MatchBoth and an interior diffusivity that decreases with depth, the boundary layer diffusivity matches
+!! both the value and the gradient of the interior diffusivity at the base, with neutral and with stable forcing.
+subroutine test_matching_gradient(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call check_match_gradient(error, "kpp_matchgrad_neutral", 0.0, "neutral forcing")
+  call check_match_gradient(error, "kpp_matchgrad_stable", 1.0e-8, "stable forcing")
+end subroutine test_matching_gradient
+
+!> Initialize KPP with MatchBoth and a fixed boundary layer depth of 30 m, and check the diffusivity and viscosity
+!! with an interior diffusivity K0 (1 - d / 50 m) at the depth d, which CVMix matches at the base.  The checks give
+!! the correct results, which differ from those if KPP_init kept the settings of an earlier call (bug #133).
+subroutine check_match_gradient(error, name, B, label, more)
+  type(error_type), allocatable, intent(inout) :: error !< Accumulated failures for the test
+  character(len=*),           intent(in) :: name  !< The name of the fixture
+  real,                       intent(in) :: B     !< The surface buoyancy flux [m2 s-3]
+  character(len=*),           intent(in) :: label !< A description of the case for the failure messages
+  character(len=*), optional, intent(in) :: more  !< Extra context added to the failure messages
+  ! Local variables
+  type(test_fixture_type) :: fx ! The model setup
+  type(column_state), target :: st ! The thermodynamic state
+  type(KPP_CS), pointer :: CS => NULL() ! The KPP control structure
+  type(calc_result) :: res ! The diffusivities
+  real, allocatable :: ustar(:,:), bf(:,:,:), BLD(:,:) ! ustar [m s-1], buoyancy flux [m2 s-3], depth [m]
+  real, parameter :: us = 0.01 ! The friction velocity [m s-1]
+  real, parameter :: K0 = 1.0e-2 ! The interior diffusivity at the surface [m2 s-1]
+  real, parameter :: L_K = 50.0 ! The depth over which the interior diffusivity would vanish [m]
+  real, parameter :: OBL = 30.0 ! The boundary layer depth [m]
+  real :: zi(nz+1)     ! The depths of the interfaces [m]
+  real :: K_in(nz+1)   ! The interior diffusivity at interfaces [m2 s-1]
+  real :: K_e(nz+1, 2) ! The expected heat diffusivity and viscosity [m2 s-1]
+  real :: K_flat(nz+1) ! The expected heat diffusivity with G'(1) = 0 [m2 s-1]
+  real :: K_obl  ! The interior diffusivity at the base [m2 s-1]
+  real :: dKdz   ! The gradient of the interior diffusivity, positive if it increases upward [m s-1]
+  real :: w_obl  ! The velocity scale at the base [m s-1]
+  real :: G1     ! The shape function at sigma = 1 [nondim]
+  real :: dG1    ! The gradient of the shape function at sigma = 1 [nondim]
+  real :: sig    ! The fractional depth in the boundary layer [nondim]
+  character(len=120) :: ctx ! The context of the failure messages
+  integer :: i, j, k, m
+
+  ctx = label ; if (present(more)) ctx = trim(label)//" "//trim(more)
+  zi = uniform_interfaces()
+  do k=1,nz+1 ; K_in(k) = K0 * (1.0 - zi(k) / L_K) ; enddo
+  call setup(fx, name, [character(len=60) :: 'FIXED_OBLDEPTH = True', 'FIXED_OBLDEPTH_VALUE = 30.0', &
+      'ENHANCE_DIFFUSION = False', 'MATCH_TECHNIQUE = "MatchBoth"', 'KPP_IS_ADDITIVE = False'], CS, st, 0.01)
+  i = fx%G%isc ; j = fx%G%jsc
+  call uniform_forcing(fx, us, B, ustar, bf)
+  call run_bld(fx, CS, st, ustar, bf, BLD)
+  call run_calc(fx, CS, st, ustar, bf, res, K0_prof=K_in)
+
+  ! The base at 30 m is the top of layer 4, and CVMix interpolates the interior diffusivity linearly, so its value
+  ! and its gradient at the base are those of the profile.  G(1) = K(h) / (h w) and G'(1) = -(dK/dz) / w, with z
+  ! upward, plus 5 B K(h) / ustar^4 for stable forcing, and no more than 0.  The shape function is then
+  ! G = sigma + (3 G(1) - 2 - G'(1)) sigma^2 + (1 + G'(1) - 2 G(1)) sigma^3.
+  K_obl = K0 * (1.0 - OBL / L_K)
+  dKdz = K0 / L_K
+  do m=1,2
+    w_obl = wscale(us, B, 1.0, OBL, m == 2)
+    G1 = K_obl / (OBL * w_obl)
+    dG1 = -dKdz / w_obl
+    if (B > 0.0) dG1 = dG1 + 5.0 * B * K_obl / us**4
+    dG1 = min(dG1, 0.0)
+    K_e(:,m) = K_in(:)
+    do k=2,4
+      sig = zi(k) / OBL
+      K_e(k,m) = OBL * wscale(us, B, sig, OBL, m == 2) * &
+                 ((sig + (3.0*G1 - 2.0 - dG1) * sig**2) + (1.0 + dG1 - 2.0*G1) * sig**3)
+      if (m == 1) K_flat(k) = OBL * wscale(us, B, sig, OBL, .false.) * &
+                              ((sig + (3.0*G1 - 2.0) * sig**2) + (1.0 - 2.0*G1) * sig**3)
+    enddo
+    if (m == 1) then ; K_flat(1) = K_in(1) ; K_flat(5:) = K_in(5:) ; endif
+    call check(error, dG1 < -1.0e-3, more="the expected G'(1) is negative, "//trim(ctx))
+  enddo
+  call check(error, maxval(abs(K_e(:,1) - K_flat(:))) > 1.0e-3 * maxval(abs(K_e(:,1))), &
+             more="the expected diffusivity differs from that with G'(1) = 0, "//trim(ctx))
+  call check_real(error, res%Kt(i,j,4), K_obl, more="diffusivity at the base equals the interior value, "//trim(ctx), &
+                  thr=1.0e-9, rel=.true.)
+  call check_profile(error, res%Kt(i,j,:), K_e(:,1), "gradient matched heat diffusivity, "//trim(ctx), 1.0e-9)
+  call check_profile(error, res%Ks(i,j,:), K_e(:,1), "gradient matched salt diffusivity, "//trim(ctx), 1.0e-9)
+  call check_profile(error, res%Kv(i,j,:), K_e(:,2), "gradient matched viscosity, "//trim(ctx), 1.0e-9)
+  call KPP_end(CS) ; call test_fixture_end(fx)
+end subroutine check_match_gradient
+
+!> KPP_init sets the non-local coefficient and whether G'(1) is forced to zero from MATCH_TECHNIQUE on every call,
+!! so MatchGradient after ParabolicNonLocal has the coefficient of Large et al. (1994), and MatchBoth matches the
+!! gradient of the interior diffusivity.  This fails until bug #133 is fixed, as KPP_init keeps both settings (in
+!! saved local variables) from the earlier call.  The test is after all the tests that use these settings, as it
+!! leaves them behind, and before the test of the Langmuir options, which KPP_init also keeps (bug #133), and which
+!! would otherwise change the results of this test.
+subroutine test_match_after_init(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(column_state), target :: st ! The thermodynamic state
+  type(KPP_CS), pointer :: CS => NULL() ! The KPP control structure
+
+  call setup(fx, "kpp_match_first", [character(len=60) :: 'MATCH_TECHNIQUE = "ParabolicNonLocal"'], CS, st, 0.01)
+  call KPP_end(CS) ; call test_fixture_end(fx)
+  call check_match_nlt(error, "kpp_match_second_nlt", more="after a ParabolicNonLocal init (bug #133)")
+  call check_match_gradient(error, "kpp_match_second", 0.0, "neutral forcing", &
+                            more="after a ParabolicNonLocal init (bug #133)")
+end subroutine test_match_after_init
 
 !> KPP_IS_ADDITIVE adds the KPP diffusivity to that of the input, and otherwise replaces it where KPP has
 !! a diffusivity.  Zeroing the KPP diffusivity leaves the input, and in passive mode the output is unchanged.
@@ -1342,6 +1625,7 @@ subroutine test_nlt_tracer(error)
   call check_real(error, (scalar(i,j,1) - s0(i,j,1)) * fx%US%C_to_degC, 1.0e-5 * dt_s * 0.5 / dz_m, &
                   more="top layer change with transport falling from 1 to 0.5 [degC]", &
                       thr=1.0e-9 * 1.0e-5 * dt_s / dz_m)
+  deallocate(tr)
   call KPP_end(CS) ; call test_fixture_end(fx)
 end subroutine test_nlt_tracer
 
@@ -1371,8 +1655,8 @@ subroutine test_nlt_options(error)
   call check_real(error, (b(i,j,1) - 7.0) * 4.0, a(i,j,1) - 7.0, more="a flux scale of 1/4 scales the change", &
                   thr=1.0e-12 * abs(a(i,j,1) - 7.0))
   call check_real(error, c(i,j,2), 7.0, more="a zero flux scale gives no change", thr=1.0e-30)
-  ! Layer 1 loses (0.9 - 0.6) and layer 4 gains (0 - 0.3 -> -0.3 is the drop): the change is (NLT(k) - NLT(k+1)) F dt
-  ! / h
+  ! The change is (NLT(k) - NLT(k+1)) F dt / h, so with NLT = 0.9, 0.6, 0.3, 0, 0 and 0 at the interfaces, layers 1 to
+  ! 3 each gain 0.3 F dt / h, and layers 4 and 5 do not change.
   call check_real(error, a(i,j,1) - 7.0, (nlt(i,j,1) - nlt(i,j,2)) * 2.0 / (dz_m * fx%GV%m_to_H), &
                   more="the change in layer 1", thr=1.0e-9)
   call KPP_end(CS) ; call test_fixture_end(fx)
@@ -1382,6 +1666,7 @@ subroutine test_nlt_options(error)
   a(:,:,:) = 7.0
   call KPP_NonLocalTransport(CS, fx%G, fx%GV, h3, nlt, flux, 2.0, fx%diag, tr, a)
   call check_real_array(error, [maxval(abs(a - 7.0))], [0.0], more="the transport is not applied", thr=1.0e-30)
+  deallocate(tr)
   call KPP_end(CS) ; call test_fixture_end(fx)
 end subroutine test_nlt_options
 
@@ -1503,7 +1788,9 @@ subroutine test_uniform_and_land(error)
 end subroutine test_uniform_and_land
 
 !> A layer of zero thickness has its thickness inflated by the work-around, which takes the extra thickness from
-!! the layer below so the column depth is unchanged.  The diffusivity stays finite and non-negative either way.
+!! the layer below so the column depth is unchanged.  The level of the base is found on the same column as the
+!! diffusivity, as in the model, and the diffusivity is that of the simple shape on the column that the work-around
+!! gives, so it stays finite and non-negative either way.
 subroutine test_vanished_layer(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -1514,16 +1801,34 @@ subroutine test_vanished_layer(error)
   type(calc_result) :: res2 ! The diffusivities of the case with the work-around
   real :: hcol(nz), hcol2(nz) ! The layer thicknesses of the column with a vanished layer, and of the column that the
                              ! work-around is equivalent to [m]
-  integer :: i, j, n
+  real :: zi(nz+1, 2) ! The depths of the interfaces of the column without and with the work-around [m]
+  real :: kobl_e(2) ! The expected levels of the base without and with the work-around [nondim]
+  real :: K_t(nz+1), K_v(nz+1) ! The expected diffusivity and viscosity [m2 s-1]
+  integer :: i, j, k, n
 
   hcol = [10.0, 10.0, 0.0, 10.0, 10.0]
+  hcol2 = [10.0, 10.0, 0.5, 9.5, 10.0]
+  ! The interfaces are at 0, 10, 20, 20, 30 and 40 m without the work-around, so the base at 25 m is at the center
+  ! of layer 4, which is at the level 4.75, and at 0, 10, 20, 20.5, 30 and 40 m with it, so the base is above the
+  ! center of layer 4, at 25.25 m, which is at the level 4.25.
+  zi(1,:) = 0.0
+  do k=1,nz ; zi(k+1,1) = zi(k,1) + hcol(k) ; zi(k+1,2) = zi(k,2) + hcol2(k) ; enddo
+  kobl_e = [4.75, 4.25]
   do n=1,2
     call setup(fx, "kpp_vanish"//to_string(n), ([character(len=60) :: 'FIXED_OBLDEPTH = True', &
         'FIXED_OBLDEPTH_VALUE = 25.0', 'CVMix_ZERO_H_WORK_AROUND = '//merge('0.5', '0.0', n == 2)]), CS, st, 0.01)
     i = fx%G%isc ; j = fx%G%jsc
     call uniform_forcing(fx, 0.05, -1.0e-5, ustar, bf)
-    call run_bld(fx, CS, st, ustar, bf, BLD)
+    call run_bld(fx, CS, st, ustar, bf, BLD, h_in=hcol)
+    call check_rel(error, CS%kOBL(i,j), kobl_e(n), "the level of the base on the column, case "//to_string(n))
+    call check_rel(error, CS%kOBL(i,j), expected_kobl_col(zi(:,n), 25.0), &
+                   "the level of the base from the emulation, case "//to_string(n))
     call run_calc(fx, CS, st, ustar, bf, res, h_in=hcol)
+    K_t = expected_K_col(zi(:,n), 25.0, 0.05, -1.0e-5, .false., .true.)
+    K_v = expected_K_col(zi(:,n), 25.0, 0.05, -1.0e-5, .true., .true.)
+    call check_profile(error, res%Kt(i,j,:), K_t, "heat diffusivity with a vanished layer, case "//to_string(n), &
+                       1.0e-9)
+    call check_profile(error, res%Kv(i,j,:), K_v, "viscosity with a vanished layer, case "//to_string(n), 1.0e-9)
     call check(error, all(res%Kt(i,j,:) >= 0.0) .and. all(res%Kt(i,j,:) < 1.0), &
                more="finite non-negative diffusivity with a vanished layer, case "//to_string(n))
     call check(error, all(res%Kv(i,j,:) >= 0.0) .and. all(res%Kv(i,j,:) < 1.0), &
@@ -1535,11 +1840,11 @@ subroutine test_vanished_layer(error)
 
   ! With a work-around of 0.5 m, the vanished layer is inflated to 0.5 m and the extra is taken from the layer below,
   ! so the result is that of the column with the layers 10, 10, 0.5, 9.5 and 10 m, with no work-around.
-  hcol2 = [10.0, 10.0, 0.5, 9.5, 10.0]
   call setup(fx, "kpp_vanish_ref", [character(len=60) :: 'FIXED_OBLDEPTH = True', &
       'FIXED_OBLDEPTH_VALUE = 25.0'], CS, st, 0.01)
   call uniform_forcing(fx, 0.05, -1.0e-5, ustar, bf)
-  call run_bld(fx, CS, st, ustar, bf, BLD)
+  call run_bld(fx, CS, st, ustar, bf, BLD, h_in=hcol2)
+  call check_rel(error, CS%kOBL(i,j), kobl_e(2), "the level of the base on the inflated column")
   call run_calc(fx, CS, st, ustar, bf, res, h_in=hcol2)
   call check_real_array(error, res2%Kt(i,j,:), res%Kt(i,j,:), thr=1.0e-12 * maxval(abs(res%Kt(i,j,:))), &
                         more="the work-around gives the heat diffusivity of the inflated column [m2 s-1]")
@@ -1583,7 +1888,9 @@ subroutine test_diagnostics(error)
   type(calc_result) :: res ! The diffusivities
   type(tracer_type), pointer :: tr => NULL() ! A tracer with diagnostics
   real, allocatable :: ustar(:,:), bf(:,:,:), BLD(:,:), h3(:,:,:), nlt(:,:,:), flux(:,:), scalar(:,:,:)
-  real :: N2_expect, drho_expect
+  real :: N2_expect   ! The expected buoyancy frequency squared [s-2]
+  real :: drho_expect ! The expected density difference [kg m-3]
+  real :: Ri_e(nz)    ! The expected bulk Richardson number of CVMix [nondim]
   integer :: i, j, k, isd, ied, jsd, jed
 
   call setup(fx, "kpp_diags", [character(len=60) :: 'N_SMOOTH = 1', 'INTERP_TYPE = "linear"'], CS, st, 0.01)
@@ -1640,17 +1947,29 @@ subroutine test_diagnostics(error)
                more="the scalar velocity scale is finite and positive, layer "//to_string(k))
   enddo
   ! Inside the boundary layer (layers 1 to 4), the velocity scale of the scalar is that of a uniform friction velocity
-  ! and buoyancy flux, the unresolved shear Vt2 is proportional to the depth of the middle of the layer (1, 3, 5
-  ! and 7 times the value of the top layer, for layers of 10 m), and the density difference from the surface is also
-  ! proportional to depth, so the bulk Richardson number is uniform.
+  ! and buoyancy flux, and the unresolved shear Vt2 is proportional to the depth of the middle of the layer (1, 3, 5
+  ! and 7 times the value of the top layer, for layers of 10 m).
   do k=2,4
     call check_real(error, CS%Ws(i,j,k), CS%Ws(i,j,1), rel=.true., thr=1.0e-9, &
                     more="the scalar velocity scale is uniform in the boundary layer, layer "//to_string(k))
     call check_real(error, CS%Vt2(i,j,k), real(2*k-1) * CS%Vt2(i,j,1), rel=.true., thr=1.0e-9, &
                     more="unresolved shear is proportional to depth in the boundary layer, layer "//to_string(k))
-    call check_real(error, CS%BulkRi(i,j,k), CS%BulkRi(i,j,1), rel=.true., thr=1.0e-9, &
-                    more="the bulk Richardson number is uniform in the boundary layer, layer "//to_string(k))
   enddo
+  ! The diagnosed bulk Richardson number should be that of CVMix, which finds the depth, with the posted density
+  ! difference, resolved shear and unresolved shear: Ri_b(k) = (1 - eps/2) d(k) (g/rho0) dRho(k) / (dU2(k) + Vt2(k)),
+  ! which grows as k-1 here, as dRho does while d(k) cancels with Vt2.  This fails until bug #182 is fixed:
+  ! KPP_compute_BLD uses the buoyancy difference of the layer that holds the base, deltaBuoy(kbl), in every layer,
+  ! and leaves out the factor 1 - eps/2, so that the diagnostic is uniform in the boundary layer.
+  do k=1,nz
+    Ri_e(k) = (1.0 - 0.5*surf_ext) * (dz_m * (real(k) - 0.5)) * (g_mks / Rho0_mks) * &
+              (CS%dRho(i,j,k) * fx%US%R_to_kg_m3) / &
+              ((CS%Uz2(i,j,k) * fx%US%L_T_to_m_s**2) + (CS%Vt2(i,j,k) * (fx%US%Z_to_m * fx%US%s_to_T)**2))
+  enddo
+  call check_real(error, Ri_e(1), 0.0, more="the expected bulk Richardson number vanishes in the top layer", thr=0.0)
+  call check_real(error, Ri_e(3), 2.0 * Ri_e(2), rel=.true., thr=1.0e-9, &
+                  more="the expected bulk Richardson number grows as k-1")
+  call check_profile(error, CS%BulkRi(i,j,:), Ri_e, &
+                     "the diagnosed bulk Richardson number is that of CVMix (bug #182)", 1.0e-9)
 
   ! Tracer diagnostics are posted with the non-local transport
   allocate(tr)
@@ -1671,6 +1990,7 @@ subroutine test_diagnostics(error)
   call check_real(error, (scalar(i,j,1) - 35.0 * fx%US%ppt_to_S) * fx%US%S_to_ppt, &
                   (res%NLTs(i,j,1) - res%NLTs(i,j,2)) / dz_m * 2.0e-5 * dt_s, &
                   more="top layer change with the tracer diagnostics [ppt]", thr=1.0e-9 * 2.0e-5 * dt_s)
+  deallocate(tr)
   call KPP_end(CS) ; call test_fixture_end(fx)
 end subroutine test_diagnostics
 
