@@ -66,6 +66,7 @@ subroutine collect_tests(tests)
     new_unittest("bulk mixed layer", test_bulk_mixed_layer), &
     new_unittest("bulk mixed layer, layers lighter than the mixed layer", test_bulk_light_layers), &
     new_unittest("bulk mixed layer, interfaces rising", test_bulk_rising), &
+    new_unittest("bulk mixed layer, water rising into the mixed layer", test_bulk_into_mixed_layer), &
     new_unittest("second initialization warns and keeps the sponge", test_reinit), &
     new_unittest("zonal-mean sponge, tracers", test_i_mean_tracers), &
     new_unittest("zonal-mean sponge, interfaces", test_i_mean_interfaces), &
@@ -364,9 +365,11 @@ end subroutine test_specific_volume
 
 !> Check the sponge with a bulk mixed layer of two layers and a buffer layer, with the interfaces at their
 !! reference heights and a reference density of the mixed layer that is higher than its value.  The mixed layer
-!! density relaxes to (R + damp Rref) / (1 + damp).  The layers below the buffer layer are lighter than the
-!! mixed layer is not, so they relax like the layers of the other tests, and the three layers at the top are
-!! damped first toward their own reference values and then toward that of the second layer.
+!! density relaxes to (R + damp Rref) / (1 + damp).  The layers below the buffer layer are denser than the mixed
+!! layer, so they relax like the layers of the other tests.  The sponge moves no water, so the three layers at the
+!! top should also be damped once toward their own reference values, as (x + damp R) / (1 + damp), which keeps a
+!! column at its reference profile unchanged.  apply_sponge damps them a second time, toward the reference value of
+!! the second layer (#223).
 subroutine test_bulk_mixed_layer(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -377,8 +380,8 @@ subroutine test_bulk_mixed_layer(error)
   integer :: i ! Loop index
   integer :: j ! Loop index
   integer :: k ! Loop index
-  integer :: nbad ! The number of mismatches
-  real :: x1 ! The tracer after the first relaxation [conc]
+  integer :: nbad ! The number of mismatches in the interior layers
+  integer :: nbad_ml ! The number of mismatches in the mixed and buffer layers
   real :: expect ! The expected value [various]
 
   call test_fixture_init(fx, "sponge_bulk", [character(len=60) :: 'SPONGE = True'])
@@ -392,21 +395,21 @@ subroutine test_bulk_mixed_layer(error)
   call apply_sponge(st%h, tv, dt_s*fx%US%s_to_T, fx%G, fx%GV, fx%US, st%ea, st%eb, st%CS, Rcv_ml=st%Rcv_ml)
   fx%GV%nkml = nkml_save ; fx%GV%nk_rho_varies = nkrho_save
 
-  nbad = 0
+  nbad = 0 ; nbad_ml = 0
   do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc+1,fx%G%isc+2
     call check_real(error, st%Rcv_ml(i,j)/fx%GV%Rho0, (0.5 + 0.5*1.5)/1.5, thr=tol, &
                     more="the mixed layer density relaxes to its reference")
     do k=1,5
       expect = (10.0*real(k) + 0.5*(3.0*real(k) + 1.0)) / 1.5
-      if (k <= 3) then
-        x1 = expect
-        expect = (x1 + 0.5*(3.0*2.0 + 1.0)) / 1.5
+      if (abs(st%f1(i,j,k) - expect) > tol*abs(expect)) then
+        if (k <= 3) then ; nbad_ml = nbad_ml + 1 ; else ; nbad = nbad + 1 ; endif
       endif
-      if (abs(st%f1(i,j,k) - expect) > tol*abs(expect)) nbad = nbad + 1
       if (st%h(i,j,k) /= 100.0*fx%US%m_to_Z*fx%GV%Z_to_H) nbad = nbad + 1
     enddo
   enddo ; enddo
-  call check(error, nbad, 0, more="tracers in the buffer layers relax toward their reference and that of layer 2")
+  call check(error, nbad, 0, more="tracers in the interior layers relax toward their reference")
+  call check(error, nbad_ml, 0, more="tracers in the mixed and buffer layers relax once toward their reference "// &
+             "(#223)")
   call check_real(error, st%Rcv_ml(fx%G%isc, fx%G%jsc), 0.5*fx%GV%Rho0, thr=0.0, more="density outside the sponge")
   call sponge_end(st%CS)
   call test_fixture_end(fx)
@@ -494,6 +497,52 @@ subroutine test_bulk_rising(error)
   call sponge_end(st%CS)
   call test_fixture_end(fx)
 end subroutine test_bulk_rising
+
+!> Check a column in which the interface above layer 4 is 20 m above its reference, with the mixed layer lighter
+!! than the layers below it.  With damp = 0.5, w = 10 m of water moves up out of layer 4 (which becomes 90 m thick)
+!! and through the buffer layer 3 into the mixed layer, layer 2, which becomes 110 m thick, and layers 2 and 3 have
+!! an entrainment from below of 10 m.  The water enters layer 2 at its reference value R, so the anomaly x - R of
+!! its tracers from R is diluted by h / (h + w) = 100 / 110 relative to that of the same column with the interfaces
+!! at rest.  The damping of the tracers of the mixed layer in apply_sponge, before and after the mixing, moves both
+!! anomalies by the same factors.  apply_sponge adds w to the thickness before it mixes, counting w twice, so it
+!! dilutes the anomaly by (h + w) / (h + 2 w) = 110 / 120 instead (#222).
+subroutine test_bulk_into_mixed_layer(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(sponge_state), target :: st, rest
+  real :: mH ! The conversion from m to H [H m-1]
+  real :: ratio(2) ! The ratio of the tracer anomalies of layer 2 with and without the rising water [nondim]
+  integer :: i ! Loop index
+  integer :: j ! Loop index
+  integer :: k ! Loop index
+
+  call test_fixture_init(fx, "sponge_bulk_rest", [character(len=60) :: 'SPONGE = True'])
+  call apply_bulk(fx, rest, [0.0, -100.0, -200.0, -300.0, -400.0, -500.0], 0.5, 0.5)
+  call sponge_end(rest%CS)
+  call test_fixture_end(fx)
+  call test_fixture_init(fx, "sponge_bulk_into_ml", [character(len=60) :: 'SPONGE = True'])
+  call apply_bulk(fx, st, [0.0, -100.0, -200.0, -320.0, -400.0, -500.0], 0.5, 0.5)
+  mH = fx%US%m_to_Z * fx%GV%Z_to_H
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc+1,fx%G%isc+2
+    call check_real(error, st%h(i,j,4), 90.0*mH, thr=1.0e-12*100.0*mH, more="layer 4 loses w")
+    call check_real(error, st%h(i,j,2), 110.0*mH, thr=1.0e-12*100.0*mH, more="the mixed layer gains w")
+    call check_real(error, st%h(i,j,3), 100.0*mH, thr=1.0e-12*100.0*mH, more="the buffer layer is not changed")
+    call check_real(error, sum(st%h(i,j,:)), 500.0*mH, thr=1.0e-12*500.0*mH, more="the column is conserved")
+    do k=2,3
+      call check_real(error, st%eb(i,j,k), 10.0*mH, thr=1.0e-12*100.0*mH, &
+                      more="the water passes up through layer "//digit(k))
+    enddo
+    call check_real(error, maxval(st%ea(i,j,:)), 0.0, thr=0.0, more="no layer entrains from above")
+    ! The reference values of layer 2 are 7 for the first tracer and -2 for the second.
+    ratio(1) = (st%f1(i,j,2) - 7.0) / (rest%f1(i,j,2) - 7.0)
+    ratio(2) = (st%f2(i,j,2) + 2.0) / (rest%f2(i,j,2) + 2.0)
+    call check_real_array(error, ratio, [100.0/110.0, 100.0/110.0], thr=1.0e-12, &
+                          more="the water entering the mixed layer at the reference value dilutes the tracer "// &
+                          "anomaly by h / (h + w) (#222)")
+  enddo ; enddo
+  call sponge_end(st%CS)
+  call test_fixture_end(fx)
+end subroutine test_bulk_into_mixed_layer
 
 !> Check that initializing a sponge that exists leaves it as it was
 subroutine test_reinit(error)

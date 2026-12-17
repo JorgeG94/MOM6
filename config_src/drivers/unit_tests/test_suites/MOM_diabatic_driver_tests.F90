@@ -50,6 +50,7 @@ implicit none ; private
 public :: collect_tests, collect_diag_tests, collect_diag_legacy_tests, collect_diag_chksum_tests
 ! These are shared with the tests of the layered mode.
 public :: dia_case, begin, finish, step, col_heat, col_salt, col_depth, rho0_mks, dt_s, Cp_mks
+public :: init_tracers, pseudo_salt, implicit_diffusion
 
 real, parameter :: dt_s = 900.0     !< The time step used for the tests [s]
 real, parameter :: dz_m = 100.0     !< The thickness of each layer [m]
@@ -197,7 +198,8 @@ end function with_defaults
 
 !> Set up the parameters, the control structure and the arrays of the state for a test, with a uniform salinity
 !! of 35 ppt, no velocity and a stable temperature profile.
-subroutine begin(fx, c, name, params, ALE, lamult, sponge, nkml, nkbl, layer_sponge, ml_dens, tracers, oda_dT, oda_dS)
+subroutine begin(fx, c, name, params, ALE, lamult, sponge, nkml, nkbl, layer_sponge, ml_dens, tracers, oda_dT, oda_dS, &
+                 sponge_eta)
   type(test_fixture_type), target, intent(inout) :: fx !< The model setup, which gets the parameters of the test
   type(dia_case), target,  intent(inout) :: c      !< The state and structures of the test
   character(len=*),        intent(in)    :: name   !< The name of the test
@@ -220,6 +222,9 @@ subroutine begin(fx, c, name, params, ALE, lamult, sponge, nkml, nkbl, layer_spo
                                                    !! data assimilation with these temperature increments of the
                                                    !! layers, on a grid of the same layers [degC]
   real,          optional, intent(in)    :: oda_dS(:) !< The salinity increments of the layers [ppt]
+  real,          optional, intent(in)    :: sponge_eta(:) !< If present with layer_sponge, the target interface
+                                                   !! heights of the layered sponge, which is stretched to the depth
+                                                   !! of the column, instead of 0, -100 m, -200 m and so on [m]
   real, allocatable :: inc(:,:,:)   ! The increments of the incremental update [C ~> degC] or [S ~> ppt]
   real, allocatable :: data_h(:,:,:) ! The layer thicknesses of the increments [H ~> m or kg m-2]
   integer :: isd, ied, jsd, jed, nz, k
@@ -248,6 +253,9 @@ subroutine begin(fx, c, name, params, ALE, lamult, sponge, nkml, nkbl, layer_spo
     allocate(c%sp_T(isd:ied,jsd:jed,nz), source=10.0 * fx%US%degC_to_C)
     allocate(c%sp_eta(isd:ied,jsd:jed,nz+1))
     do k=1,nz+1 ; c%sp_eta(:,:,k) = -(dz_m * real(k-1)) * fx%US%m_to_Z ; enddo
+    if (present(sponge_eta)) then
+      do k=1,nz+1 ; c%sp_eta(:,:,k) = sponge_eta(k) * fx%US%m_to_Z ; enddo
+    endif
     call initialize_sponge(c%sp_rate, c%sp_eta, fx%G, fx%PF, c%sponge, fx%GV)
     call set_up_sponge_field(c%sp_T, c%T, fx%G, fx%GV, nz, c%sponge)
     if (present(ml_dens)) then
