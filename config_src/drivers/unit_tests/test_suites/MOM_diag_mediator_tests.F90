@@ -9,11 +9,12 @@
 !! stops a program that registers a requested diagnostic twice and the diagnostic axes can only be set up once,
 !! so each diagnostic is registered by only one test.
 !!
-!! The last test posts a set of diagnostics, shuts down the diagnostic manager (as the model does at the end of
-!! a run) and reads the output file back with the netCDF library, so that it can check the values that were
+!! The output test posts a set of diagnostics, shuts down the diagnostic manager (as the model does at the end
+!! of a run) and reads the output file back with the netCDF library, so that it can check the values that were
 !! written.  The diagnostics are not time averaged in the diag_table, so each is written once, at the time of
 !! the last post, which has to be that of the end of the first output interval (2 days after the base time of
-!! the diag_table, as FMS has no calendar in these tests).
+!! the diag_table, as FMS has no calendar in these tests).  The test after it reads the same file again, for a
+!! diagnostic that an earlier test registered from a variable description and posted at the same time.
 module MOM_diag_mediator_tests
 
 use MOM_diag_mediator, only : register_diag_field, register_scalar_field, register_static_field, post_data
@@ -48,6 +49,8 @@ integer, parameter :: post_secs = 172800 !< The time of the posts, which is the 
                                          !! interval of the diag_table [s]
 
 real, allocatable, target, save :: h_state(:,:,:) !< Thicknesses used for the diagnostics [H ~> m or kg m-2]
+real, allocatable, target, save :: h_var(:,:,:) !< Thicknesses that vary in both horizontal directions, used for
+                                                !! the horizontal averages [H ~> m or kg m-2]
 type(thermo_var_ptrs), target, save :: tv_state !< A thermodynamic state with no fields, only for the diagnostics
 
 contains
@@ -59,9 +62,11 @@ subroutine collect_tests(testsuite)
   testsuite = [ &
       new_unittest("register on every axis", test_register_axes), &
       new_unittest("register other kinds of diagnostics", test_register_other), &
+      new_unittest("register from a variable description", test_vardesc_register), &
       new_unittest("averaging controls", test_averaging), &
       new_unittest("state and grid helpers", test_state_helpers), &
-      new_unittest("written output", test_output) &
+      new_unittest("written output", test_output), &
+      new_unittest("output of a variable description", test_vardesc_output) &
       ]
 end subroutine collect_tests
 
@@ -224,9 +229,10 @@ subroutine test_register_other(error)
   call check(error, found_in_diagtable(fx%diag, 'dmr_not_found'), .false., more="a name that is not requested")
 
   ! Variable descriptions on each combination of horizontal and vertical staggering, which select the axes of
-  ! the diagnostic.  ocean_register_diag does not set the name of the diagnostic from the description (it
-  ! registers the name that is left in an unset string), so what it returns cannot be checked, except that each
-  ! of the combinations is accepted.  (A horizontal grid "z" cannot be reached, as var_desc does not accept it.)
+  ! the diagnostic.  None of these names is requested, so this only checks that each of the combinations is
+  ! accepted.  test_vardesc_register registers one that is requested, which checks that the name in the
+  ! description is the one that is registered.  (A horizontal grid "z" cannot be reached, as var_desc does not
+  ! accept it.)
   hor_grids = [character(len=8) :: 'q', 'h', 'u', 'v', 'Bu', 'T', 'Cu', 'Cv']
   z_grids = [character(len=2) :: 'L', 'i', '1']
   do m=1,3 ; do n=1,8
@@ -277,6 +283,70 @@ subroutine test_register_other(error)
   call test_fixture_end(fx)
 end subroutine test_register_other
 
+!> A diagnostic that is described by a vardesc and requested in the diag_table is registered with the name in
+!! the description, so it gets a positive id, and is posted for test_vardesc_output to read back.
+!!
+!! ocean_register_diag does not get the name from the description (its call to query_vardesc has no name
+!! argument), so it registers whatever is left in its unset local string, and the requested name gets the id -1
+!! (#227).  With gfortran -O0 that string holds "var_desc", left on the stack by the call to var_desc just
+!! before, in every call.  It cannot be the requested name unless the stack happens to hold a copy of that name
+!! padded with blanks to 64 characters, so this check fails every time until the source is fixed.
+subroutine test_vardesc_register(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(vardesc) :: vd ! A variable description
+  real, allocatable :: field(:,:) ! A field at v points, in MKS units as the conversion is 1 [a]
+  integer :: id, i, j ! A diagnostic id and indices
+
+  call test_fixture_init(fx, "diagmed_vardesc")
+  vd = var_desc('dmr_vd_req', 'm', 'A requested variable', hor_grid='Cv', z_grid='1')
+  id = ocean_register_diag(vd, fx%G, fx%diag, fx%Time)
+  call check(error, id > 0, more="a requested diagnostic described by a vardesc is registered with the name " // &
+             "in the description, so its id is positive (#227)")
+  if (id > 0) then
+    allocate(field(fx%G%isd:fx%G%ied, fx%G%JsdB:fx%G%JedB))
+    do j=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied ; field(i,j) = fval(i, j, 0, 960.0) ; enddo ; enddo
+    call enable_averaging(86400.0, set_time(post_secs), fx%diag)
+    call post_data(id, field, fx%diag)
+    call disable_averaging(fx%diag)
+  endif
+  call test_fixture_end(fx)
+end subroutine test_vardesc_register
+
+!> The diagnostic that test_vardesc_register posted is written with its values at the interior points and the
+!! missing value of the diagnostics (DIAG_MISVAL) at the walls.  ocean_register_diag registers the wrong name
+!! (see test_vardesc_register), and also gives the hard-coded missing value -1.0e34 in place of the one that the
+!! diag_mediator uses for every other diagnostic (#227).
+subroutine test_vardesc_output(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  real, allocatable :: expect2(:,:) ! The values to expect in the file [a]
+  real :: misval ! The missing_value attribute of the diagnostic [a]
+  integer :: ncid, vid, ierr ! The netCDF file handle, a variable id and an error code
+  integer :: is, ie, jsB, jeB ! Index ranges of the interior v points
+
+  call test_fixture_init(fx, "diagmed_vardesc_out")
+  is = fx%G%isc ; ie = fx%G%iec ; jsB = fx%G%JscB ; jeB = fx%G%JecB
+  ierr = nf90_open("unit_test_diags.nc", nf90_nowrite, ncid)
+  call check(error, ierr == nf90_noerr, more="the diagnostic file can be opened")
+  if (ierr /= nf90_noerr) then
+    call test_fixture_end(fx)
+    return
+  endif
+  misval = 0.0
+  ierr = nf90_inq_varid(ncid, "dmr_vd_req", vid)
+  if (ierr == nf90_noerr) ierr = nf90_get_att(ncid, vid, "missing_value", misval)
+  call check(error, ierr == nf90_noerr, more="a requested diagnostic described by a vardesc is in the file " // &
+             "(#227)")
+  call check(error, abs(misval - missing) <= 1.0e-6*missing, more="the missing value of a diagnostic " // &
+             "described by a vardesc is that of the other diagnostics (#227)")
+  allocate(expect2(1:ie-is+1, 1:jeB-jsB+1))
+  call fill_exp2(expect2, is, jsB, 960.0, fx%G%mask2dCv)
+  call check_var(error, ncid, "dmr_vd_req", reshape(expect2, [size(expect2,1), size(expect2,2), 1]))
+  ierr = nf90_close(ncid)
+  call test_fixture_end(fx)
+end subroutine test_vardesc_output
+
 !> The controls for the averaging report what they have been set to, and posting is only enabled between
 !! enabling and disabling the averaging.
 subroutine test_averaging(error)
@@ -322,21 +392,27 @@ subroutine test_state_helpers(error)
   type(diag_grid_storage) :: storage ! A copy of the diagnostic grids
   integer, allocatable :: obc_u(:,:), obc_v(:,:) ! The open boundary indicators at u and v points
   real, allocatable :: h_copy(:,:,:) ! A copy of the thicknesses [H ~> m or kg m-2]
-  integer :: is_save, ie_save ! Index ranges that are restored
+  integer :: saved(8) ! The index ranges of the diagnostics, which are restored for the later tests
 
   call test_fixture_init(fx, "diagmed_state")
   call set_state(fx, 200.0)
   call check(error, associated(fx%diag%h, h_state), more="the diagnostics point at the thicknesses")
   call check(error, associated(fx%diag%tv, tv_state), more="the diagnostics point at the thermodynamic state")
 
-  ! The index ranges of the diagnostics are those of the computational domain within the data domain.
-  is_save = fx%diag%is ; ie_save = fx%diag%ie
+  ! The index ranges of the diagnostics are those of the computational domain within the data domain.  The
+  ! fixture has already set them, so they are spoiled first to check that set_diag_mediator_grid sets them.
+  saved = [fx%diag%is, fx%diag%ie, fx%diag%js, fx%diag%je, fx%diag%isd, fx%diag%ied, fx%diag%jsd, fx%diag%jed]
+  fx%diag%is = -99 ; fx%diag%ie = -99 ; fx%diag%js = -99 ; fx%diag%je = -99
+  fx%diag%isd = -99 ; fx%diag%ied = -99 ; fx%diag%jsd = -99 ; fx%diag%jed = -99
   call set_diag_mediator_grid(fx%G, fx%diag)
   call check(error, fx%diag%is, fx%G%isc - fx%G%isd + 1, more="start of the i-range")
   call check(error, fx%diag%ie, fx%G%iec - fx%G%isd + 1, more="end of the i-range")
   call check(error, fx%diag%js, fx%G%jsc - fx%G%jsd + 1, more="start of the j-range")
   call check(error, fx%diag%je, fx%G%jec - fx%G%jsd + 1, more="end of the j-range")
-  call check(error, (fx%diag%is == is_save) .and. (fx%diag%ie == ie_save), more="the ranges are unchanged by it")
+  call check(error, (fx%diag%isd == fx%G%isd) .and. (fx%diag%ied == fx%G%ied) .and. &
+             (fx%diag%jsd == fx%G%jsd) .and. (fx%diag%jed == fx%G%jed), more="the data domain")
+  fx%diag%is = saved(1) ; fx%diag%ie = saved(2) ; fx%diag%js = saved(3) ; fx%diag%je = saved(4)
+  fx%diag%isd = saved(5) ; fx%diag%ied = saved(6) ; fx%diag%jsd = saved(7) ; fx%diag%jed = saved(8)
 
   ! Open boundary indicators are recorded as -1, 0 or 1 whatever the size of the segment index.
   allocate(obc_u(fx%G%IsdB:fx%G%IedB, fx%G%jsd:fx%G%jed), source=0)
@@ -356,7 +432,9 @@ subroutine test_state_helpers(error)
              more="the boundaries are cleared again")
 
   ! There are no remapped vertical coordinates in this program, so the grid storage and the updates of the
-  ! diagnostic grids do not do anything, and do not change the thicknesses.
+  ! diagnostic grids do not do anything, and do not change the thicknesses.  The thicknesses are passed
+  ! intent(in) where they are arguments, but the diagnostics also hold a pointer to them (fx%diag%h), which
+  ! diag_update_remap_grids could write through, so this checks that they are not changed.
   allocate(h_copy, source=h_state)
   call diag_grid_storage_init(storage, fx%G, fx%GV, fx%diag)
   call check(error, storage%num_diag_coords, 0, more="no diagnostic coordinates are stored")
@@ -373,7 +451,9 @@ subroutine test_state_helpers(error)
   ! The helper allocators keep what they are given.
   call test_safe_alloc(error)
 
-  ! The list of available diagnostics is closed once the registration is complete.
+  ! The list of available diagnostics (AVAILABLE_DIAGS_FILE, available_diags.000000 by default) is open while
+  ! the diagnostics are registered, and closed once the registration is complete.
+  call check(error, fx%diag%available_diag_doc_unit > 0, more="the list of available diagnostics is open")
   call diag_mediator_close_registration(fx%diag)
   call check(error, fx%diag%available_diag_doc_unit < 0, more="the list of available diagnostics is closed")
 
@@ -587,7 +667,7 @@ subroutine test_output(error)
   allocate(aT1c(1:ie-is+1, 1:je-js+1), mask2c(1:ie-is+1, 1:je-js+1), source=1.0)
   do j=js,je ; do i=is,ie ; aT1c(i-is+1, j-js+1) = aT1(i,j) ; enddo ; enddo
 
-  call enable_averaging(fx%US%s_to_T*86400.0, t_post, fx%diag)
+  call enable_averaging(86400.0, t_post, fx%diag) ! The interval is in seconds, whatever the units of the model
   call post_data(id_TL, aTL, fx%diag)
   call post_data(id_BL, aBL, fx%diag)
   call post_data(id_CuL, aCuL, fx%diag)
@@ -662,6 +742,8 @@ subroutine test_output(error)
   call post_product_sum_v(id_psv, prod_a, prod_b, fx%G, nk, fx%diag)
   call post_product_v(id_unreq, prod_a, prod_b, fx%G, nk, fx%diag)
   call post_product_sum_v(id_unreq, prod_a, prod_b, fx%G, nk, fx%diag)
+  ! Posted masks at v points, static fields at v points, products with masks and horizontal averages.
+  call post_more(error, fx)
   call diag_manager_set_time_end_infra(t_post) ! The time at the end of the posts
   call MOM_diag_send_complete() ! Complete the sends of the diagnostics manager before the file is closed
   call disable_averaging(fx%diag)
@@ -689,7 +771,8 @@ subroutine test_output(error)
   call check_var(error, ncid, "dmo_piece", expect3)
   call check_var(error, ncid, "dmo_point", expect3)
   call check_var(error, ncid, "dmo_vfalse", expect3)
-  ! A mask that is posted is combined with the grid mask.
+  ! A mask that is posted replaces the grid mask, so the points that it masks are missing.  (The grid has no
+  ! land at tracer points, so mask2dT is 1 at every interior point; check_more shows the replacement at v points.)
   expect3(2,2,2) = missing ; expect3(ie-is+1, je-js+1, nk) = missing
   call check_var(error, ncid, "dmo_mask3", expect3)
   deallocate(expect3)
@@ -789,9 +872,177 @@ subroutine test_output(error)
   ! A field that was posted with the averaging disabled was never sent, so no posted value is in the file.
   call check_var_unwritten(error, ncid, "dmo_noop", 900.0)
 
+  ! The cell measures that test_register_other attached to the axes are in the file: the volume and area of the
+  ! cells for a layer field at tracer points, and only the area for a layer field at q points.
+  call check_attribute_is(error, ncid, "dmr_with_measures_TL", "cell_measures", "volume: volcello area: dmr_area_t")
+  call check_attribute_is(error, ncid, "dmr_with_measures_BL", "cell_measures", "area: dmr_area_q")
+
+  call check_more(error, ncid, fx)
+
   ierr = nf90_close(ncid)
   call test_fixture_end(fx)
 end subroutine test_output
+
+!> Register and post, while the averaging is enabled, the diagnostics that check_more reads back: fields at v
+!! points posted with masks of ones and a static field at v points, which have values on the walls, products
+!! posted with masks, and fields whose horizontal averages are taken with thicknesses that vary in both
+!! horizontal directions.  The fields are in the internal units of the model, as in test_output.
+subroutine post_more(error, fx)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  type(test_fixture_type),       intent(in)    :: fx    !< The model setup
+  real, allocatable :: vL(:,:,:) ! A v-point layer field [L T-1 ~> m s-1]
+  real, allocatable :: v2(:,:)   ! A 2-d v-point field [H ~> m or kg m-2]
+  real, allocatable :: ones3(:,:,:), ones2(:,:) ! Masks of ones at v points [nondim]
+  real, allocatable :: ua(:,:,:), va(:,:,:) ! u- and v-point fields whose squares are posted [L T-1 ~> m s-1]
+  real, allocatable :: mask_u(:,:,:), mask_v(:,:,:) ! Masks for the products [nondim]
+  real, allocatable :: tL(:,:,:) ! A tracer-point layer field [H ~> m or kg m-2]
+  real, allocatable :: uL(:,:,:) ! A u-point layer field [L T-1 ~> m s-1]
+  real :: vel_to_LT ! The conversion of velocities to the units of the model [L s T-1 m-1 ~> 1]
+  real :: H_to_m, LT_to_vel ! The conversions of thickness and velocity to MKS [m H-1 ~> 1], [m T s-1 L-1 ~> 1]
+  integer :: id, i, j, k, nk ! A diagnostic id, indices and the number of layers
+  type(diag_ctrl), pointer :: diag ! The diagnostics control structure
+
+  diag => fx%diag ; nk = fx%GV%ke
+  vel_to_LT = fx%US%m_s_to_L_T ; LT_to_vel = fx%US%L_T_to_m_s ; H_to_m = fx%GV%H_to_m
+
+  ! A mask that is posted replaces the grid mask, so fields at v points with masks of ones have values on the
+  ! walls, unlike dmo_CvL and dmo_Cv1.
+  allocate(vL(fx%G%isd:fx%G%ied, fx%G%JsdB:fx%G%JedB, nk), ones3(fx%G%isd:fx%G%ied, fx%G%JsdB:fx%G%JedB, nk))
+  allocate(v2(fx%G%isd:fx%G%ied, fx%G%JsdB:fx%G%JedB), ones2(fx%G%isd:fx%G%ied, fx%G%JsdB:fx%G%JedB))
+  ones3(:,:,:) = 1.0 ; ones2(:,:) = 1.0
+  do k=1,nk ; do J=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied
+    vL(i,J,k) = fval(i, J, k, 410.0) * vel_to_LT
+  enddo ; enddo ; enddo
+  id = register_diag_field('ocean_model', 'dmo_CvL_ones', diag%axesCvL, fx%Time, 'v field with a mask of ones', &
+                           'm s-1', conversion=LT_to_vel)
+  call check(error, id > 0, more="dmo_CvL_ones is registered")
+  if (id > 0) call post_data(id, vL, diag, mask=ones3)
+  do J=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied ; v2(i,J) = fval(i, J, 0, 940.0) * fx%GV%m_to_H ; enddo ; enddo
+  id = register_diag_field('ocean_model', 'dmo_Cv1_ones', diag%axesCv1, fx%Time, '2-d v field with a mask of ' // &
+                           'ones', 'm', conversion=H_to_m)
+  call check(error, id > 0, more="dmo_Cv1_ones is registered")
+  if (id > 0) call post_data(id, v2, diag, mask=ones2)
+  ! Static fields are not masked, so a static field at v points has values on the walls.
+  do J=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied ; v2(i,J) = fval(i, J, 0, 950.0) * fx%GV%m_to_H ; enddo ; enddo
+  id = register_static_field('ocean_model', 'dmo_static_Cv1', diag%axesCv1, 'A static field at v points', 'm', &
+                             conversion=H_to_m)
+  call check(error, id > 0, more="dmo_static_Cv1 is registered")
+  if (id > 0) call post_data(id, v2, diag, is_static=.true.)
+
+  ! The squares of u and v posted with masks, which mask one point at u points, and the walls and one point at
+  ! v points.  The alternate thickness is only used to remap to other vertical coordinates, which this
+  ! program does not have, so it does not change what is written.
+  allocate(ua(fx%G%IsdB:fx%G%IedB, fx%G%jsd:fx%G%jed, nk), mask_u(fx%G%IsdB:fx%G%IedB, fx%G%jsd:fx%G%jed, nk))
+  allocate(va(fx%G%isd:fx%G%ied, fx%G%JsdB:fx%G%JedB, nk), mask_v(fx%G%isd:fx%G%ied, fx%G%JsdB:fx%G%JedB, nk))
+  do k=1,nk ; do j=fx%G%jsd,fx%G%jed ; do I=fx%G%IsdB,fx%G%IedB
+    ua(I,j,k) = fval(I, j, k, 310.0) * vel_to_LT ; mask_u(I,j,k) = 1.0
+  enddo ; enddo ; enddo
+  do k=1,nk ; do J=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied
+    va(i,J,k) = fval(i, J, k, 420.0) * vel_to_LT ; mask_v(i,J,k) = fx%G%mask2dCv(i,J)
+  enddo ; enddo ; enddo
+  mask_u(fx%G%IscB+1, fx%G%jsc+1, 2) = 0.0 ; mask_v(fx%G%isc+1, fx%G%JscB+1, 2) = 0.0
+  id = register_diag_field('ocean_model', 'dmo_pu_m', diag%axesCuL, fx%Time, 'Masked product at u', 'm2 s-2', &
+                           conversion=LT_to_vel**2)
+  call check(error, id > 0, more="dmo_pu_m is registered")
+  call post_product_u(id, ua, ua, fx%G, nk, diag, mask=mask_u, alt_h=h_state)
+  id = register_diag_field('ocean_model', 'dmo_pv_m', diag%axesCvL, fx%Time, 'Masked product at v', 'm2 s-2', &
+                           conversion=LT_to_vel**2)
+  call check(error, id > 0, more="dmo_pv_m is registered")
+  call post_product_v(id, va, va, fx%G, nk, diag, mask=mask_v, alt_h=h_state)
+
+  ! Horizontal averages with thicknesses of i*j m, which weight the intensive averages differently from the
+  ! extensive ones and the averages at u and v points differently from those at tracer points.
+  if (.not.allocated(h_var)) allocate(h_var(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, nk))
+  do k=1,nk ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    h_var(i,j,k) = real(i*j) * fx%GV%m_to_H
+  enddo ; enddo ; enddo
+  call diag_set_state_ptrs(h_var, tv_state, fx%diag)
+  allocate(tL(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, nk), uL(fx%G%IsdB:fx%G%IedB, fx%G%jsd:fx%G%jed, nk))
+  do k=1,nk ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    tL(i,j,k) = fval(i, j, k, 120.0) * fx%GV%m_to_H
+  enddo ; enddo ; enddo
+  id = register_diag_field('ocean_model', 'dmo_int_xy', diag%axesTL, fx%Time, 'Intensive field', 'm', &
+                           conversion=H_to_m)
+  call check(error, id > 0, more="dmo_int_xy is registered")
+  if (id > 0) call post_data(id, tL, diag)
+  do k=1,nk ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    tL(i,j,k) = fval(i, j, k, 110.0) * fx%GV%m_to_H
+  enddo ; enddo ; enddo
+  id = register_diag_field('ocean_model', 'dmo_vext_xy', diag%axesTL, fx%Time, 'Extensive field', 'm', &
+                           v_extensive=.true., conversion=H_to_m)
+  call check(error, id > 0, more="dmo_vext_xy is registered")
+  if (id > 0) call post_data(id, tL, diag)
+  do k=1,nk ; do j=fx%G%jsd,fx%G%jed ; do I=fx%G%IsdB,fx%G%IedB
+    uL(I,j,k) = fval(I, j, k, 320.0) * vel_to_LT
+  enddo ; enddo ; enddo
+  id = register_diag_field('ocean_model', 'dmo_Cu_xy', diag%axesCuL, fx%Time, 'u field', 'm s-1', &
+                           conversion=LT_to_vel)
+  call check(error, id > 0, more="dmo_Cu_xy is registered")
+  if (id > 0) call post_data(id, uL, diag)
+  do k=1,nk ; do J=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied
+    vL(i,J,k) = fval(i, J, k, 430.0) * vel_to_LT
+  enddo ; enddo ; enddo
+  id = register_diag_field('ocean_model', 'dmo_Cv_xy', diag%axesCvL, fx%Time, 'v field', 'm s-1', &
+                           conversion=LT_to_vel)
+  call check(error, id > 0, more="dmo_Cv_xy is registered")
+  if (id > 0) call post_data(id, vL, diag)
+  call diag_set_state_ptrs(h_state, tv_state, fx%diag)
+end subroutine post_more
+
+!> Check the diagnostics that post_more posted in the output file, in MKS units
+subroutine check_more(error, ncid, fx)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  integer,                       intent(in)    :: ncid  !< The netCDF file
+  type(test_fixture_type),       intent(in)    :: fx    !< The model setup
+  real, allocatable :: expect3(:,:,:), expect2(:,:), expect1(:) ! The values to expect in the file [a]
+  real, allocatable :: ones(:,:) ! A mask of ones at v points [nondim]
+  real :: mean_i_v, mean_j_v ! The means of i and j over the interior points, weighted by the thicknesses at
+                             ! v points, i*(J+1/2), and by the masks [nondim]
+  integer :: is, ie, js, je, isB, ieB, jsB, jeB, k, nk ! Index ranges and the number of layers
+
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
+  isB = fx%G%IscB ; ieB = fx%G%IecB ; jsB = fx%G%JscB ; jeB = fx%G%JecB ; nk = fx%GV%ke
+  allocate(ones(fx%G%isd:fx%G%ied, fx%G%JsdB:fx%G%JedB), source=1.0)
+
+  ! The fields posted with masks of ones, and the static field, have values on the walls (J = JscB and JecB).
+  allocate(expect3(1:ie-is+1, 1:jeB-jsB+1, nk))
+  call fill_exp3(expect3, is, jsB, 410.0, ones)
+  call check_var(error, ncid, "dmo_CvL_ones", expect3)
+  allocate(expect2(1:ie-is+1, 1:jeB-jsB+1))
+  call fill_exp2(expect2, is, jsB, 940.0, ones)
+  call check_var(error, ncid, "dmo_Cv1_ones", reshape(expect2, [size(expect2,1), size(expect2,2), 1]))
+  call fill_exp2(expect2, is, jsB, 950.0, ones)
+  call check_var(error, ncid, "dmo_static_Cv1", reshape(expect2, [size(expect2,1), size(expect2,2), 1]))
+
+  ! The squares, which are missing where the masks are zero: at the second point of the second row of the
+  ! second layer, and on the walls at v points.
+  call fill_exp3(expect3, is, jsB, 420.0, fx%G%mask2dCv)
+  where (expect3 < 0.5*missing) expect3 = expect3**2
+  expect3(2,2,2) = missing
+  call check_var(error, ncid, "dmo_pv_m", expect3)
+  deallocate(expect3)
+  allocate(expect3(1:ieB-isB+1, 1:je-js+1, nk))
+  call fill_exp3(expect3, isB, js, 310.0, fx%G%mask2dCu)
+  where (expect3 < 0.5*missing) expect3 = expect3**2
+  expect3(2,2,2) = missing
+  call check_var(error, ncid, "dmo_pu_m", expect3)
+
+  ! The horizontal averages over the interior points, i=3..6 and j=3..5, of fval with the thicknesses i*j.  The
+  ! intensive average at tracer points is weighted by i*j, so the means of i and j are sum(i**2)/sum(i) = 43/9
+  ! and sum(j**2)/sum(j) = 25/6.  The extensive one is weighted by the areas alone, so they are 4.5 and 4.  At u
+  ! points, I=3..6, the weights are j*(I+1/2), so the mean of I is 95/20 = 4.75.  At v points the weights are
+  ! i*(J+1/2), and the walls at J=2 and J=5 are masked, so the mean of J over J=3..4 is 28.5/8 = 3.5625.
+  mean_i_v = 43.0 / 9.0 ; mean_j_v = 3.5625
+  allocate(expect1(nk))
+  do k=1,nk ; expect1(k) = (120.0 + 1000.0*real(k)) + (10.0*(25.0/6.0) + 43.0/9.0) ; enddo
+  call check_var(error, ncid, "dmo_int_xy_xyave", reshape(expect1, [1, 1, nk]))
+  do k=1,nk ; expect1(k) = (110.0 + 1000.0*real(k)) + (10.0*4.0 + 4.5) ; enddo
+  call check_var(error, ncid, "dmo_vext_xy_xyave", reshape(expect1, [1, 1, nk]))
+  do k=1,nk ; expect1(k) = (320.0 + 1000.0*real(k)) + (10.0*(25.0/6.0) + 4.75) ; enddo
+  call check_var(error, ncid, "dmo_Cu_xy_xyave", reshape(expect1, [1, 1, nk]))
+  do k=1,nk ; expect1(k) = (430.0 + 1000.0*real(k)) + (10.0*mean_j_v + mean_i_v) ; enddo
+  call check_var(error, ncid, "dmo_Cv_xy_xyave", reshape(expect1, [1, 1, nk]))
+end subroutine check_more
 
 !> Fill the MKS values for a 3-d field over the interior indices from a starting index
 subroutine fill_exp3(e, i0, j0, base, mask)
@@ -909,6 +1160,23 @@ subroutine check_attribute(error, ncid, name, att, expected)
   call check(error, ierr == nf90_noerr, more="the attribute "//trim(att)//" of "//trim(name)//" can be read")
   call check(error, text(1:len(expected)), expected, more="the attribute "//trim(att)//" of "//trim(name))
 end subroutine check_attribute
+
+!> Check that a text attribute of a variable in the output file is the expected text, with nothing after it
+subroutine check_attribute_is(error, ncid, name, att, expected)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  integer,          intent(in) :: ncid !< The netCDF file
+  character(len=*), intent(in) :: name !< The name of the variable
+  character(len=*), intent(in) :: att  !< The name of the attribute
+  character(len=*), intent(in) :: expected !< The expected attribute
+  character(len=100) :: text ! The attribute that is read
+  integer :: ierr, vid ! A netCDF error code and variable id
+
+  text = ""
+  ierr = nf90_inq_varid(ncid, name, vid)
+  if (ierr == nf90_noerr) ierr = nf90_get_att(ncid, vid, att, text)
+  call check(error, ierr == nf90_noerr, more="the attribute "//trim(att)//" of "//trim(name)//" can be read")
+  call check(error, trim(text), expected, more="the whole attribute "//trim(att)//" of "//trim(name))
+end subroutine check_attribute_is
 
 !> Check that none of the values that were posted to a diagnostic are in the output file for it
 subroutine check_var_unwritten(error, ncid, name, base)
