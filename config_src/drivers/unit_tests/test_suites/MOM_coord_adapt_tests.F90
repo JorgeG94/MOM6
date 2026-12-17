@@ -4,24 +4,38 @@
 
 !> Tests for the column builder of the adaptive vertical coordinate.
 !!
-!! All unit-conversion factors are set to 1, so internal units are numerically MKS.  The interface
-!! positions used by the adaptive coordinate are depths, positive downward, with the surface at 0.
+!! Except in the rescaling test, all unit-conversion factors are set to 1, so internal units are
+!! numerically MKS.  The interface positions used by the adaptive coordinate are depths, positive
+!! downward, with the surface at 0.
 !!
 !! The tests use a 3x3 block of columns whose central column (2,2) is the one that is rebuilt, with
-!! its four neighbors providing the horizontal density curvature.  The equation of state is linear
-!! with drho/dT = -0.2 kg m-3 degC-1 and drho/dS = 0.8 kg m-3 ppt-1, so the curvature of density
-!! across the neighbors is known exactly.  With the diffusive smoothing of the grid switched off
-!! (adaptTimeRatio = 0) the new interface position is
-!!   zNext = zInt + 0.5 * adaptAlpha * sign(min(|del2sigma|, 0.5 * h_up), del2sigma)
-!! where del2sigma is the sum over the neighbors of the density difference at the interface, and
-!! h_up is the thickness of the layer into which the interface is moving.  With a uniform diffusivity
-!! k in the grid smoothing, the new interior interface positions z satisfy
+!! its four neighbors providing the horizontal density curvature.  Except in the nonlinear equation
+!! of state test, the equation of state is linear with drho/dT = -0.2 kg m-3 degC-1 and
+!! drho/dS = 0.8 kg m-3 ppt-1, so the curvature of density across the neighbors is known exactly.
+!! With the diffusive smoothing of the grid switched off (adaptTimeRatio = 0) the code currently
+!! moves an interface to
+!!   zNext = zInt + 0.5 * adaptAlpha * sign(min(|del2sigma|, 0.5 * h_up), dh_d2s)
+!! where del2sigma is the sum over the neighbors of the density difference at the interface, h_up is
+!! the thickness of the layer into which the interface is moving, and
+!!   dh_d2s = del2sigma * hbar / drho
+!! is the dimensionally consistent displacement, with hbar the mean thickness of the two layers around
+!! the interface and drho the density jump across it.  Comparing del2sigma [R ~> kg m-3] with a
+!! thickness [H ~> m or kg m-2] (coord_adapt.F90 lines 243-244) is bug #214, which is caught by
+!! test_rescaling; the fix would use |dh_d2s| in the limiter.  The curvature, limiter and masking tests
+!! use a column with layers of 1.2, 2 and 2.8 m and temperatures of 20, 12 and 0 degC, for which
+!! hbar / drho = 1 m per kg m-3 at both interior interfaces (1.6 m / 1.6 kg m-3 and 2.4 m / 2.4 kg m-3),
+!! so that |del2sigma| and |dh_d2s| are numerically equal with unit scaling factors of 1, and their
+!! expectations hold with or without the fix for bug #214.  The other tests are also written so
+!! that their expectations do not depend on which of these two displacements is used.
+!!
+!! With a uniform diffusivity k in the grid smoothing, the new interior interface positions z satisfy
 !!   (1 + 2 k) z(K) - k z(K-1) - k z(K+1) = z_displaced(K)
 !! with the surface and bottom held fixed.
 module MOM_coord_adapt_tests
 
 use coord_adapt, only : adapt_CS, init_coord_adapt, set_adapt_params, build_adapt_column, end_coord_adapt
-use MOM_EOS, only : EOS_type, EOS_manual_init, EOS_LINEAR
+use MOM_EOS, only : EOS_type, EOS_manual_init, EOS_set_test_options, EOS_LINEAR, EOS_WRIGHT_FULL
+use MOM_EOS, only : calculate_density_derivs
 use MOM_unit_scaling, only : unit_scale_type, unit_no_scaling_init
 use MOM_variables, only : ocean_grid_type, thermo_var_ptrs
 use MOM_verticalGrid, only : verticalGrid_type
@@ -42,14 +56,14 @@ real, parameter :: tol = 1.0e-12 !< Tolerance for results that are exact up to a
 type :: fixture
   type(ocean_grid_type) :: G !< The grid, with only the fields used by the adaptive coordinate set
   type(verticalGrid_type) :: GV !< The vertical grid
-  type(unit_scale_type), pointer :: US => null() !< Unit scaling, with all factors 1
+  type(unit_scale_type), pointer :: US => null() !< Unit scaling, with all factors 1 unless rescaled
   type(thermo_var_ptrs) :: tv !< The thermodynamic variables
-  type(EOS_type), pointer :: EOS => null() !< The linear equation of state
-  real, allocatable :: zInt(:,:,:) !< Interface depths [m]
+  type(EOS_type), pointer :: EOS => null() !< The equation of state, linear unless reset by a test
+  real, allocatable :: zInt(:,:,:) !< Interface depths [H ~> m]
   real, allocatable :: tInt(:,:,:) !< Interface temperatures [degC]
   real, allocatable :: sInt(:,:,:) !< Interface salinities [ppt]
-  real, allocatable :: h(:,:,:) !< Layer thicknesses [m]
-  real, allocatable :: depth(:,:) !< Bathymetric depth [m]
+  real, allocatable :: h(:,:,:) !< Layer thicknesses [H ~> m]
+  real, allocatable :: depth(:,:) !< Bathymetric depth [H ~> m]
   integer :: nz !< Number of layers
 end type fixture
 
@@ -60,7 +74,7 @@ subroutine collect_tests(tests)
   type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
 
   tests = [ &
-    new_unittest("init sets documented defaults", test_init_defaults), &
+    new_unittest("init sets its built-in defaults", test_init_defaults), &
     new_unittest("set_adapt_params changes only the given parameters", test_set_params), &
     new_unittest("uniform isolated column is unchanged", test_uniform_unchanged), &
     new_unittest("no optimisation and no smoothing is the identity", test_identity), &
@@ -68,6 +82,7 @@ subroutine collect_tests(tests)
     new_unittest("smoothing of 3 layer column matches hand solution", test_smoothing_nz3), &
     new_unittest("very strong smoothing gives uniform spacing", test_strong_smoothing), &
     new_unittest("zoom coefficient gives depth dependent smoothing", test_zoom_coeff), &
+    new_unittest("buoyancy smoothing acts in stable, not unstable, water", test_buoyancy_coeff), &
     new_unittest("lighter than neighbors pushes interface deeper", test_curvature_deeper), &
     new_unittest("denser than neighbors pushes interface shallower", test_curvature_shallower), &
     new_unittest("salinity anomalies contribute with drho/dS", test_curvature_salinity), &
@@ -75,6 +90,8 @@ subroutine collect_tests(tests)
     new_unittest("interface displacement is limited by upwind thickness", test_nyquist_limit), &
     new_unittest("curvature sums over the four neighbors", test_four_neighbors), &
     new_unittest("masked neighbors are ignored", test_masked_neighbors), &
+    new_unittest("nonlinear EOS derivatives are taken at each interface", test_nonlinear_eos), &
+    new_unittest("interface depths are invariant to unit rescaling", test_rescaling), &
     new_unittest("adaptDoMin keeps interfaces below nominal depths", test_domin), &
     new_unittest("adaptDoMin scales with the column stretching", test_domin_stretch), &
     new_unittest("ends fixed, ordered and finite for varied settings", test_ends_and_order), &
@@ -162,7 +179,9 @@ logical function ordered_and_finite(z)
   endif
 end function ordered_and_finite
 
-!> Check the defaults set by init_coord_adapt, including rescaling, and its cleanup.
+!> Check the built-in defaults set by init_coord_adapt, including rescaling, and its cleanup.  These
+!! are not the runtime defaults of MOM_regridding (e.g. ADAPT_ZOOM_COEFF = 0.2 and ADAPT_BUOY_COEFF = 0.8),
+!! which always overrides them via set_adapt_params.
 subroutine test_init_defaults(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(adapt_CS), pointer :: CS => null() ! The control structure
@@ -298,75 +317,157 @@ subroutine test_strong_smoothing(error)
 end subroutine test_strong_smoothing
 
 !> With adaptZoomCoeff = 1 the diffusivity of layer k is ratio * nz**2 * depth / (zoom + zmid), where
-!! zmid is the layer's mid-depth before smoothing, so it is larger near the surface.
+!! zmid is the layer's mid-depth after the curvature displacement but before smoothing, so it is larger
+!! near the surface.  A denser i-1 neighbor at the interior interface displaces it from z0 to zd, which
+!! is found from a rebuild without smoothing, so that the mid-depths differ from those of the original
+!! interfaces.
 subroutine test_zoom_coeff(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(fixture) :: fx ! The test columns
   type(adapt_CS), pointer :: CS => null() ! The control structure
   real :: zNext(3) ! The new interface depths [m]
-  real :: k1, k2 ! The grid diffusivities of the two layers [nondim]
+  real :: zNext3(4) ! The new interface depths of the 3 layer column [m]
+  real :: k1, k2, k3 ! The grid diffusivities of the layers [nondim]
+  real :: det ! The determinant of the 3 layer system [nondim]
+  real :: r2, r3 ! The right hand sides of the 3 layer system [m]
   real :: z0 ! The initial interior interface depth [m]
+  real :: zd ! The interior interface depth after the curvature displacement [m]
 
   z0 = 30.0
   call setup(fx, (/ z0, 70.0 /), (/ 20.0, 10.0 /), (/ 35.0, 35.0 /))
-  CS => make_CS(2, 0.1, 1.0)
+  fx%tInt(1,2,2) = fx%tInt(2,2,2) - 1.0 ! The neighbor is colder, so denser, which pushes the interface down
+  CS => make_CS(2, 0.0, 1.0)
   call set_adapt_params(CS, adaptZoom=20.0, adaptZoomCoeff=1.0)
-  k1 = (0.1 * 4.0 * 100.0) / (20.0 + 0.5 * (0.0 + z0))
-  k2 = (0.1 * 4.0 * 100.0) / (20.0 + 0.5 * (z0 + 100.0))
+  call rebuild(fx, CS, zNext)
+  zd = zNext(2)
+  call check(error, zd > z0, .true., more="the interface is displaced downward before smoothing")
+  call set_adapt_params(CS, adaptTimeRatio=0.1)
+  k1 = (0.1 * 4.0 * 100.0) / (20.0 + 0.5 * (0.0 + zd))
+  k2 = (0.1 * 4.0 * 100.0) / (20.0 + 0.5 * (zd + 100.0))
   call rebuild(fx, CS, zNext)
   call check(error, k1 > k2, .true., more="the surface layer is smoothed more strongly")
-  call check_real(error, zNext(2), (z0 + k2 * 100.0) / (1.0 + k1 + k2), more="interior interface", thr=tol)
+  call check_real(error, zNext(2), (zd + k2 * 100.0) / (1.0 + k1 + k2), more="interior interface", thr=tol)
+  call end_coord_adapt(CS) ; call teardown(fx)
+
+  ! With three layers whose diffusivities all differ, the two interior interfaces solve
+  !   (1 + k1 + k2) z2 - k2 z3 = r2  and  -k2 z2 + (1 + k2 + k3) z3 = r3 + k3 D,
+  ! which is inverted here by Cramer's rule.  The layer mid-depths are 5, 35 and 80 m.
+  call setup(fx, (/ 10.0, 50.0, 40.0 /), (/ 20.0, 15.0, 10.0 /), (/ 35.0, 35.0, 35.0 /))
+  CS => make_CS(3, 0.1, 1.0)
+  call set_adapt_params(CS, adaptZoom=20.0, adaptZoomCoeff=1.0)
+  k1 = (0.1 * 9.0 * 100.0) / (20.0 + 5.0)
+  k2 = (0.1 * 9.0 * 100.0) / (20.0 + 35.0)
+  k3 = (0.1 * 9.0 * 100.0) / (20.0 + 80.0)
+  det = (1.0 + k1 + k2) * (1.0 + k2 + k3) - k2**2
+  r2 = 10.0 ; r3 = 60.0 + k3 * 100.0
+  call rebuild(fx, CS, zNext3)
+  call check_real(error, zNext3(2), (((1.0 + k2 + k3) * r2) + (k2 * r3)) / det, thr=tol, &
+                  more="3 layers, interface 2")
+  call check_real(error, zNext3(3), (((1.0 + k1 + k2) * r3) + (k2 * r2)) / det, thr=tol, &
+                  more="3 layers, interface 3")
   call end_coord_adapt(CS) ; call teardown(fx)
 end subroutine test_zoom_coeff
 
+!> The buoyancy part of the grid diffusivity of layer k is
+!!   ratio * nz**2 * depth * adaptBuoyCoeff * max(drdz, 0) / adaptDrho0,
+!! with the background part reduced to ratio * nz**2 * max(1 - adaptZoomCoeff - adaptBuoyCoeff, 0).
+!! drdz should be the density increase with depth across the layer, positive in stably stratified water,
+!! and the max() is there, as its comment says, so that nothing "weird" is done in unstably stratified
+!! water.  In coord_adapt.F90 (lines 258-263), however, drdz is the density difference between the
+!! lower and upper interfaces, which is positive in stable water, divided by zNext(K) - zNext(K+1), which
+!! is minus the layer thickness because zNext is a depth that increases downward.  So drdz < 0 and the
+!! buoyancy term vanishes in stable water, while it is active in unstable water (bug #213).
+!!
+!! In the two layer column with h = 30 and 70 m and interface temperatures of 20, 15 and 10 degC (or
+!! the reverse), the density difference across each layer is 0.2 * 5 = 1 kg m-3, so the stable column
+!! has drdz = 1/30 and 1/70 kg m-4.  With ratio = 0.1, nz = 2, depth = 100 m, adaptBuoyCoeff = 0.5 and
+!! adaptDrho0 = 0.5 kg m-3, the layer diffusivities are k = 40 m * (0.5 drdz / 0.5 kg m-3 + 0.005 m-1),
+!! and the interior interface is at z = (30 m + 100 m k2) / (1 + k1 + k2), giving 32.4207 m for the
+!! stable column, and 35.7143 m (k1 = k2 = 0.2) for the unstable column.  Without buoyancy smoothing
+!! (k1 = k2 = 0.4) it is 38.8889 m.
+subroutine test_buoyancy_coeff(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(fixture) :: fx ! The test columns
+  type(adapt_CS), pointer :: CS => null() ! The control structure
+  real :: zNext(3) ! The new interface depths [m]
+  real :: k_scale ! The factor ratio * nz**2 * depth in the diffusivities [m]
+  real :: k_bkgnd ! The background part of the diffusivity of each layer [nondim]
+  real :: k1, k2 ! The grid diffusivities of the two layers [nondim]
+
+  k_scale = 0.1 * 2.0**2 * 100.0
+  call setup(fx, (/ 30.0, 70.0 /), (/ 20.0, 10.0 /), (/ 35.0, 35.0 /))
+  CS => make_CS(2, 0.1, 1.0)
+  call rebuild(fx, CS, zNext)
+  call check_real(error, zNext(2), (30.0 + 40.0) / (1.0 + 2.0 * 0.4), more="no buoyancy smoothing", thr=tol)
+
+  call set_adapt_params(CS, adaptBuoyCoeff=0.5)
+  k_bkgnd = k_scale * (0.5 / 100.0)
+  k1 = k_bkgnd + k_scale * (0.5 * (1.0 / 30.0) / 0.5)
+  k2 = k_bkgnd + k_scale * (0.5 * (1.0 / 70.0) / 0.5)
+  call rebuild(fx, CS, zNext)
+  call check_real(error, zNext(2), (30.0 + k2 * 100.0) / (1.0 + k1 + k2), thr=tol, &
+                  more="stable column, buoyancy smoothing is active (bug #213)")
+  call teardown(fx)
+
+  ! In the unstably stratified column the buoyancy part of the diffusivity is zero.
+  call setup(fx, (/ 30.0, 70.0 /), (/ 10.0, 20.0 /), (/ 35.0, 35.0 /))
+  call rebuild(fx, CS, zNext)
+  call check_real(error, zNext(2), (30.0 + k_bkgnd * 100.0) / (1.0 + 2.0 * k_bkgnd), thr=tol, &
+                  more="unstable column, buoyancy smoothing is off (bug #213)")
+  call end_coord_adapt(CS) ; call teardown(fx)
+end subroutine test_buoyancy_coeff
+
 !> If the density at an interface is lighter than at its neighbors the curvature is positive and the
-!! interface is pushed deeper by 0.5 * alpha * del2sigma, here 0.5 * 0.2 = 0.1 m.
+!! interface is pushed deeper by 0.5 * alpha * del2sigma, here 0.5 * 0.2 = 0.1 m, which is below the
+!! limit of 0.5 * 0.5 * 2 m.  As in the following tests, the stratification is chosen so that this holds
+!! with or without the fix for bug #214 (see the module header).
 subroutine test_curvature_deeper(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(fixture) :: fx ! The test columns
   type(adapt_CS), pointer :: CS => null() ! The control structure
   real :: zNext(4) ! The new interface depths [m]
 
-  call setup(fx, (/ 60.0, 100.0, 140.0 /), (/ 20.0, 15.0, 10.0 /), (/ 35.0, 35.0, 35.0 /))
+  call setup(fx, (/ 1.2, 2.0, 2.8 /), (/ 20.0, 12.0, 0.0 /), (/ 35.0, 35.0, 35.0 /))
   fx%tInt(1,2,2) = fx%tInt(2,2,2) - 1.0 ! The neighbor is colder, so denser, by 0.2 kg m-3
   CS => make_CS(3, 0.0, 1.0)
   call rebuild(fx, CS, zNext)
-  call check_real_array(error, zNext, (/ 0.0, 60.1, 160.0, 300.0 /), more="deeper by 0.1 m", thr=tol)
+  call check_real_array(error, zNext, (/ 0.0, 1.3, 3.2, 6.0 /), more="deeper by 0.1 m", thr=tol)
   call end_coord_adapt(CS) ; call teardown(fx)
 end subroutine test_curvature_deeper
 
-!> If the density at an interface is denser than at its neighbors the interface moves up.
+!> If the density at an interface is denser than at its neighbors the interface moves up, here at
+!! interface 3 by 0.1 m, which is below the limit of 0.5 * 0.5 * 2 m.
 subroutine test_curvature_shallower(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(fixture) :: fx ! The test columns
   type(adapt_CS), pointer :: CS => null() ! The control structure
   real :: zNext(4) ! The new interface depths [m]
 
-  call setup(fx, (/ 60.0, 100.0, 140.0 /), (/ 20.0, 15.0, 10.0 /), (/ 35.0, 35.0, 35.0 /))
+  call setup(fx, (/ 1.2, 2.0, 2.8 /), (/ 20.0, 12.0, 0.0 /), (/ 35.0, 35.0, 35.0 /))
   fx%tInt(1,2,3) = fx%tInt(2,2,3) + 1.0 ! The neighbor is warmer, so lighter, by 0.2 kg m-3
   CS => make_CS(3, 0.0, 1.0)
   call rebuild(fx, CS, zNext)
-  call check_real_array(error, zNext, (/ 0.0, 60.0, 159.9, 300.0 /), more="shallower by 0.1 m", thr=tol)
+  call check_real_array(error, zNext, (/ 0.0, 1.2, 3.1, 6.0 /), more="shallower by 0.1 m", thr=tol)
   call end_coord_adapt(CS) ; call teardown(fx)
 end subroutine test_curvature_shallower
 
 !> A salinity anomaly of -0.5 ppt in a neighbor gives a density anomaly of -0.4 kg m-3 relative to
-!! the central column, so a displacement of -0.2 m, while combined temperature and salinity
-!! anomalies add.
+!! the central column, so a displacement of -0.2 m (below the limit of 0.5 * 0.5 * 1.2 m), while
+!! combined temperature and salinity anomalies add.
 subroutine test_curvature_salinity(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(fixture) :: fx ! The test columns
   type(adapt_CS), pointer :: CS => null() ! The control structure
   real :: zNext(4) ! The new interface depths [m]
 
-  call setup(fx, (/ 60.0, 100.0, 140.0 /), (/ 20.0, 15.0, 10.0 /), (/ 35.0, 35.0, 35.0 /))
+  call setup(fx, (/ 1.2, 2.0, 2.8 /), (/ 20.0, 12.0, 0.0 /), (/ 35.0, 35.0, 35.0 /))
   CS => make_CS(3, 0.0, 1.0)
   fx%sInt(1,2,2) = fx%sInt(2,2,2) - 0.5 ! The neighbor is fresher, so lighter, by 0.4 kg m-3
   call rebuild(fx, CS, zNext)
-  call check_real(error, zNext(2), 60.0 - 0.2, more="salinity only", thr=tol)
+  call check_real(error, zNext(2), 1.2 - 0.2, more="salinity only", thr=tol)
   fx%tInt(1,2,2) = fx%tInt(2,2,2) - 1.0 ! The neighbor is also colder, so denser, by 0.2 kg m-3
   call rebuild(fx, CS, zNext)
-  call check_real(error, zNext(2), 60.0 - 0.1, more="salinity and temperature", thr=tol)
+  call check_real(error, zNext(2), 1.2 - 0.1, more="salinity and temperature", thr=tol)
   call end_coord_adapt(CS) ; call teardown(fx)
 end subroutine test_curvature_salinity
 
@@ -377,59 +478,68 @@ subroutine test_alpha_scaling(error)
   type(adapt_CS), pointer :: CS => null() ! The control structure
   real :: zNext(4) ! The new interface depths [m]
 
-  call setup(fx, (/ 60.0, 100.0, 140.0 /), (/ 20.0, 15.0, 10.0 /), (/ 35.0, 35.0, 35.0 /))
+  call setup(fx, (/ 1.2, 2.0, 2.8 /), (/ 20.0, 12.0, 0.0 /), (/ 35.0, 35.0, 35.0 /))
   fx%tInt(1,2,2) = fx%tInt(2,2,2) - 1.0
   CS => make_CS(3, 0.0, 0.5)
   call rebuild(fx, CS, zNext)
-  call check_real(error, zNext(2), 60.05, more="alpha=0.5", thr=tol)
+  call check_real(error, zNext(2), 1.25, more="alpha=0.5", thr=tol)
   call set_adapt_params(CS, adaptAlpha=2.0)
   call rebuild(fx, CS, zNext)
-  call check_real(error, zNext(2), 60.2, more="alpha=2", thr=tol)
+  call check_real(error, zNext(2), 1.4, more="alpha=2", thr=tol)
   call end_coord_adapt(CS) ; call teardown(fx)
 end subroutine test_alpha_scaling
 
 !> The displacement is limited to 0.5 * alpha * 0.5 * h_up, where h_up is the thickness of the layer
-!! that the interface is moving into.  Moving down at interface 2 this is layer 2 (100 m), giving
-!! 25 m, and moving up at interface 3 this is layer 2 again, but moving up at interface 2 it is
-!! layer 1 (60 m), giving 15 m.
+!! that the interface is moving into.  Moving down at interface 2 this is layer 2 (2 m), giving
+!! 0.5 m, and moving up at interface 3 this is layer 2 again, but moving up at interface 2 it is
+!! layer 1 (1.2 m), giving 0.3 m.  With |del2sigma| = |dh_d2s| = 200 the limit binds with or without
+!! the fix for bug #214.
 subroutine test_nyquist_limit(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(fixture) :: fx ! The test columns
   type(adapt_CS), pointer :: CS => null() ! The control structure
   real :: zNext(4) ! The new interface depths [m]
 
-  call setup(fx, (/ 60.0, 100.0, 140.0 /), (/ 20.0, 15.0, 10.0 /), (/ 35.0, 35.0, 35.0 /))
+  call setup(fx, (/ 1.2, 2.0, 2.8 /), (/ 20.0, 12.0, 0.0 /), (/ 35.0, 35.0, 35.0 /))
   CS => make_CS(3, 0.0, 1.0)
   fx%tInt(1,2,2) = fx%tInt(2,2,2) - 1000.0 ! del2sigma = +200 kg m-3
   call rebuild(fx, CS, zNext)
-  call check_real(error, zNext(2), 60.0 + 25.0, more="moving down is limited by layer 2", thr=tol)
+  call check_real(error, zNext(2), 1.2 + 0.5, more="moving down is limited by layer 2", thr=tol)
   fx%tInt(1,2,2) = fx%tInt(2,2,2) + 1000.0 ! del2sigma = -200 kg m-3
   call rebuild(fx, CS, zNext)
-  call check_real(error, zNext(2), 60.0 - 15.0, more="moving up is limited by layer 1", thr=tol)
+  call check_real(error, zNext(2), 1.2 - 0.3, more="moving up is limited by layer 1", thr=tol)
   call end_coord_adapt(CS) ; call teardown(fx)
 end subroutine test_nyquist_limit
 
 !> Each unmasked neighbor contributes equally, so four identical anomalies give four times the
-!! displacement of one, and opposite anomalies in opposite neighbors cancel.
+!! displacement of one (0.4 m, below the limit of 0.5 * 0.5 * 2 m), and opposite anomalies in opposite
+!! neighbors cancel.
 subroutine test_four_neighbors(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(fixture) :: fx ! The test columns
   type(adapt_CS), pointer :: CS => null() ! The control structure
   real :: zNext(4) ! The new interface depths [m]
+  real :: z_same ! The depth of interface 2 with only the i-1 neighbor differing [m]
 
-  call setup(fx, (/ 60.0, 100.0, 140.0 /), (/ 20.0, 15.0, 10.0 /), (/ 35.0, 35.0, 35.0 /))
+  call setup(fx, (/ 1.2, 2.0, 2.8 /), (/ 20.0, 12.0, 0.0 /), (/ 35.0, 35.0, 35.0 /))
   CS => make_CS(3, 0.0, 1.0)
   fx%tInt(1,2,2) = fx%tInt(2,2,2) - 1.0 ; fx%tInt(3,2,2) = fx%tInt(2,2,2) - 1.0
   fx%tInt(2,1,2) = fx%tInt(2,2,2) - 1.0 ; fx%tInt(2,3,2) = fx%tInt(2,2,2) - 1.0
   call rebuild(fx, CS, zNext)
-  call check_real(error, zNext(2), 60.0 + 0.4, more="four neighbors", thr=tol)
+  call check_real(error, zNext(2), 1.2 + 0.4, more="four neighbors", thr=tol)
   fx%tInt(3,2,2) = fx%tInt(2,2,2) + 1.0 ; fx%tInt(2,3,2) = fx%tInt(2,2,2) + 1.0
   call rebuild(fx, CS, zNext)
-  call check_real(error, zNext(2), 60.0, more="opposite neighbors cancel", thr=tol)
-  ! A neighbor at a different position contributes the same, as only the interface values matter.
+  call check_real(error, zNext(2), 1.2, more="opposite neighbors cancel", thr=tol)
   fx%tInt(2,1,2) = fx%tInt(2,2,2) ; fx%tInt(2,3,2) = fx%tInt(2,2,2) ; fx%tInt(3,2,2) = fx%tInt(2,2,2)
   call rebuild(fx, CS, zNext)
-  call check_real(error, zNext(2), 60.1, more="only the i-1 neighbor differs", thr=tol)
+  call check_real(error, zNext(2), 1.3, more="only the i-1 neighbor differs", thr=tol)
+  ! The interface depths of a neighbor only set the pressure at which the density derivatives are
+  ! evaluated, so with a linear equation of state a neighbor whose interfaces are at other depths
+  ! contributes the same.
+  z_same = zNext(2)
+  fx%zInt(1,2,2:3) = fx%zInt(1,2,2:3) + (/ 0.5, -0.4 /)
+  call rebuild(fx, CS, zNext)
+  call check_real(error, zNext(2), z_same, more="the i-1 neighbor's interfaces are at other depths", thr=0.0)
   call end_coord_adapt(CS) ; call teardown(fx)
 end subroutine test_four_neighbors
 
@@ -440,18 +550,175 @@ subroutine test_masked_neighbors(error)
   type(adapt_CS), pointer :: CS => null() ! The control structure
   real :: zNext(4) ! The new interface depths [m]
 
-  call setup(fx, (/ 60.0, 100.0, 140.0 /), (/ 20.0, 15.0, 10.0 /), (/ 35.0, 35.0, 35.0 /))
+  call setup(fx, (/ 1.2, 2.0, 2.8 /), (/ 20.0, 12.0, 0.0 /), (/ 35.0, 35.0, 35.0 /))
   CS => make_CS(3, 0.0, 1.0)
   fx%tInt(1,2,2) = fx%tInt(2,2,2) - 1.0 ; fx%tInt(3,2,2) = fx%tInt(2,2,2) - 5.0
   fx%tInt(2,1,2) = fx%tInt(2,2,2) - 7.0 ; fx%tInt(2,3,2) = fx%tInt(2,2,2) - 11.0
   fx%G%mask2dT(3,2) = 0.0 ; fx%G%mask2dT(2,1) = 0.0 ; fx%G%mask2dT(2,3) = 0.0
   call rebuild(fx, CS, zNext)
-  call check_real(error, zNext(2), 60.1, more="only the i-1 neighbor is ocean", thr=tol)
+  call check_real(error, zNext(2), 1.3, more="only the i-1 neighbor is ocean", thr=tol)
   fx%G%mask2dT(1,2) = 0.0
   call rebuild(fx, CS, zNext)
-  call check_real(error, zNext(2), 60.0, more="all neighbors are land", thr=0.0)
+  call check_real(error, zNext(2), 1.2, more="all neighbors are land", thr=0.0)
   call end_coord_adapt(CS) ; call teardown(fx)
 end subroutine test_masked_neighbors
+
+!> With a nonlinear equation of state, the density difference to a neighbor at interface K should use
+!! drho/dT and drho/dS evaluated at the means of the temperatures, salinities and pressures of the
+!! central column and that neighbor at interface K.  In coord_adapt.F90 (lines 178-182, and likewise
+!! lines 190-194, 202-206 and 214-218) these means are passed as arrays holding interfaces 2 to nz at
+!! indices 1 to nz-1, but with dom=(/2,nz/), so the derivatives for interface K are evaluated with the
+!! means for interface K+1, and those for interface nz with values read past the end of the arrays
+!! (bug #140).
+!!
+!! The 4-layer column has interfaces at 0, 500, 2000, 3000 and 4000 m with interior temperatures of 16,
+!! 8 and 3 degC, so the thermal expansion at interface 2 (16 degC, about 500 dbar) is very different from
+!! that at interface 3 (8 degC, about 2000 dbar).  Anomalies are only put in the neighbors at interface 2.
+!! Below the limiter the displacement of the interface is proportional to del2sigma, both in the current
+!! code and if the limiter used dh_d2s (bug #214), so the checks here compare displacements:
+!!  - The same temperature or salinity anomaly in any one of the four neighbors gives the same
+!!    displacement, which checks the means and pressures (including the gravitational acceleration)
+!!    of each neighbor.
+!!  - The ratio of the displacements by a temperature anomaly dT and by a salinity anomaly dS in the
+!!    same neighbor is (drho_dT * dT) / (drho_dS * dS), with the derivatives evaluated here by
+!!    calculate_density_derivs at the means of the central column and the neighbor at interface 2.
+!!    This neighbor (j+1) has its interface 2 at 700 m, so the pressure is that at 600 m.
+!! The values read past the end of the arrays only enter interface 4, where they multiply zero
+!! anomalies.  For a 3-element array they are the size field of the next heap block, a tiny denormal
+!! number with gfortran and glibc, but if they ever gave a NaN it would spread to interface 2 and make
+!! the checks fail, never pass wrongly.
+subroutine test_nonlinear_eos(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(fixture) :: fx ! The test columns
+  type(adapt_CS), pointer :: CS => null() ! The control structure
+  real :: zNext(5) ! The new interface depths [m]
+  real :: tInt0(3,3,5) ! The interface temperatures without anomalies [degC]
+  real :: sInt0(3,3,5) ! The interface salinities without anomalies [ppt]
+  real :: dz(4) ! The displacements of interface 2 by a temperature anomaly in each of the neighbors [m]
+  real :: dz_S(4) ! The displacements of interface 2 by a salinity anomaly in each of the neighbors [m]
+  real :: dz_T ! The displacement of interface 2 by a temperature anomaly in a deeper neighbor [m]
+  real :: z0 ! The initial depth of interface 2 [m]
+  real :: p2 ! The mean pressure at interface 2 of the central column and the deeper neighbor [Pa]
+  real :: dT ! The temperature anomaly [degC]
+  real :: dS ! The salinity anomaly [ppt]
+  real :: dRdT_T, dRdS_T ! The density derivatives at the mean state with the temperature anomaly
+                         ! [kg m-3 degC-1] and [kg m-3 ppt-1]
+  real :: dRdT_S, dRdS_S ! The density derivatives at the mean state with the salinity anomaly
+                         ! [kg m-3 degC-1] and [kg m-3 ppt-1]
+  integer :: ni(4), nj(4) ! The indices of the four neighbors
+  integer :: n
+
+  call setup(fx, (/ 500.0, 1500.0, 1000.0, 1000.0 /), (/ 20.0, 12.0, 4.0, 2.0 /), (/ 35.0, 35.0, 35.0, 35.0 /))
+  call EOS_manual_init(fx%EOS, form_of_EOS=EOS_WRIGHT_FULL)
+  fx%GV%H_to_RZ = 1035.0 ! A realistic Boussinesq reference density [kg m-3]
+  CS => make_CS(4, 0.0, 1.0)
+  tInt0(:,:,:) = fx%tInt(:,:,:) ; sInt0(:,:,:) = fx%sInt(:,:,:)
+  z0 = fx%zInt(2,2,2)
+  dT = -0.5 ; dS = 0.1 ! The neighbor is colder or saltier, so denser, which pushes the interface down
+  ni(:) = (/ 1, 3, 2, 2 /) ; nj(:) = (/ 2, 2, 1, 3 /)
+
+  do n=1,4
+    fx%tInt(:,:,:) = tInt0(:,:,:)
+    fx%tInt(ni(n),nj(n),2) = tInt0(2,2,2) + dT
+    call rebuild(fx, CS, zNext)
+    dz(n) = zNext(2) - z0
+  enddo
+  call check(error, dz(1) > 0.0, .true., more="a denser neighbor pushes the interface down")
+  call check_real(error, dz(2), dz(1), more="the i+1 neighbor contributes like the i-1 neighbor", thr=tol)
+  call check_real(error, dz(3), dz(1), more="the j-1 neighbor contributes like the i-1 neighbor", thr=tol)
+  call check_real(error, dz(4), dz(1), more="the j+1 neighbor contributes like the i-1 neighbor", thr=tol)
+
+  fx%tInt(:,:,:) = tInt0(:,:,:)
+  do n=1,4
+    fx%sInt(:,:,:) = sInt0(:,:,:)
+    fx%sInt(ni(n),nj(n),2) = sInt0(2,2,2) + dS
+    call rebuild(fx, CS, zNext)
+    dz_S(n) = zNext(2) - z0
+  enddo
+  call check(error, dz_S(1) > 0.0, .true., more="a saltier neighbor pushes the interface down")
+  call check_real(error, dz_S(2), dz_S(1), more="salinity, i+1 neighbor like the i-1 neighbor", thr=tol)
+  call check_real(error, dz_S(3), dz_S(1), more="salinity, j-1 neighbor like the i-1 neighbor", thr=tol)
+  call check_real(error, dz_S(4), dz_S(1), more="salinity, j+1 neighbor like the i-1 neighbor", thr=tol)
+
+  ! Move interface 2 of the j+1 neighbor 200 m deeper, and compare the effects of its temperature
+  ! and salinity anomalies with the derivatives at the mean state and mean pressure.
+  fx%zInt(2,3,2) = z0 + 200.0
+  p2 = (0.5 * (z0 + fx%zInt(2,3,2))) * (fx%GV%H_to_RZ * fx%GV%g_Earth)
+  call rebuild(fx, CS, zNext) ! This uses the salinity anomaly in the j+1 neighbor.
+  dz_S(4) = zNext(2) - z0
+  fx%sInt(:,:,:) = sInt0(:,:,:)
+  fx%tInt(2,3,2) = tInt0(2,2,2) + dT
+  call rebuild(fx, CS, zNext)
+  dz_T = zNext(2) - z0
+  call calculate_density_derivs(tInt0(2,2,2) + 0.5*dT, sInt0(2,2,2), p2, dRdT_T, dRdS_T, fx%EOS)
+  call calculate_density_derivs(tInt0(2,2,2), sInt0(2,2,2) + 0.5*dS, p2, dRdT_S, dRdS_S, fx%EOS)
+  call check_real(error, dz_T / dz_S(4), (dRdT_T * dT) / (dRdS_S * dS), thr=1.0e-8, rel=.true., &
+                  more="ratio of temperature and salinity effects at interface 2 (bug #140)")
+  call end_coord_adapt(CS) ; call teardown(fx)
+end subroutine test_nonlinear_eos
+
+!> The results of the adaptive coordinate should not depend on the units used internally.  Here the same
+!! physical columns are rebuilt with densities in units of 1/16 kg m-3 and thicknesses in units of 1 m,
+!! 1/8 m or 4 m, and the interface depths, converted back to m, should be the same as those found with
+!! all unit scaling factors of 1.  Without lateral density anomalies only the grid smoothing (with
+!! zooming and buoyancy terms) acts, and it is invariant.  With a lateral density anomaly the interfaces
+!! are also displaced, but coord_adapt.F90 (lines 243-244) limits this displacement as
+!!   0.5 * adaptAlpha * sign(min(abs(del2sigma(K)), 0.5 * h_up), dh_d2s(K)),
+!! which compares a density [R ~> kg m-3] with a thickness [H ~> m or kg m-2] and uses it as a thickness,
+!! while the dimensionally consistent displacement dh_d2s(K) [H ~> m or kg m-2] of lines 235-237 is only
+!! used for its sign (bug #214).
+subroutine test_rescaling(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(fixture) :: fx ! The test columns
+  type(adapt_CS), pointer :: CS => null() ! The control structure
+  real :: zNext(4) ! The new interface depths [H ~> m]
+  real :: z_ref(4,2) ! The new interface depths with no rescaling, without and with an anomaly [m]
+  real :: R_scale(4) ! The density rescaling factors of each case [R m3 kg-1 ~> 1]
+  real :: H_scale(4) ! The thickness rescaling factors of each case [H m-1 ~> 1]
+  character(len=48) :: label(4) ! Labels for failure messages
+  integer :: n, m
+
+  R_scale(:) = (/ 1.0, 16.0, 1.0, 16.0 /) ; H_scale(:) = (/ 1.0, 1.0, 8.0, 0.25 /)
+  label(:) = [character(len=48) :: "no rescaling", "densities in 1/16 kg m-3", "thicknesses in 1/8 m", &
+                                   "densities in 1/16 kg m-3 and thicknesses in 4 m"]
+  do n=1,4 ; do m=1,2
+    call setup(fx, (/ 60.0, 100.0, 140.0 /), (/ 20.0, 15.0, 10.0 /), (/ 35.0, 35.0, 35.0 /))
+    if (m == 2) fx%tInt(1,2,2) = fx%tInt(2,2,2) - 1.0 ! The neighbor is colder, so denser
+    call rescale(fx, R_scale(n), H_scale(n))
+    call init_coord_adapt(CS, 3, (/ 10.0, 10.0, 10.0 /) * H_scale(n), H_scale(n), R_scale(n))
+    call set_adapt_params(CS, adaptZoom=20.0*H_scale(n), adaptZoomCoeff=0.3, adaptBuoyCoeff=0.5)
+    call rebuild(fx, CS, zNext)
+    if (n == 1) then
+      z_ref(:,m) = zNext(:)
+    else
+      if (m == 1) then
+        call check_real_array(error, zNext(:) / H_scale(n), z_ref(:,m), thr=tol, &
+                              more="no lateral anomaly, "//trim(label(n)))
+      else
+        call check_real_array(error, zNext(:) / H_scale(n), z_ref(:,m), thr=tol, &
+                              more="denser neighbor, "//trim(label(n))//" (bug #214)")
+      endif
+    endif
+    call end_coord_adapt(CS) ; call teardown(fx)
+  enddo ; enddo
+end subroutine test_rescaling
+
+!> Rescale the thicknesses and densities of a fixture from MKS units to other units.  Only the scaling
+!! factors that are used by the adaptive coordinate are set.
+subroutine rescale(fx, R_scale, H_scale)
+  type(fixture), intent(inout) :: fx !< The fixture being rescaled
+  real, intent(in) :: R_scale !< The density rescaling factor [R m3 kg-1 ~> 1]
+  real, intent(in) :: H_scale !< The thickness rescaling factor [H m-1 ~> 1]
+
+  fx%zInt(:,:,:) = H_scale * fx%zInt(:,:,:)
+  fx%h(:,:,:) = H_scale * fx%h(:,:,:)
+  fx%depth(:,:) = H_scale * fx%depth(:,:)
+  fx%GV%m_to_H = H_scale ; fx%GV%H_to_m = 1.0 / H_scale
+  fx%GV%H_subroundoff = 1.0e-20 * H_scale
+  fx%GV%H_to_RZ = R_scale / H_scale ! The 1 kg m-3 of setup in rescaled units [R Z H-1 ~> kg m-3]
+  fx%US%kg_m3_to_R = R_scale ; fx%US%R_to_kg_m3 = 1.0 / R_scale
+  call EOS_set_test_options(fx%EOS, R_to_kg_m3=1.0 / R_scale)
+end subroutine rescale
 
 !> With adaptDoMin, interfaces are not allowed to be shallower than the cumulative nominal
 !! resolution, and are not allowed to be below the sea floor.
@@ -479,9 +746,12 @@ subroutine test_domin(error)
   call setup(fx, (/ 5.0, 5.0, 5.0 /), (/ 20.0, 15.0, 10.0 /), (/ 35.0, 35.0, 35.0 /))
   call init_coord_adapt(CS, 3, (/ 10.0, 10.0, 10.0 /), 1.0, 1.0)
   call set_adapt_params(CS, adaptTimeRatio=0.0, adaptAlpha=0.0, adaptDoMin=.true.)
-  fx%depth(:,:) = 15.0 ! The nominal depth is no greater than the column depth, so no stretching
+  ! The column (15 m) is thicker than the bathymetric depth (12 m), so the nominal depths are stretched
+  ! by 15/12 to 12.5, 25 and 37.5 m, and the last two are limited by the bottom of the column, not by
+  ! the bathymetric depth.
+  fx%depth(:,:) = 12.0
   call rebuild(fx, CS, zNext)
-  call check_real_array(error, zNext, (/ 0.0, 10.0, 15.0, 15.0 /), more="limited by the sea floor", thr=tol)
+  call check_real_array(error, zNext, (/ 0.0, 12.5, 15.0, 15.0 /), more="limited by the sea floor", thr=tol)
   call end_coord_adapt(CS) ; call teardown(fx)
 end subroutine test_domin
 
