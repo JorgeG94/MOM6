@@ -815,6 +815,18 @@ $(WORK)/unit/test_MOM_file_parser.out: $(BUILD)/unit/test_MOM_file_parser
 	    cat ../p2.test_MOM_file_parser.err | tail -n 100 ; \
 	  )
 
+# The checksum tests also run on two cores, which covers the reductions and the root-only output.
+# Both runs always happen.  If either fails, the end of its output is shown and the one-core
+# report is kept as test_MOM_checksums.out.failed, as in the general rule, so that it runs again.
+$(WORK)/unit/test_MOM_checksums.out: $(BUILD)/unit/test_MOM_checksums
+	@mkdir -p $(@D)/test_MOM_checksums
+	cd $(@D)/test_MOM_checksums ; fail=0 ; \
+	  $(TIME) $(MPIRUN) -n 1 $(abspath $<) 2> ../test_MOM_checksums.err > ../test_MOM_checksums.out \
+	    || { fail=1 ; tail -n 100 ../test_MOM_checksums.out ../test_MOM_checksums.err ; } ; \
+	  $(TIME) $(MPIRUN) -n 2 $(abspath $<) 2> ../p2.test_MOM_checksums.err > ../p2.test_MOM_checksums.out \
+	    || { fail=1 ; tail -n 100 ../p2.test_MOM_checksums.out ../p2.test_MOM_checksums.err ; } ; \
+	  if [ $$fail -ne 0 ] ; then mv -f ../test_MOM_checksums.out ../test_MOM_checksums.out.failed ; false ; fi
+
 $(BUILD)/unit/gcov.unit.out: $(foreach t,$(UNIT_EXECS),$(WORK)/unit/$(t).out)
 	cd $(@D) \
 	  && gcov -b *.gcda > gcov.unit.out
