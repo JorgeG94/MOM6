@@ -11,19 +11,26 @@
 !! that is required has a closed form that is found here by hand: with c = Kd dt / h**2 the temperatures and
 !! salinities change by -/+ f times their differences, with f = c / (1 + 2 c), and the change in potential energy
 !! is the sum over the two layers of the mass, times the pressure at the center of the layer, times the change in
-!! specific volume, with the column height correction of the module when it is not scaled away.  Inputs are given
-!! in MKS units and converted with the unit scaling and the vertical grid of the test fixture, and results are
-!! returned in MKS units, so that running the tests with dimensional rescaling tests dimensional consistency.
+!! specific volume, with the column height correction of the module when it is not scaled away.  When the
+!! diffusivity is non-zero at adjacent interfaces, or the layers differ in thickness, the energy is found instead
+!! from a direct solution of the tridiagonal equations of the implicit diffusion of the column, in tridiag_energy.
+!! Inputs are given in MKS units and converted with the unit scaling and the vertical grid of the test fixture, and
+!! results are returned in MKS units, so that running the tests with dimensional rescaling tests dimensional
+!! consistency.  The diagnostics that the module posts are read back with read_diag_columns, from the file that
+!! the diagnostics manager writes when it is closed.
 module MOM_diapyc_energy_req_test_utils
 
+use MOM_diag_mediator_tests, only : read_var
 use MOM_diapyc_energy_req, only : diapyc_energy_req_CS, diapyc_energy_req_calc
 use MOM_EOS, only : EOS_type
 use MOM_test_fixture, only : test_fixture_type
+use MOM_testdrive_utils, only : fail
 use MOM_variables, only : thermo_var_ptrs
+use testdrive, only : error_type
 
 implicit none ; private
 
-public :: pair_energy, column_energy
+public :: pair_energy, column_energy, tridiag_energy, read_diag_columns
 
 real, parameter, public :: dz_m = 100.0 !< The thickness of each layer [m]
 real, parameter, public :: dt_s = 1800.0 !< The time step used for the tests [s]
@@ -78,10 +85,10 @@ real function pair_energy(fx, m_lay, Ta, Sa, Tb, Sb, Kd, ht_scale)
 end function pair_energy
 
 !> Call the energy requirement calculation for a column of the vertical grid of the model setup, with layers of
-!! dz_m thickness and the temperatures T_m [degC] and salinities S_m [ppt], or 35 ppt if S_m is absent, and return
-!! the rate of energy use [W m-2].  The diffusivity [m2 s-1] is given at the interfaces.  If may_print is present
-!! and true, the module posts its diagnostics of the column.
-real function column_energy(fx, EOS, CS, T_m, Kd_m2s, S_m, may_print)
+!! dz_m thickness, or h_m if it is present, and the temperatures T_m [degC] and salinities S_m [ppt], or 35 ppt if
+!! S_m is absent, and return the rate of energy use [W m-2].  The diffusivity [m2 s-1] is given at the interfaces.
+!! If may_print is present and true, the module posts its diagnostics of the column.
+real function column_energy(fx, EOS, CS, T_m, Kd_m2s, S_m, may_print, h_m)
   type(test_fixture_type),    intent(in)    :: fx !< The model setup
   type(EOS_type), target,     intent(in)    :: EOS !< The equation of state
   type(diapyc_energy_req_CS), pointer       :: CS !< The control structure of the module
@@ -89,6 +96,7 @@ real function column_energy(fx, EOS, CS, T_m, Kd_m2s, S_m, may_print)
   real,                       intent(in)    :: Kd_m2s(:) !< The diffusivity at the interfaces [m2 s-1]
   real,             optional, intent(in)    :: S_m(:) !< The layer salinities [ppt], 35 ppt if absent
   logical,          optional, intent(in)    :: may_print !< If present and true, post the diagnostics
+  real,             optional, intent(in)    :: h_m(:) !< The layer thicknesses [m], dz_m if absent
   ! Local variables
   type(thermo_var_ptrs) :: tv ! The thermodynamic state
   real :: T(size(T_m)) ! The layer temperatures [C ~> degC]
@@ -105,11 +113,102 @@ real function column_energy(fx, EOS, CS, T_m, Kd_m2s, S_m, may_print)
   else
     S(:) = 35.0 * fx%US%ppt_to_S
   endif
-  h(:) = dz_m * fx%GV%m_to_H ; dz(:) = dz_m * fx%US%m_to_Z
+  if (present(h_m)) then
+    h(:) = h_m(:) * fx%GV%m_to_H ; dz(:) = h_m(:) * fx%US%m_to_Z
+  else
+    h(:) = dz_m * fx%GV%m_to_H ; dz(:) = dz_m * fx%US%m_to_Z
+  endif
   Kd(:) = Kd_m2s(:) * fx%GV%m2_s_to_HZ_T
   call diapyc_energy_req_calc(h, dz, T, S, Kd, energy, dt_s * fx%US%s_to_T, tv, fx%G, fx%GV, fx%US, &
                               may_print=may_print, CS=CS)
   column_energy = energy * (fx%US%RZ_to_kg_m2 * fx%US%L_T_to_m_s**2 * fx%US%s_to_T)
 end function column_energy
+
+!> The rate of energy use [W m-2] by implicit diffusion of temperature in a column with a salinity of 35 ppt and
+!! layers that are dz_m thick, or h_m if it is present, without the column height correction, from a direct
+!! solution of the tridiagonal equations
+!!   (h(k) + Kddt_h(K) + Kddt_h(K+1)) Tf(k) - Kddt_h(K) Tf(k-1) - Kddt_h(K+1) Tf(k+1) = h(k) T0(k)
+!! with Kddt_h(K) = Kd(K) dt / (0.5 (h(k-1) + h(k))), by the Thomas algorithm, and the sum over the layers of the
+!! mass, times the pressure at the layer center, times the change in specific volume.  The diffusivities at the
+!! top and bottom interfaces are not used.
+real function tridiag_energy(fx, T_m, Kd_m2s, h_m)
+  type(test_fixture_type), intent(in) :: fx        !< The model setup
+  real,                    intent(in) :: T_m(:)    !< The initial layer temperatures [degC]
+  real,                    intent(in) :: Kd_m2s(:) !< The diffusivity at the interfaces [m2 s-1]
+  real,          optional, intent(in) :: h_m(:)    !< The layer thicknesses [m], dz_m if absent
+  ! Local variables
+  real :: h(size(T_m)) ! The layer thicknesses [m]
+  real :: Kddt_h(size(Kd_m2s)) ! The diffusivity times the time step over the distance between layer centers [m]
+  real :: c_prime(size(T_m)) ! The upper diagonal of the eliminated system, over its diagonal [nondim]
+  real :: Th_prime(size(T_m)) ! The right hand side of the eliminated system, over its diagonal [degC]
+  real :: Tf(size(T_m)) ! The final layer temperatures [degC]
+  real :: pivot ! The diagonal of the eliminated system [m]
+  real :: g_rho ! The gravitational acceleration times the Boussinesq reference density [Pa m-1]
+  real :: mass ! The mass of a layer [kg m-2]
+  real :: p_lay ! The pressure at the center of a layer [Pa]
+  real :: z_top ! The depth of the top of a layer [m]
+  real :: dSV_dT ! The derivative of specific volume with temperature [m3 kg-1 degC-1]
+  real :: PE ! The change in potential energy [J m-2]
+  integer :: k, nz ! A layer index and the number of layers
+
+  nz = size(T_m)
+  if (present(h_m)) then
+    h(:) = h_m(:)
+  else
+    h(:) = dz_m
+  endif
+  Kddt_h(:) = 0.0
+  do K=2,nz ; Kddt_h(K) = (dt_s * Kd_m2s(K)) / (0.5 * (h(k-1) + h(k))) ; enddo
+
+  ! Eliminate the lower diagonal going down the column.
+  pivot = h(1) + Kddt_h(2)
+  c_prime(1) = -Kddt_h(2) / pivot
+  Th_prime(1) = (h(1) * T_m(1)) / pivot
+  do k=2,nz
+    pivot = (h(k) + (Kddt_h(K) + Kddt_h(K+1))) + Kddt_h(K) * c_prime(k-1)
+    c_prime(k) = -Kddt_h(K+1) / pivot
+    Th_prime(k) = (h(k) * T_m(k) + Kddt_h(K) * Th_prime(k-1)) / pivot
+  enddo
+  ! Substitute back up the column.
+  Tf(nz) = Th_prime(nz)
+  do k=nz-1,1,-1 ; Tf(k) = Th_prime(k) - c_prime(k) * Tf(k+1) ; enddo
+
+  g_rho = (fx%GV%g_Earth * (fx%US%L_to_m**2 * fx%US%m_to_Z * fx%US%s_to_T**2)) * (fx%GV%Rho0 * fx%US%R_to_kg_m3)
+  PE = 0.0 ; z_top = 0.0
+  do k=1,nz
+    mass = (fx%GV%Rho0 * fx%US%R_to_kg_m3) * h(k)
+    p_lay = g_rho * (z_top + 0.5 * h(k))
+    dSV_dT = -drho_dT / ((rho_ref + drho_dT * T_m(k)) + drho_dS * 35.0)**2
+    PE = PE + (mass * p_lay) * (dSV_dT * (Tf(k) - T_m(k)))
+    z_top = z_top + h(k)
+  enddo
+  tridiag_energy = PE / dt_s
+end function tridiag_energy
+
+!> Read a diagnostic that was posted as n_col columns of n_per_col values each from an open diagnostic file, in the
+!! order of the posts, and record a failure if it is not there with that many values.
+subroutine read_diag_columns(error, ncid, name, n_per_col, n_col, values, found)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  integer,                       intent(in)    :: ncid  !< The open netCDF file
+  character(len=*),              intent(in)    :: name  !< The name of the diagnostic
+  integer,                       intent(in)    :: n_per_col !< The number of values in each column
+  integer,                       intent(in)    :: n_col !< The number of columns that were posted
+  real,                          intent(out)   :: values(n_per_col,n_col) !< The values from the file, in the
+                                                        !! MKS units of the diagnostic [a]
+  logical,                       intent(out)   :: found !< True if the diagnostic has the expected size
+  ! Local variables
+  real, allocatable :: flat(:) ! The values in the order of the file [a]
+  integer :: nv ! The number of values in the file
+
+  values(:,:) = 0.0
+  call read_var(ncid, name, flat, nv)
+  found = (nv == n_per_col * n_col)
+  if (found) then
+    values(:,:) = reshape(flat, [n_per_col, n_col])
+  else
+    call fail(error, "Diagnostic "//trim(name)//" is not in the output file with one value per interface "// &
+              "for each post")
+  endif
+end subroutine read_diag_columns
 
 end module MOM_diapyc_energy_req_test_utils

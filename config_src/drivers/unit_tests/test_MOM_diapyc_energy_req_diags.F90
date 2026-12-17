@@ -2,7 +2,8 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
-!> Driver for the unit test of the diagnostics of the energy requirement test driver in MOM_diapyc_energy_req.
+!> Driver for the unit test that requests all of the diagnostics of MOM_diapyc_energy_req and checks that posting
+!! them leaves the energy requirement unchanged.
 program test_MOM_diapyc_energy_req_diags
 
 use MOM_diapyc_energy_req_tests, only : collect_tests => collect_diag_tests

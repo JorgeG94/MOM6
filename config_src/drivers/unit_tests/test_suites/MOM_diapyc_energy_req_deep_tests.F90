@@ -12,16 +12,17 @@
 !! diffusivity is non-zero at a single interior interface only the two layers next to it mix, and the energy has a
 !! closed form, from pair_energy in MOM_diapyc_energy_req_test_utils.  When the diffusivity is non-zero at adjacent
 !! interfaces, the implicit mixing at one interface changes the layers that mix at the next one, so the energy is
-!! found instead from a direct solution of the tridiagonal equations of the implicit diffusion of the column.
+!! found instead from a direct solution of the tridiagonal equations of the implicit diffusion of the column, from
+!! tridiag_energy in the same module.
 module MOM_diapyc_energy_req_deep_tests
 
 use MOM_diag_mediator, only : enable_averaging, disable_averaging, diag_mediator_end
-use MOM_diag_mediator_tests, only : read_var
 use MOM_diapyc_energy_req, only : diapyc_energy_req_CS, diapyc_energy_req_init, diapyc_energy_req_end
-use MOM_diapyc_energy_req_test_utils, only : pair_energy, column_energy, dz_m, dt_s, drho_dT, drho_dS, rho_ref
+use MOM_diapyc_energy_req_test_utils, only : pair_energy, column_energy, tridiag_energy, read_diag_columns
+use MOM_diapyc_energy_req_test_utils, only : dz_m, dt_s
 use MOM_EOS, only : EOS_type, EOS_init
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
-use MOM_testdrive_utils, only : check, check_real, check_real_array, fail
+use MOM_testdrive_utils, only : check, check_real, check_real_array
 use MOM_time_manager, only : time_type, set_time
 use netcdf, only : nf90_open, nf90_close, nf90_noerr, nf90_nowrite
 use testdrive, only : error_type, new_unittest, unittest_type
@@ -101,56 +102,6 @@ subroutine begin(fx, EOS, CS, name, ht_scaling)
   call diapyc_energy_req_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS)
   call EOS_init(fx%PF, EOS, fx%US)
 end subroutine begin
-
-!> The rate of energy use [W m-2] by implicit diffusion of temperature in a column of equal layers with a salinity
-!! of 35 ppt, without the column height correction, from a direct solution of the tridiagonal equations
-!!   (h + Kddt_h(K) + Kddt_h(K+1)) Tf(k) - Kddt_h(K) Tf(k-1) - Kddt_h(K+1) Tf(k+1) = h T0(k)
-!! with the Thomas algorithm, and the sum over the layers of the mass, times the pressure at the layer center, times
-!! the change in specific volume.  The diffusivities at the top and bottom interfaces are not used.
-real function tridiag_energy(fx, T_m, Kd_m2s)
-  type(test_fixture_type), intent(in) :: fx        !< The model setup
-  real,                    intent(in) :: T_m(:)    !< The initial layer temperatures [degC]
-  real,                    intent(in) :: Kd_m2s(:) !< The diffusivity at the interfaces [m2 s-1]
-  ! Local variables
-  real :: Kddt_h(size(Kd_m2s)) ! The diffusivity times the time step over the layer thickness [m]
-  real :: c_prime(size(T_m)) ! The upper diagonal of the eliminated system, over its diagonal [nondim]
-  real :: Th_prime(size(T_m)) ! The right hand side of the eliminated system, over its diagonal [degC]
-  real :: Tf(size(T_m)) ! The final layer temperatures [degC]
-  real :: pivot ! The diagonal of the eliminated system [m]
-  real :: g_rho ! The gravitational acceleration times the Boussinesq reference density [Pa m-1]
-  real :: mass ! The mass of a layer [kg m-2]
-  real :: p_lay ! The pressure at the center of a layer [Pa]
-  real :: dSV_dT ! The derivative of specific volume with temperature [m3 kg-1 degC-1]
-  real :: PE ! The change in potential energy [J m-2]
-  integer :: k, nz ! A layer index and the number of layers
-
-  nz = size(T_m)
-  Kddt_h(:) = 0.0
-  do K=2,nz ; Kddt_h(K) = (dt_s * Kd_m2s(K)) / dz_m ; enddo
-
-  ! Eliminate the lower diagonal going down the column.
-  pivot = dz_m + Kddt_h(2)
-  c_prime(1) = -Kddt_h(2) / pivot
-  Th_prime(1) = (dz_m * T_m(1)) / pivot
-  do k=2,nz
-    pivot = (dz_m + (Kddt_h(K) + Kddt_h(K+1))) + Kddt_h(K) * c_prime(k-1)
-    c_prime(k) = -Kddt_h(K+1) / pivot
-    Th_prime(k) = (dz_m * T_m(k) + Kddt_h(K) * Th_prime(k-1)) / pivot
-  enddo
-  ! Substitute back up the column.
-  Tf(nz) = Th_prime(nz)
-  do k=nz-1,1,-1 ; Tf(k) = Th_prime(k) - c_prime(k) * Tf(k+1) ; enddo
-
-  g_rho = (fx%GV%g_Earth * (fx%US%L_to_m**2 * fx%US%m_to_Z * fx%US%s_to_T**2)) * (fx%GV%Rho0 * fx%US%R_to_kg_m3)
-  mass = fx%GV%Rho0 * fx%US%R_to_kg_m3 * dz_m
-  PE = 0.0
-  do k=1,nz
-    p_lay = g_rho * ((real(k) - 0.5) * dz_m)
-    dSV_dT = -drho_dT / ((rho_ref + drho_dT * T_m(k)) + drho_dS * 35.0)**2
-    PE = PE + (mass * p_lay) * (dSV_dT * (Tf(k) - T_m(k)))
-  enddo
-  tridiag_energy = PE / dt_s
-end function tridiag_energy
 
 !> Diffusion across any one interface of a stable column of eight layers, with and without the column height
 !! correction, is the energy of mixing the two layers next to the interface.  With the full column height
@@ -262,7 +213,7 @@ subroutine test_orderings(error)
   type(diapyc_energy_req_CS), pointer :: CS ! The control structure
   type(time_type) :: t_post(2) ! The times of the posts of the two columns
   character(len=40) :: names(4) ! The names of the diagnostics of the four orderings
-  real, allocatable :: values(:) ! The energy requirements at the interfaces from the file [J m-2]
+  real :: values(9,2) ! The energy requirements at the interfaces of the two columns from the file [J m-2]
   real :: T_col(8,2) ! The layer temperatures of the two columns [degC]
   real :: Kd_col(9,2) ! The interface diffusivities of the two columns [m2 s-1]
   real :: E ! The energy requirement that is returned [W m-2]
@@ -270,7 +221,8 @@ subroutine test_orderings(error)
   real :: PE_sum ! The sum over the interfaces of the energy requirements from the file [J m-2]
   real :: PE_abs ! The sum over the interfaces of the magnitudes of the energy requirements [J m-2]
   integer :: ncid, ierr ! The netCDF file and an error code
-  integer :: n, nv, K, m ! An ordering index, the number of values in the file, an interface index and a column
+  integer :: n, K, m ! An ordering index, an interface index and a column
+  logical :: found ! True if a diagnostic is in the file with the expected size
   character(len=12) :: label ! A description of the column
 
   call begin(fx, EOS, CS, "er_deep_orderings", '0.0')
@@ -297,17 +249,13 @@ subroutine test_orderings(error)
   call check(error, ierr == nf90_noerr, more="the diagnostic file can be opened")
   if (ierr == nf90_noerr) then
     do n=1,4
-      call read_var(ncid, trim(names(n)), values, nv)
-      if (nv /= 2 * (fx%GV%ke + 1)) then
-        call fail(error, "Diagnostic "//trim(names(n))//" is not in the output file with one value per "// &
-                  "interface at each of two times")
-        cycle
-      endif
+      call read_diag_columns(error, ncid, trim(names(n)), fx%GV%ke+1, 2, values, found)
+      if (.not.found) cycle
       do m=1,2
         PE_sum = 0.0 ; PE_abs = 0.0
         do K=1,fx%GV%ke+1
-          PE_sum = PE_sum + values((m-1)*(fx%GV%ke+1) + K)
-          PE_abs = PE_abs + abs(values((m-1)*(fx%GV%ke+1) + K))
+          PE_sum = PE_sum + values(K,m)
+          PE_abs = PE_abs + abs(values(K,m))
         enddo
         write(label, '("column ",i1)') m
         call check_real(error, PE_sum, PE_ref(m), thr=1.0e-6*PE_abs, more="the sum over "//trim(label)// &
@@ -331,11 +279,12 @@ subroutine test_kd_units(error)
   type(EOS_type) :: EOS ! The equation of state
   type(diapyc_energy_req_CS), pointer :: CS ! The control structure
   type(time_type) :: t_post ! The time of the post
-  real, allocatable :: values(:) ! The values of a diagnostic from the file [m2 s-1] or [m]
+  real :: values(9,1) ! The values of a diagnostic from the file [m2 s-1] or [m]
   real :: Kddt_m(9) ! The expected coupling coefficients [m]
   real :: E ! The energy requirement that is returned [W m-2]
   integer :: ncid, ierr ! The netCDF file and an error code
-  integer :: nv, K ! The number of values in the file and an interface index
+  integer :: K ! An interface index
+  logical :: found ! True if a diagnostic is in the file with the expected size
 
   call begin(fx, EOS, CS, "er_deep_kd_units", '0.0')
   call check(error, (CS%id_Kd > 0) .and. (CS%id_Kddt > 0), .true., &
@@ -352,20 +301,12 @@ subroutine test_kd_units(error)
   ierr = nf90_open("unit_test_diags.nc", nf90_nowrite, ncid)
   call check(error, ierr == nf90_noerr, more="the diagnostic file can be opened")
   if (ierr == nf90_noerr) then
-    call read_var(ncid, 'EnReqTest_Kddt', values, nv)
-    if (nv /= 9) then
-      call fail(error, "Diagnostic EnReqTest_Kddt is not in the output file with one value per interface")
-    else
-      call check_real_array(error, values, Kddt_m, thr=1.0e-6*maxval(Kddt_m), &
-                            more="the coupling coefficients Kd dt / dz in the file [m]")
-    endif
-    call read_var(ncid, 'EnReqTest_Kd', values, nv)
-    if (nv /= 9) then
-      call fail(error, "Diagnostic EnReqTest_Kd is not in the output file with one value per interface")
-    else
-      call check_real_array(error, values, Kd_adj, thr=1.0e-6*maxval(Kd_adj), &
-                            more="the diffusivities in the file [m2 s-1]"//issue_enreq_kd)
-    endif
+    call read_diag_columns(error, ncid, 'EnReqTest_Kddt', 9, 1, values, found)
+    if (found) call check_real_array(error, values(:,1), Kddt_m, thr=1.0e-6*maxval(Kddt_m), &
+                                     more="the coupling coefficients Kd dt / dz in the file [m]")
+    call read_diag_columns(error, ncid, 'EnReqTest_Kd', 9, 1, values, found)
+    if (found) call check_real_array(error, values(:,1), Kd_adj, thr=1.0e-6*maxval(Kd_adj), &
+                                     more="the diffusivities in the file [m2 s-1]"//issue_enreq_kd)
     ierr = nf90_close(ncid)
   endif
   call diapyc_energy_req_end(CS)
