@@ -7,7 +7,8 @@
 !! The tests use the shared grid of the test fixture (a flat 4 x 3 x 5 Cartesian grid), a linear equation of
 !! state, rho = 1000 - 0.2 T + 0.8 S, and columns of five 100 m thick layers.  When the diffusivity is non-zero at
 !! a single interior interface, the implicit diffusion mixes only the two layers next to that interface, and the
-!! energy that is required has a closed form that is found here by hand: with equal layer thicknesses h and
+!! energy that is required has a closed form, which pair_energy in MOM_diapyc_energy_req_test_utils (shared with
+!! the tests of a deeper column) finds by hand: with equal layer thicknesses h and
 !! c = Kd dt / h**2, the temperatures change by -/+ f dT with f = c / (1 + 2 c), and the change in potential energy is
 !! the sum over the two layers of the mass, times the pressure at the center of the layer, times the change in
 !! specific volume.  The diffusivities are kept small enough that the limit that the code puts on Kd dt / dz is not
@@ -16,8 +17,9 @@
 !! units, so that running the suite with dimensional rescaling tests dimensional consistency.
 module MOM_diapyc_energy_req_tests
 
-use MOM_diapyc_energy_req, only : diapyc_energy_req_CS, diapyc_energy_req_init, diapyc_energy_req_calc
+use MOM_diapyc_energy_req, only : diapyc_energy_req_CS, diapyc_energy_req_init
 use MOM_diapyc_energy_req, only : diapyc_energy_req_test, diapyc_energy_req_end
+use MOM_diapyc_energy_req_test_utils, only : pair_energy, column_energy, dz_m, dt_s
 use MOM_EOS, only : EOS_type, EOS_init
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
 use MOM_testdrive_utils, only : check, check_real, check_real_array
@@ -27,12 +29,6 @@ use testdrive, only : error_type, new_unittest, unittest_type
 implicit none ; private
 
 public :: collect_tests, collect_diag_tests
-
-real, parameter :: dz_m = 100.0 !< The thickness of each layer [m]
-real, parameter :: dt_s = 1800.0 !< The time step used for the tests [s]
-real, parameter :: drho_dT = -0.2 !< The derivative of density with temperature of the linear EOS [kg m-3 degC-1]
-real, parameter :: drho_dS = 0.8 !< The derivative of density with salinity of the linear EOS [kg m-3 ppt-1]
-real, parameter :: rho_ref = 1000.0 !< The density of the linear EOS at zero temperature and salinity [kg m-3]
 
 !> The state and equation of state of a test
 type :: er_case
@@ -103,67 +99,18 @@ subroutine finish(fx, c)
   call test_fixture_end(fx)
 end subroutine finish
 
-!> The gravitational acceleration in MKS units [m s-2]
-real function g_mks(fx)
-  type(test_fixture_type), intent(in) :: fx !< The model setup
-
-  g_mks = fx%GV%g_Earth * (fx%US%L_to_m**2 * fx%US%m_to_Z * fx%US%s_to_T**2)
-end function g_mks
-
 !> Call the energy requirement calculation for a column of five layers of the test state, and return the
 !! rate of energy use in MKS units [W m-2].  The diffusivity [m2 s-1] is given at the interior interfaces.
-real function column_energy(fx, c, Kd_m2s)
+real function case_energy(fx, c, Kd_m2s)
   type(test_fixture_type), intent(in)    :: fx     !< The model setup
-  type(er_case),           intent(inout) :: c      !< The state and structures of the test
+  type(er_case), target,   intent(inout) :: c      !< The state and structures of the test
   real,                    intent(in)    :: Kd_m2s(:) !< The diffusivity at the five interfaces [m2 s-1]
-  real :: Kd(size(Kd_m2s)) ! The diffusivity [H Z T-1 ~> m2 s-1 or kg m-1 s-1]
-  real :: dz(fx%GV%ke) ! The vertical distance across layers [Z ~> m]
-  real :: energy ! The rate of energy use [R Z L2 T-3 ~> W m-2]
   integer :: i, j ! Indices of the column used
 
   i = fx%G%isc ; j = fx%G%jsc
-  dz(:) = dz_m * fx%US%m_to_Z
-  Kd(:) = Kd_m2s(:) * fx%GV%m2_s_to_HZ_T
-  call diapyc_energy_req_calc(c%h3(i,j,:), dz, c%T3(i,j,:), c%S3(i,j,:), Kd, energy, dt_s * fx%US%s_to_T, &
-                              c%tv, fx%G, fx%GV, fx%US, CS=c%CS)
-  column_energy = energy * (fx%US%RZ_to_kg_m2 * fx%US%L_T_to_m_s**2 * fx%US%s_to_T)
-end function column_energy
-
-!> The rate of energy use in MKS units [W m-2] for diffusion at the interface between layers 2 and 3 of the
-!! column, from a hand calculation of the mixing of the two layers.  The column height correction is scaled by
-!! ht_scale, as it is by ENERGY_REQ_COL_HT_SCALING.
-real function pair_energy(fx, Ta, Sa, Tb, Sb, Kd, ht_scale)
-  type(test_fixture_type), intent(in) :: fx !< The model setup
-  real,                    intent(in) :: Ta !< The temperature of layer 2 [degC]
-  real,                    intent(in) :: Sa !< The salinity of layer 2 [ppt]
-  real,                    intent(in) :: Tb !< The temperature of layer 3 [degC]
-  real,                    intent(in) :: Sb !< The salinity of layer 3 [ppt]
-  real,                    intent(in) :: Kd !< The diffusivity at the interface [m2 s-1]
-  real,                    intent(in) :: ht_scale !< The scaling of the column height correction [nondim]
-  real :: c, f ! The diffusive coupling Kd dt / dz**2 and its implicit mixing fraction c/(1+2c) [nondim]
-  real :: rho_a, rho_b ! The densities of the two layers [kg m-3]
-  real :: m, pa, pb, p_int ! The mass of a layer [kg m-2] and the pressures at layer centers and the interface [Pa]
-  real :: dTa, dTb, dSa, dSb ! The changes in temperature [degC] and salinity [ppt] of the two layers
-  real :: dsv_dT_a, dsv_dT_b, dsv_dS_a, dsv_dS_b ! Specific volume derivatives [m3 kg-1 degC-1] and [m3 kg-1 ppt-1]
-  real :: PE, ht_chg ! The potential energy change [J m-2] and the scaled column height change [m]
-
-  c = Kd * dt_s / dz_m**2
-  f = c / (1.0 + 2.0 * c)
-  dTa = -f * (Ta - Tb) ; dTb = f * (Ta - Tb)
-  dSa = -f * (Sa - Sb) ; dSb = f * (Sa - Sb)
-  rho_a = rho_ref + drho_dT * Ta + drho_dS * Sa
-  rho_b = rho_ref + drho_dT * Tb + drho_dS * Sb
-  dsv_dT_a = -drho_dT / rho_a**2 ; dsv_dS_a = -drho_dS / rho_a**2
-  dsv_dT_b = -drho_dT / rho_b**2 ; dsv_dS_b = -drho_dS / rho_b**2
-  m = fx%GV%Rho0 * fx%US%R_to_kg_m3 * dz_m
-  pa = g_mks(fx) * (fx%GV%Rho0 * fx%US%R_to_kg_m3) * 1.5 * dz_m
-  pb = g_mks(fx) * (fx%GV%Rho0 * fx%US%R_to_kg_m3) * 2.5 * dz_m
-  p_int = g_mks(fx) * (fx%GV%Rho0 * fx%US%R_to_kg_m3) * 2.0 * dz_m
-  PE = m * (pa * (dsv_dT_a * dTa + dsv_dS_a * dSa) + pb * (dsv_dT_b * dTb + dsv_dS_b * dSb))
-  ht_chg = ht_scale * m * ((dsv_dT_a * dTa + dsv_dS_a * dSa) + (dsv_dT_b * dTb + dsv_dS_b * dSb))
-  if (ht_chg < 0.0) PE = PE - p_int * ht_chg
-  pair_energy = PE / dt_s
-end function pair_energy
+  case_energy = column_energy(fx, c%EOS, c%CS, c%T3(i,j,:) * fx%US%C_to_degC, Kd_m2s, &
+                              S_m=c%S3(i,j,:) * fx%US%S_to_ppt)
+end function case_energy
 
 !> Every parameter that is set in the parameter file is read, with its default when it is not.
 subroutine test_init(error)
@@ -220,7 +167,7 @@ subroutine test_zero_kd(error)
 
   call begin(fx, c, "er_zero_kd", [character(len=60) ::])
   do k=1,fx%GV%ke ; c%T3(:,:,k) = (20.0 - 3.0 * real(k)) * fx%US%degC_to_C ; enddo
-  call check_real(error, column_energy(fx, c, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), 0.0, thr=1.0e-30, &
+  call check_real(error, case_energy(fx, c, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), 0.0, thr=1.0e-30, &
                   more="a stratified column with no diffusivity needs no energy")
   call finish(fx, c)
 end subroutine test_zero_kd
@@ -233,7 +180,7 @@ subroutine test_unstratified(error)
   type(er_case), target :: c ! The state and structures of the test
 
   call begin(fx, c, "er_unstratified", [character(len=60) ::])
-  call check_real(error, column_energy(fx, c, [0.0, 1.0e-2, 1.0, 1.0e-1, 5.0, 0.0]), 0.0, thr=1.0e-12, &
+  call check_real(error, case_energy(fx, c, [0.0, 1.0e-2, 1.0, 1.0e-1, 5.0, 0.0]), 0.0, thr=1.0e-12, &
                   more="a uniform column needs no energy for any diffusivity")
   call finish(fx, c)
 end subroutine test_unstratified
@@ -254,8 +201,8 @@ subroutine test_two_layer(error)
   Kds = [1.0e-4, 1.0e-2, 1.0e-1, 1.0]
   E_prev = 0.0
   do n=1,size(Kds)
-    E = column_energy(fx, c, [0.0, 0.0, Kds(n), 0.0, 0.0, 0.0])
-    call check_real(error, E, pair_energy(fx, 10.0, 35.0, 6.0, 35.0, Kds(n), 0.0), rel=.true., thr=1.0e-8, &
+    E = case_energy(fx, c, [0.0, 0.0, Kds(n), 0.0, 0.0, 0.0])
+    call check_real(error, E, pair_energy(fx, 2, 10.0, 35.0, 6.0, 35.0, Kds(n), 0.0), rel=.true., thr=1.0e-8, &
                     more="two-layer mixing energy by hand, Kd index "//char(ichar('0') + n))
     call check(error, E > E_prev, .true., more="the energy requirement increases with diffusivity, Kd index "// &
                char(ichar('0') + n))
@@ -281,8 +228,8 @@ subroutine test_col_ht(error)
     call begin(fx, c, "er_col_ht", ([character(len=60) :: 'ENERGY_REQ_COL_HT_SCALING = '//trim(real_str(scale_n(n)))]))
     c%T3(:,:,1:2) = 12.0 * fx%US%degC_to_C
     c%T3(:,:,3:5) = 4.0 * fx%US%degC_to_C
-    E(n) = column_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
-    call check_real(error, E(n), pair_energy(fx, 12.0, 35.0, 4.0, 35.0, 1.0, scale_n(n)), rel=.true., thr=1.0e-8, &
+    E(n) = case_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+    call check_real(error, E(n), pair_energy(fx, 2, 12.0, 35.0, 4.0, 35.0, 1.0, scale_n(n)), rel=.true., thr=1.0e-8, &
                     more="two-layer mixing energy with the column height scaling "//trim(real_str(scale_n(n))))
     call finish(fx, c)
   enddo
@@ -312,9 +259,9 @@ subroutine test_unstable(error)
   call begin(fx, c, "er_unstable", [character(len=60) :: 'ENERGY_REQ_COL_HT_SCALING = 0.0'])
   c%T3(:,:,1:2) = 5.0 * fx%US%degC_to_C
   c%T3(:,:,3:5) = 9.0 * fx%US%degC_to_C
-  E = column_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+  E = case_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
   call check(error, E < 0.0, .true., more="mixing dense water over light water releases energy")
-  call check_real(error, E, pair_energy(fx, 5.0, 35.0, 9.0, 35.0, 1.0, 0.0), rel=.true., thr=1.0e-8, &
+  call check_real(error, E, pair_energy(fx, 2, 5.0, 35.0, 9.0, 35.0, 1.0, 0.0), rel=.true., thr=1.0e-8, &
                   more="the energy released by mixing an unstable pair, by hand")
   call finish(fx, c)
 end subroutine test_unstable
@@ -330,15 +277,15 @@ subroutine test_salinity(error)
   call begin(fx, c, "er_salinity", [character(len=60) :: 'ENERGY_REQ_COL_HT_SCALING = 0.0'])
   ! The layers below are saltier, and so denser, than those above, with the same temperature.
   c%S3(:,:,3:5) = 36.0 * fx%US%ppt_to_S
-  E = column_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
-  call check_real(error, E, pair_energy(fx, 10.0, 35.0, 10.0, 36.0, 1.0, 0.0), rel=.true., thr=1.0e-8, &
+  E = case_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+  call check_real(error, E, pair_energy(fx, 2, 10.0, 35.0, 10.0, 36.0, 1.0, 0.0), rel=.true., thr=1.0e-8, &
                   more="salinity step mixing energy by hand")
   call check(error, E > 0.0, .true., more="mixing a salinity stratification needs energy")
   ! Warmer and saltier below, with a salinity increase that balances the density decrease from the warming, so
   ! the density is uniform: drho = -0.2 dT + 0.8 dS = 0 for dT = 4 dS.
   c%T3(:,:,3:5) = 14.0 * fx%US%degC_to_C
-  E = column_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
-  call check_real(error, E, pair_energy(fx, 10.0, 35.0, 14.0, 36.0, 1.0, 0.0), rel=.true., thr=1.0e-8, &
+  E = case_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+  call check_real(error, E, pair_energy(fx, 2, 10.0, 35.0, 14.0, 36.0, 1.0, 0.0), rel=.true., thr=1.0e-8, &
                   more="mixing of layers with compensating temperature and salinity, by hand")
   call finish(fx, c)
 end subroutine test_salinity
@@ -404,7 +351,7 @@ subroutine test_diagnostics(error)
   call check(error, c%CS%id_zInt > 0, .true., more="the interface heights are requested")
   call enable_averaging(dt_s * fx%US%s_to_T, fx%Time, fx%diag)
   call diapyc_energy_req_test(c%h3, dt_s * fx%US%s_to_T, c%tv, fx%G, fx%GV, fx%US, c%CS, c%Kd3)
-  E1 = column_energy(fx, c, [0.0, 1.0e-3, 1.0e-3, 1.0e-3, 1.0e-3, 0.0])
+  E1 = case_energy(fx, c, [0.0, 1.0e-3, 1.0e-3, 1.0e-3, 1.0e-3, 0.0])
   call disable_averaging(fx%diag)
   ids = [c%CS%id_ERt, c%CS%id_ERb, c%CS%id_ERc, c%CS%id_ERh, c%CS%id_Kddt, c%CS%id_Kd, c%CS%id_CHCt, &
          c%CS%id_CHCb, c%CS%id_CHCc, c%CS%id_CHCh, c%CS%id_T0, c%CS%id_Tf, c%CS%id_S0, c%CS%id_Sf, &
@@ -413,7 +360,7 @@ subroutine test_diagnostics(error)
   c%CS%id_Kd = -1 ; c%CS%id_CHCt = -1 ; c%CS%id_CHCb = -1 ; c%CS%id_CHCc = -1 ; c%CS%id_CHCh = -1
   c%CS%id_T0 = -1 ; c%CS%id_Tf = -1 ; c%CS%id_S0 = -1 ; c%CS%id_Sf = -1 ; c%CS%id_N2_0 = -1
   c%CS%id_N2_f = -1 ; c%CS%id_h = -1 ; c%CS%id_zInt = -1
-  E2 = column_energy(fx, c, [0.0, 1.0e-3, 1.0e-3, 1.0e-3, 1.0e-3, 0.0])
+  E2 = case_energy(fx, c, [0.0, 1.0e-3, 1.0e-3, 1.0e-3, 1.0e-3, 0.0])
   call check_real(error, E2, E1, thr=0.0, more="the energy requirement is unchanged by the diagnostics")
   call check(error, E1 > 0.0, .true., more="a stable column with diffusivity needs energy")
   c%CS%id_ERt = ids(1) ; c%CS%id_ERb = ids(2) ; c%CS%id_ERc = ids(3) ; c%CS%id_ERh = ids(4)
