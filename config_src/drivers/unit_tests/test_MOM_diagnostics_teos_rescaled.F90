@@ -24,7 +24,8 @@ call set_test_diagnostics([character(len=60) :: &
     'ocean_model:chcint', 'ocean_model:phcint', 'ocean_model:rhopot0', 'ocean_model:rhopot2', &
     'ocean_model:rhoinsitu', 'ocean_model:drho_dT', 'ocean_model:drho_dS', 'ocean_model:mass_wt', &
     'ocean_model:col_mass', 'ocean_model:pbo', 'ocean_model:SST', 'ocean_model:conSST', 'ocean_model:SSS', &
-    'ocean_model:absSSS', 'ocean_model:SST_sq', 'ocean_model:SSS_sq'])
+    'ocean_model:absSSS', 'ocean_model:e', 'ocean_model:e_D', 'ocean_model:col_height', 'ocean_model:t20d', &
+    'ocean_model:t17d'])
 call test_infra_init()
 call set_test_grid_params([character(len=23) :: 'F_0 = 1.0e-4', 'BETA = 1.0e-11', 'BOUSSINESQ = False', &
                            'SEMI_BOUSSINESQ = False'], rescaled=.true.)
