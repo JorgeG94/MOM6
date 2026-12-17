@@ -827,6 +827,18 @@ $(WORK)/unit/test_MOM_checksums.out: $(BUILD)/unit/test_MOM_checksums
 	    || { fail=1 ; tail -n 100 ../p2.test_MOM_checksums.out ../p2.test_MOM_checksums.err ; } ; \
 	  if [ $$fail -ne 0 ] ; then mv -f ../test_MOM_checksums.out ../test_MOM_checksums.out.failed ; false ; fi
 
+# The tests of the sums of MOM_coms also run on two cores, which covers the sums across PEs, the
+# sums on one PE and the overflows of sums across PEs.  As for the checksum tests, both runs always
+# happen, and if either fails the one-core report is kept as test_MOM_coms_more.out.failed.
+$(WORK)/unit/test_MOM_coms_more.out: $(BUILD)/unit/test_MOM_coms_more
+	@mkdir -p $(@D)/test_MOM_coms_more
+	cd $(@D)/test_MOM_coms_more ; fail=0 ; \
+	  $(TIME) $(MPIRUN) -n 1 $(abspath $<) 2> ../test_MOM_coms_more.err > ../test_MOM_coms_more.out \
+	    || { fail=1 ; tail -n 100 ../test_MOM_coms_more.out ../test_MOM_coms_more.err ; } ; \
+	  $(TIME) $(MPIRUN) -n 2 $(abspath $<) 2> ../p2.test_MOM_coms_more.err > ../p2.test_MOM_coms_more.out \
+	    || { fail=1 ; tail -n 100 ../p2.test_MOM_coms_more.out ../p2.test_MOM_coms_more.err ; } ; \
+	  if [ $$fail -ne 0 ] ; then mv -f ../test_MOM_coms_more.out ../test_MOM_coms_more.out.failed ; false ; fi
+
 $(BUILD)/unit/gcov.unit.out: $(foreach t,$(UNIT_EXECS),$(WORK)/unit/$(t).out)
 	cd $(@D) \
 	  && gcov -b *.gcda > gcov.unit.out
