@@ -1,0 +1,13 @@
+#!/bin/sh
+# Wrapper for running a single MOM6 unit test executable under ctest.
+#
+# The tests run through this wrapper so that every invocation starts from a
+# clean working directory: tests that use the test fixture write FMS and
+# parameter files (input.nml, *_input, MOM_parameter_doc.*, FMS logfiles) into
+# their working directory, and stale files from a previous run can change the
+# behavior of a test that re-reads what it writes, notably
+# test_MOM_file_parser (this mirrors the cleanup in .testing/Makefile).
+#
+# Usage: run_mom6_unit_test.sh <launcher> [launcher args...] <executable>
+rm -f input.nml logfile.0000*.out *_input MOM_parameter_doc.*
+exec "$@"
