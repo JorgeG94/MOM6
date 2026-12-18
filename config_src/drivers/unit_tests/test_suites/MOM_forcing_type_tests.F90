@@ -15,6 +15,10 @@
 !! fluxes are positive into the ocean): net heat is the sum of the radiative and turbulent heat fluxes, less the
 !! penetrating shortwave radiation, divided by the heat capacity; net mass is the sum of the water fluxes; and so on.
 !! Comparing results in MKS units means that a run with dimensional rescaling tests the consistency of the units.
+!!
+!! Two tests are collected separately, because they fail until bugs in the code that they test are fixed:
+!! collect_runoff_enthalpy_tests (#246, run by test_MOM_forcing_type_runoff_enthalpy) and
+!! collect_spprint_tests (#247, run by test_MOM_forcing_type_spprint).
 module MOM_forcing_type_tests
 
 use MOM_EOS, only : EOS_type, EOS_init
@@ -27,17 +31,19 @@ use MOM_forcing_type, only : get_net_mass_forcing, rotate_forcing, rotate_mech_f
 use MOM_forcing_type, only : homogenize_mech_forcing, MOM_forcing_chksum, MOM_mech_forcing_chksum
 use MOM_forcing_type, only : forcing_SinglePointPrint
 use MOM_grid, only : ocean_grid_type
+use MOM_interface_heights, only : calc_derived_thermo
 use MOM_opacity, only : opacity_CS, optics_type, opacity_init, opacity_end
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
-use MOM_testdrive_utils, only : check, check_real, check_real_array
+use MOM_testdrive_utils, only : check, check_real, check_real_array, remove_file
 use MOM_variables, only : thermo_var_ptrs
 use testdrive, only : error_type, new_unittest, unittest_type
+use, intrinsic :: iso_fortran_env, only : error_unit
 
 implicit none ; private
 
 #include <MOM_memory.h>
 
-public :: collect_tests
+public :: collect_tests, collect_runoff_enthalpy_tests, collect_spprint_tests
 
 real, parameter :: dt_s = 1800.0     !< The time step used for the tests [s]
 real, parameter :: layer_m = 20.0    !< The thickness of each layer [m]
@@ -54,6 +60,12 @@ character(len=60), parameter :: eos_lines(8) = [ character(len=60) :: 'EQN_OF_ST
 character(len=60), parameter :: optics_lines(5) = [ character(len=60) :: 'VAR_PEN_SW = False', &
     'EXP_OPACITY_SCHEME = "SINGLE_EXP"', 'PEN_SW_SCALE = 30.0', 'PEN_SW_FRAC = 0.6', 'PEN_SW_NBANDS = 1'] !< The
                        !! parameters of the penetrating shortwave radiation
+character(len=60), parameter :: optics3_lines(3) = [ character(len=60) :: 'VAR_PEN_SW = True', &
+    'OPACITY_SCHEME = "MANIZZA_05"', 'PEN_SW_NBANDS = 3'] !< Parameters for three bands of penetrating shortwave
+                       !! radiation (the opacity scheme only sets the number of bands that is allowed, as the tests
+                       !! set the shortwave radiation and opacity of each band themselves)
+integer, parameter :: line_len = 200  !< The length of a line of output that is captured
+integer, parameter :: max_lines = 200 !< The maximum number of lines of output that are captured
 
 ! The identifiers of the components of the fluxes that are set by fm
 integer, parameter :: iSW = 1, iLW = 2, iLAT = 3, iSENS = 4, iSIMH = 5, iHADD = 6 !< The heat fluxes: shortwave,
@@ -97,6 +109,8 @@ subroutine collect_tests(tests)
     new_unittest("extractFluxes1d: shallow ocean scaling, rates and the shortwave warning", test_extract_scaling), &
     new_unittest("extractFluxes1d: runoff and calving with their own heat content", test_extract_river), &
     new_unittest("extractFluxes1d: heat content of mass fluxes from the coupler", test_extract_enthalpy), &
+    new_unittest("extractFluxes1d and calculateBuoyancyFlux1d with three bands of shortwave radiation", &
+                 test_extract_bands), &
     new_unittest("calculateBuoyancyFlux1d and 2d follow the linear equation of state", test_buoyancy), &
     new_unittest("find_ustar from ustar, from tau_mag and from tau_mag with the specific volume", test_find_ustar), &
     new_unittest("fluxes_accumulate and forcing_accumulate time average the fluxes", test_accumulate), &
@@ -109,6 +123,24 @@ subroutine collect_tests(tests)
                  test_homogenize_mech), &
     new_unittest("check sums and debugging prints do not change the fluxes", test_chksum) ]
 end subroutine collect_tests
+
+!> Collect the test of the heat content of runoff and calving when the heat content of the mass fluxes is provided
+!! by the coupler.  This is run by its own driver, test_MOM_forcing_type_runoff_enthalpy, because it fails until
+!! #246 is fixed.
+subroutine collect_runoff_enthalpy_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("extractFluxes1d: the heat content of runoff and calving from the coupler is counted once", &
+                         test_runoff_enthalpy) ]
+end subroutine collect_runoff_enthalpy_tests
+
+!> Collect the test of the labels of the debugging print of the fluxes at a point.  This is run by its own driver,
+!! test_MOM_forcing_type_spprint, because it fails until #247 is fixed.
+subroutine collect_spprint_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("forcing_SinglePointPrint labels each field with its own name", test_spprint) ]
+end subroutine collect_spprint_tests
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Helpers
@@ -228,13 +260,59 @@ subroutine load_fluxes(fx, fl)
   call put_field(fl%heat_content_fprec, iHCFP, QW, is, js) ; call put_field(fl%heat_content_cond, iHCCOND, QW, is, js)
 end subroutine load_fluxes
 
+!> The fraction of the shortwave radiation that penetrates in a band [nondim]: pen_frac with a single band, or
+!! 0.3, 0.2 and 0.1 for the three bands, which add up to pen_frac
+real function band_frac(n, nbands)
+  integer, intent(in) :: n      !< The band
+  integer, intent(in) :: nbands !< The number of bands, 1 or 3
+
+  if (nbands == 1) then ; band_frac = pen_frac ; else ; band_frac = 0.1*real(4-n) ; endif
+end function band_frac
+
+!> The e-folding depth of the penetrating shortwave radiation in a band [m]: pen_scale, pen_scale/2 and
+!! pen_scale/3 for the first three bands
+real function band_scale(n)
+  integer, intent(in) :: n !< The band
+
+  band_scale = pen_scale / real(n)
+end function band_scale
+
+!> The temperature of a layer [degC], which is T_top in the top layer and 2 degC colder in each layer below
+real function T_layer(k)
+  integer, intent(in) :: k !< The layer
+
+  T_layer = 14.0 - 2.0*real(k)
+end function T_layer
+
+!> The depth of an interface below the surface [m].  When Boussinesq this is the sum of the thicknesses of the
+!! layers above it, each layer_m.  When not Boussinesq the layers have a mass per unit area of layer_m times the
+!! Boussinesq reference density, and their thickness is that mass divided by their density with the linear
+!! equation of state, rho = 1000 - 0.2 T + 0.8 S.
+real function interface_depth(fx, K)
+  type(test_fixture_type), intent(in) :: fx !< The model setup
+  integer, intent(in) :: K !< The interface, 1 at the surface
+  integer :: k2
+
+  interface_depth = 0.0
+  do k2=1,K-1
+    if (fx%GV%Boussinesq) then
+      interface_depth = interface_depth + layer_m
+    else
+      interface_depth = interface_depth + (layer_m * rho0_mks(fx)) / (1000.0 - 0.2*T_layer(k2) + 0.8*S_ref)
+    endif
+  enddo
+end function interface_depth
+
 !> Allocate the thermodynamic state, optics and fluxes, with fluxes set by load_fluxes.  The penetrating shortwave
-!! radiation of the optics is pen_frac of the shortwave flux, with an e-folding scale of pen_scale in a single band.
+!! radiation of each band of the optics is band_frac of the shortwave flux, with an e-folding scale of band_scale,
+!! so a single band has pen_frac of the shortwave flux and an e-folding scale of pen_scale.  When not Boussinesq the
+!! specific volume of the layers is set from the equation of state, as the model does, so that the vertical extent
+!! of the layers depends on their density.
 subroutine set_up_state(fx, st, hevap)
   type(test_fixture_type), target, intent(in) :: fx !< The model setup, with the parameters of the test
   type(flux_state), target, intent(inout) :: st !< The state, which is allocated here
   logical, intent(in) :: hevap !< If true, the heat content of evaporation is provided by the coupler
-  integer :: i, j, k, isd, ied, jsd, jed, nz
+  integer :: i, j, k, n, nb, isd, ied, jsd, jed, nz
 
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed ; nz = fx%GV%ke
   call EOS_init(fx%PF, st%EOS, fx%US)
@@ -242,18 +320,23 @@ subroutine set_up_state(fx, st, hevap)
   allocate(st%tv%T(isd:ied,jsd:jed,nz), source=0.0)
   allocate(st%tv%S(isd:ied,jsd:jed,nz), source=S_ref*fx%US%ppt_to_S)
   allocate(st%tv%TempxPmE(isd:ied,jsd:jed), source=0.0)
-  do k=1,nz ; st%tv%T(:,:,k) = (14.0 - 2.0*real(k)) * fx%US%degC_to_C ; enddo
+  do k=1,nz ; st%tv%T(:,:,k) = T_layer(k) * fx%US%degC_to_C ; enddo
   st%tv%eqn_of_state => st%EOS
   st%tv%C_p = Cp_mks * fx%US%J_kg_to_Q * fx%US%C_to_degC
+  if (.not.fx%GV%Boussinesq) then
+    allocate(st%tv%SpV_avg(isd:ied,jsd:jed,nz), source=0.0)
+    call calc_derived_thermo(st%tv, st%h, fx%G, fx%GV, fx%US)
+  endif
   call opacity_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, st%OCS, st%optics)
   call allocate_forcing_type(fx%G, st%fl, water=.true., heat=.true., salt=.true., hevap=hevap)
   allocate(st%fl%heat_added(isd:ied,jsd:jed), source=0.0)
   st%fl%C_p = st%tv%C_p
   call load_fluxes(fx, st%fl)
-  do j=jsd,jed ; do i=isd,ied
-    st%optics%sw_pen_band(1,i,j) = pen_frac * st%fl%sw(i,j)
-    do k=1,nz ; st%optics%opacity_band(1,i,j,k) = fx%US%Z_to_m / pen_scale ; enddo
-  enddo ; enddo
+  nb = st%optics%nbands
+  do j=jsd,jed ; do i=isd,ied ; do n=1,nb
+    st%optics%sw_pen_band(n,i,j) = band_frac(n, nb) * st%fl%sw(i,j)
+    do k=1,nz ; st%optics%opacity_band(n,i,j,k) = fx%US%Z_to_m / band_scale(n) ; enddo
+  enddo ; enddo ; enddo
 end subroutine set_up_state
 
 !> Release the memory of a state
@@ -261,6 +344,7 @@ subroutine tear_down_state(st)
   type(flux_state), intent(inout) :: st !< The state
 
   deallocate(st%tv%T, st%tv%S, st%tv%TempxPmE, st%h)
+  if (allocated(st%tv%SpV_avg)) deallocate(st%tv%SpV_avg)
   if (associated(st%tv%p_surf)) deallocate(st%tv%p_surf)
   call deallocate_forcing_type(st%fl)
   call opacity_end(st%OCS, st%optics)
@@ -280,7 +364,8 @@ end subroutine add_field
 
 !> True if the name of a field is among those that deallocate_forcing_type does not deallocate.  These fields are
 !! allocated by allocate_forcing_type or by the tests and are left allocated by deallocate_forcing_type (a leak
-!! of the production code), so the tests free them separately and list them here to count what is released.
+!! of the production code), so the tests free them separately with free_leaks and list them here to count what is
+!! released.  The leak of lamult is #245; nothing in the model allocates salt_left_behind yet.
 logical function is_leaked(name)
   character(len=*), intent(in) :: name !< The name of the field
 
@@ -312,6 +397,49 @@ logical function has_field(list, name)
   enddo
 end function has_field
 
+!> Send the output of the standard error unit, where forcing_SinglePointPrint and the warnings of MOM_error write,
+!! to a file
+subroutine capture_start(filename, stderr_name)
+  character(len=*), intent(in)  :: filename    !< The name of the file that receives the output
+  character(len=*), intent(out) :: stderr_name !< The file that the standard error unit was connected to, if any
+  logical :: named ! True if the unit has a name that it can be reopened by
+
+  stderr_name = ''
+  inquire(unit=error_unit, named=named)
+  if (named) inquire(unit=error_unit, name=stderr_name)
+  close(error_unit)
+  call remove_file(filename)
+  open(unit=error_unit, file=filename, status='replace', action='write')
+end subroutine capture_start
+
+!> Reconnect the standard error unit and read back the lines that were written to the file, which is deleted
+subroutine capture_end(filename, stderr_name, lines, n_lines)
+  character(len=*),        intent(in)    :: filename    !< The name of the file that received the output
+  character(len=*),        intent(inout) :: stderr_name !< The file that the standard error unit was connected to
+  character(len=line_len), intent(out)   :: lines(max_lines) !< The lines of output
+  integer,                 intent(out)   :: n_lines     !< The number of lines of output
+  integer :: unit, ios
+  logical :: there ! True if the file that the unit was connected to exists
+
+  close(error_unit)
+  ! The unit is reconnected to the file that it was connected to, and it appends to it so that output that was
+  ! redirected to a log is not overwritten.  The preconnected unit can have a name that is not a file, like 'stderr'.
+  there = .false.
+  if (len_trim(stderr_name) > 0) inquire(file=trim(stderr_name), exist=there)
+  if (.not.there) stderr_name = '/dev/stderr'
+  ! A pipe can not be positioned, so it is opened without a position if appending fails.
+  open(unit=error_unit, file=trim(stderr_name), status='old', action='write', position='append', iostat=ios)
+  if (ios /= 0) open(unit=error_unit, file=trim(stderr_name), status='old', action='write')
+  lines(:) = '' ; n_lines = 0
+  open(newunit=unit, file=filename, status='old', action='read')
+  do
+    read(unit, '(a)', iostat=ios) lines(min(n_lines+1, max_lines))
+    if (ios /= 0) exit
+    n_lines = min(n_lines + 1, max_lines)
+  enddo
+  close(unit, status='delete')
+end subroutine capture_end
+
 ! ----------------------------------------------------------------------------------------------------------------
 !  Allocation and deallocation
 ! ----------------------------------------------------------------------------------------------------------------
@@ -324,12 +452,13 @@ subroutine free_leaks(fl)
   if (associated(fl%heat_content_vprec)) deallocate(fl%heat_content_vprec)
   if (associated(fl%salt_flux_in)) deallocate(fl%salt_flux_in)
   if (associated(fl%salt_flux_added)) deallocate(fl%salt_flux_added)
+  if (associated(fl%salt_left_behind)) deallocate(fl%salt_left_behind)
   if (associated(fl%lamult)) deallocate(fl%lamult)
 end subroutine free_leaks
 
 !> Check that the fluxes have the expected number of two-dimensional fields, all with the bounds of the data domain
 !! and set to zero, and that deallocate_forcing_type frees them (apart from those it is known not to free), and then
-!! free all of them.
+!! that free_leaks frees all of the rest.
 subroutine check_group(error, fx, label, fl, n_expected)
   type(error_type), allocatable, intent(inout) :: error !< All failures, if any
   type(test_fixture_type), intent(in) :: fx !< The model setup
@@ -353,6 +482,7 @@ subroutine check_group(error, fx, label, fl, n_expected)
   do n=1,size(list) ; if (.not.is_leaked(list(n)%name)) n_left = n_left + 1 ; enddo
   call check(error, n_left, 0, more=label//": deallocate_forcing_type frees the fields")
   call free_leaks(fl)
+  call check(error, size(list_fluxes(fl)), 0, more=label//": free_leaks frees the fields that are left")
 end subroutine check_group
 
 !> Each flag of allocate_forcing_type allocates its own group of fields and no others, with the bounds of the data
@@ -409,6 +539,13 @@ subroutine test_allocate_groups(error)
   call check_group(error, fx, "carbon", fl, 1)
   call allocate_forcing_type(fx%G, fl, cfc=.true., marbl=.true., waves=.true.)
   call check_group(error, fx, "CFCs with MARBL and waves share fields", fl, 13)
+  ! Each field that deallocate_forcing_type leaves allocated is freed by free_leaks.
+  allocate(fl%tau_mag_gustless(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), fl%heat_content_vprec(fx%G%isd:fx%G%ied, &
+           fx%G%jsd:fx%G%jed), fl%salt_flux_in(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), &
+           fl%salt_flux_added(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), &
+           fl%salt_left_behind(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), fl%lamult(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), &
+           source=0.0)
+  call check_group(error, fx, "fields that deallocate_forcing_type does not free", fl, 6)
 
   ! Allocating again does not replace fields that are already allocated.
   call allocate_forcing_type(fx%G, fl, water=.true.)
@@ -650,9 +787,22 @@ real function exp_runoff_heat(frozen, ii, jj)
   endif
 end function exp_runoff_heat
 
-!> Extract the fluxes for a row of the state with the optics and with no flux limiting, and with no heat content
-!! from the runoff or calving
-subroutine extract_row(fx, st, j, FluxRescaleDepth, river, calving, aggregate, nsw, nIO, nOut, nHeat, nSalt, pen)
+!> The heat content of all of the mass fluxes when it is provided by the coupler: that of liquid and frozen runoff
+!! and glacier runoff, liquid and frozen precipitation, evaporation and condensation [W m-2]
+real function coupler_heat_content(ii, jj)
+  integer, intent(in) :: ii !< The i-index relative to the first computational point
+  integer, intent(in) :: jj !< The j-index relative to the first computational point
+
+  coupler_heat_content = (((fm(iHCLR, ii, jj) + fm(iHCFR, ii, jj)) + (fm(iHCLRG, ii, jj) + fm(iHCFRG, ii, jj))) + &
+                          (fm(iHCLP, ii, jj) + fm(iHCFP, ii, jj))) + (fm(iHCEVAP, ii, jj) + fm(iHCCOND, ii, jj))
+end function coupler_heat_content
+
+!> Extract the fluxes for a row of the state with the optics, and the rates of the fluxes if they are requested.
+!! The rate of heating is always requested with the rate of penetrating shortwave radiation, because without it
+!! extractFluxes1d subtracts a sum over the bands of that rate that it has not set (source lines 627-636 and 813),
+!! an uninitialized value that the tests do not exercise.
+subroutine extract_row(fx, st, j, FluxRescaleDepth, river, calving, aggregate, nsw, nIO, nOut, nHeat, nSalt, pen, &
+                       nonpen, rIO, rHeat, rSalt, rPen)
   type(test_fixture_type), intent(in) :: fx !< The model setup
   type(flux_state), target, intent(inout) :: st !< The state
   integer, intent(in) :: j !< The row to work on
@@ -667,12 +817,22 @@ subroutine extract_row(fx, st, j, FluxRescaleDepth, river, calving, aggregate, n
   real, intent(out) :: nSalt(fx%G%isd:fx%G%ied) !< The net salt [S H ~> ppt m or ppt kg m-2]
   real, intent(out) :: pen(max(1,nsw),fx%G%isd:fx%G%ied) !< The penetrating shortwave radiation
                                                            !! [C H ~> degC m or degC kg m-2]
+  real, optional, intent(out) :: nonpen(fx%G%isd:fx%G%ied) !< The shortwave radiation that does not penetrate
+                                                           !! [C H ~> degC m or degC kg m-2]
+  real, optional, intent(out) :: rIO(fx%G%isd:fx%G%ied) !< The rate of net mass in [H T-1 ~> m s-1 or kg m-2 s-1]
+  real, optional, intent(out) :: rHeat(fx%G%isd:fx%G%ied) !< The rate of net heating
+                                                          !! [C H T-1 ~> degC m s-1 or degC kg m-2 s-1]
+  real, optional, intent(out) :: rSalt(fx%G%isd:fx%G%ied) !< The rate of net salt flux
+                                                          !! [S H T-1 ~> ppt m s-1 or ppt kg m-2 s-1]
+  real, optional, intent(out) :: rPen(max(1,nsw),fx%G%isd:fx%G%ied) !< The rate of penetrating shortwave
+                                                          !! radiation [C H T-1 ~> degC m s-1 or degC kg m-2 s-1]
   type(optics_type), pointer :: optics_p ! A pointer to the optics
 
   optics_p => st%optics
   call extractFluxes1d(fx%G, fx%GV, fx%US, st%fl, optics_p, nsw, j, dt_s*fx%US%s_to_T, &
                        FluxRescaleDepth*fx%GV%m_to_H, river, calving, st%h(:,j,:), st%tv%T(:,j,:), &
-                       nIO, nOut, nHeat, nSalt, pen, st%tv, aggregate)
+                       nIO, nOut, nHeat, nSalt, pen, st%tv, aggregate, nonpenSW=nonpen, netmassInOut_rate=rIO, &
+                       net_Heat_rate=rHeat, net_salt_rate=rSalt, pen_sw_bnd_rate=rPen)
 end subroutine extract_row
 
 !> The mass, heat and salt fluxes that are extracted are those of the fluxes with the documented signs.  The net mass
@@ -729,7 +889,8 @@ subroutine test_extract(error)
              "non-penetrating shortwave radiation is the rest of the shortwave [degC kg m-2]")
     call chk(error, nSalt(i) * fx%US%S_to_ppt * H2kg, dt_s * 1000.0 * fm(iSALT, ii, jj), &
              "net salt is 1000 times the salt flux [ppt kg m-2]")
-    ! The rates are the same quantities per unit time.
+    ! The rates are the same quantities per unit time.  (The rate of penetrating shortwave radiation is requested
+    ! with the rate of heating, as in extract_row.)
     call chk(error, rMass(i) * dt, nIO(i), "the rate of mass in times the time step is the net mass in")
     call chk(error, rHeat(i) * dt, nHeat(i), "the rate of heating times the time step is the net heat")
     call chk(error, rSalt(i) * dt, nSalt(i), "the rate of salt flux times the time step is the net salt")
@@ -805,31 +966,36 @@ subroutine test_extract(error)
 end subroutine test_extract
 
 !> Fluxes are scaled away in shallow water: a column that is shallower than FluxRescaleDepth has all of the fluxes
-!! of mass, heat, salt and penetrating shortwave radiation multiplied by the ratio of its depth to that depth.  If the
-!! penetrating shortwave radiation exceeds the shortwave radiation, a warning is given, up to max_msg times.
+!! of mass, heat, salt and penetrating shortwave radiation, and their rates, multiplied by the ratio of its depth to
+!! that depth.  If the penetrating shortwave radiation exceeds the shortwave radiation, a warning is given, up to
+!! max_msg times.
 subroutine test_extract_scaling(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(flux_state), target :: st ! The state
   real, allocatable :: nIO(:), nOut(:), nHeat(:), nSalt(:), pen(:,:) ! The fluxes without scaling
   real, allocatable :: sIO(:), sOut(:), sHeat(:), sSalt(:), spen(:,:) ! The fluxes with scaling
+  real, allocatable :: rIO(:), rHeat(:), rSalt(:), rPen(:,:) ! The rates of the fluxes with scaling
   real :: scale(4) ! The expected scale of the fluxes in each column [nondim]
   real :: depth(4) ! The depths of the columns [m]
+  real :: dt ! The time step [T ~> s]
   integer :: i, j, is, ie, js, isd, ied, n
 
   call test_fixture_init(fx, "forcing_extract_scale", [ eos_lines, optics_lines ])
   call set_up_state(fx, st, .false.)
   is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; isd = fx%G%isd ; ied = fx%G%ied
-  j = js
+  j = js ; dt = dt_s * fx%US%s_to_T
   allocate(nIO(isd:ied), nOut(isd:ied), nHeat(isd:ied), nSalt(isd:ied), pen(1,isd:ied))
   allocate(sIO(isd:ied), sOut(isd:ied), sHeat(isd:ied), sSalt(isd:ied), spen(1,isd:ied))
+  allocate(rIO(isd:ied), rHeat(isd:ied), rSalt(isd:ied), rPen(1,isd:ied))
   call extract_row(fx, st, j, 0.0, .false., .false., .true., 1, nIO, nOut, nHeat, nSalt, pen)
   ! Make the first column 50 m deep and the second 25 m deep, the others stay 100 m deep.
   st%h(is,:,:) = 0.5 * st%h(is,:,:) ; st%h(is+1,:,:) = 0.25 * st%h(is+1,:,:)
   depth = [50.0, 25.0, 100.0, 100.0]
   do n=1,3
     call load_fluxes(fx, st%fl)
-    call extract_row(fx, st, j, 100.0*real(n), .false., .false., .true., 1, sIO, sOut, sHeat, sSalt, spen)
+    call extract_row(fx, st, j, 100.0*real(n), .false., .false., .true., 1, sIO, sOut, sHeat, sSalt, spen, &
+                     rIO=rIO, rHeat=rHeat, rSalt=rSalt, rPen=rPen)
     do i=is,ie
       scale(i-is+1) = min(1.0, depth(i-is+1) / (100.0*real(n)))
       call chk(error, sIO(i), scale(i-is+1) * nIO(i), "net mass flux is scaled by the depth over FluxRescaleDepth")
@@ -837,6 +1003,12 @@ subroutine test_extract_scaling(error)
       call chk(error, sHeat(i), scale(i-is+1) * nHeat(i), "net heat is scaled by the depth over FluxRescaleDepth")
       call chk(error, sSalt(i), scale(i-is+1) * nSalt(i), "net salt is scaled by the depth over FluxRescaleDepth")
       call chk(error, spen(1,i), scale(i-is+1) * pen(1,i), "penetrating shortwave is scaled by the depth ratio")
+      ! The rates are scaled in the same way, so they are still the time integrals divided by the time step.
+      call chk(error, rIO(i) * dt, sIO(i), "the scaled rate of mass in times the time step is the net mass in")
+      call chk(error, rHeat(i) * dt, sHeat(i), "the scaled rate of heating times the time step is the net heat")
+      call chk(error, rSalt(i) * dt, sSalt(i), "the scaled rate of salt flux times the time step is the net salt")
+      call chk(error, rPen(1,i) * dt, spen(1,i), &
+               "the scaled rate of penetrating shortwave times the time step is that flux")
     enddo
     if (n == 2) then
       call check_real(error, scale(1), 0.25, thr=1.0e-14, &
@@ -849,12 +1021,16 @@ subroutine test_extract_scaling(error)
   enddo
 
   ! A penetrating flux that is larger than the total shortwave flux gives a warning, with a limit on the number.
+  ! Every column of the row gives a warning, so a single call reaches max_msg only if max_msg is no more than the
+  ! number of columns in a row.
+  call check(error, (st%fl%max_msg > 0) .and. (st%fl%max_msg <= ie-is+1), &
+             more="the maximum number of messages can be reached by the columns of one row")
   st%optics%sw_pen_band(1,:,:) = 1.5 * st%fl%sw(:,:)
   call load_fluxes(fx, st%fl)
   call extract_row(fx, st, j, 0.0, .false., .false., .true., 1, nIO, nOut, nHeat, nSalt, pen)
   call check(error, st%fl%num_msg, st%fl%max_msg, more="warnings stop at the maximum number of messages")
   call extract_row(fx, st, j, 0.0, .false., .false., .true., 1, nIO, nOut, nHeat, nSalt, pen)
-  call check(error, st%fl%num_msg, 2, more="there are no more warnings once the maximum is reached")
+  call check(error, st%fl%num_msg, st%fl%max_msg, more="there are no more warnings once the maximum is reached")
   call tear_down_state(st)
   call test_fixture_end(fx)
 end subroutine test_extract_scaling
@@ -862,13 +1038,16 @@ end subroutine test_extract_scaling
 !> Runoff and calving that have their own heat content change the net heat by their heat content less the heat of
 !! the same water at the temperature of the top layer, which is how it is otherwise added.  This is also recorded in
 !! TempxPmE.  Without them, the heat content is diagnosed as that of the water at the temperature of the top layer.
+!! The rate of heating leaves out the change, which is intended (see below).
 subroutine test_extract_river(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(flux_state), target :: st ! The state
   real, allocatable :: nIO(:), nOut(:), nHeat(:), nSalt(:), pen(:,:) ! The extracted fluxes
-  real, allocatable :: base(:), TxPmE0(:) ! The net heat with neither and the TempxPmE of the first call
-  real :: dheat, dT ! The expected change in the net heat and in TempxPmE [degC kg m-2]
+  real, allocatable :: rHeat(:), rPen(:,:) ! The rates of heating and of penetrating shortwave radiation
+                                           ! [C H T-1 ~> degC m s-1 or degC kg m-2 s-1]
+  real, allocatable :: base(:) ! The net heat with neither [C H ~> degC m or degC kg m-2]
+  real :: dheat ! The expected change in the net heat and in TempxPmE [degC kg m-2]
   integer :: i, j, is, ie, js, ii, jj, isd, ied, n
   logical :: river, calving
 
@@ -877,13 +1056,14 @@ subroutine test_extract_river(error)
   is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; isd = fx%G%isd ; ied = fx%G%ied
   j = js ; jj = 0
   allocate(nIO(isd:ied), nOut(isd:ied), nHeat(isd:ied), nSalt(isd:ied), pen(1,isd:ied), base(isd:ied))
+  allocate(rHeat(isd:ied), rPen(1,isd:ied))
   call extract_row(fx, st, j, 0.0, .false., .false., .true., 1, nIO, nOut, nHeat, nSalt, pen)
   base(:) = nHeat(:)
   do n=1,3
     river = (n /= 2) ; calving = (n >= 2)
     call load_fluxes(fx, st%fl)
     st%tv%TempxPmE(:,:) = 0.0
-    call extract_row(fx, st, j, 0.0, river, calving, .true., 1, nIO, nOut, nHeat, nSalt, pen)
+    call extract_row(fx, st, j, 0.0, river, calving, .true., 1, nIO, nOut, nHeat, nSalt, pen, rHeat=rHeat, rPen=rPen)
     do i=is,ie
       ii = i - is
       dheat = 0.0
@@ -893,6 +1073,14 @@ subroutine test_extract_river(error)
       call check_real(error, (nHeat(i) - base(i)) * fx%US%C_to_degC * fx%GV%H_to_kg_m2, dheat, &
                       thr=1.0e-10*abs(dt_s*fm(iSW, ii, jj)/Cp_mks), &
                       more="the heat content of runoff or calving replaces that at the top temperature [degC kg m-2]")
+      ! The rate of heating intentionally leaves out the heat content of runoff and calving: the terms for the rate
+      ! are commented out in extractFluxes1d to keep the legacy surface buoyancy flux that applyBoundaryFluxesInOut
+      ! finds from the rates (see the comment before that call in MOM_diabatic_aux.F90: "The old method did not
+      ! included river/calving contributions to heat flux").  So the rate times the time step falls short of the net
+      ! heat by the change from runoff and calving.
+      call check_real(error, (rHeat(i) * (dt_s * fx%US%s_to_T) - nHeat(i)) * fx%US%C_to_degC * fx%GV%H_to_kg_m2, &
+                      -dheat, thr=1.0e-10*abs(dt_s*fm(iSW, ii, jj)/Cp_mks), &
+                      more="the rate of heating leaves out the heat content of runoff and calving [degC kg m-2]")
       call check_real(error, st%tv%TempxPmE(i,j) * fx%US%C_to_degC * fx%US%RZ_to_kg_m2, dheat, &
                       thr=1.0e-10*abs(dt_s*fm(iSW, ii, jj)/Cp_mks), &
                       more="TempxPmE records the heat content of runoff or calving [degC kg m-2]")
@@ -911,12 +1099,14 @@ end subroutine test_extract_river
 !> When the heat content of mass fluxes is provided by the coupler (heat_content_evap is allocated), it is included
 !! in the net heat and in TempxPmE, nothing is diagnosed for it in extractFluxes1d, and only the heat content of
 !! virtual precipitation is calculated, as the heat capacity times the flux times the temperature where the flux
-!! enters the ocean.
+!! enters the ocean.  The rate of heating leaves out the heat content from the coupler.
 subroutine test_extract_enthalpy(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(flux_state), target :: st ! The state
   real, allocatable :: nIO(:), nOut(:), nHeat(:), nSalt(:), pen(:,:) ! The extracted fluxes
+  real, allocatable :: rHeat(:), rPen(:,:) ! The rates of heating and of penetrating shortwave radiation
+                                           ! [C H T-1 ~> degC m s-1 or degC kg m-2 s-1]
   real :: hc_sum ! The heat content of the water fluxes [W m-2]
   integer :: i, j, is, ie, js, ii, jj, isd, ied
 
@@ -927,14 +1117,22 @@ subroutine test_extract_enthalpy(error)
   call check(error, associated(st%fl%heat_content_evap) .and. .not.associated(st%fl%heat_content_massin), &
              more="the heat content of evaporation is allocated instead of that of the mass in and out")
   allocate(nIO(isd:ied), nOut(isd:ied), nHeat(isd:ied), nSalt(isd:ied), pen(1,isd:ied))
-  call extract_row(fx, st, j, 0.0, .false., .false., .true., 1, nIO, nOut, nHeat, nSalt, pen)
+  allocate(rHeat(isd:ied), rPen(1,isd:ied))
+  call extract_row(fx, st, j, 0.0, .false., .false., .true., 1, nIO, nOut, nHeat, nSalt, pen, rHeat=rHeat, rPen=rPen)
   do i=is,ie
     ii = i - is
-    hc_sum = fm(iHCLR, ii, jj) + fm(iHCFR, ii, jj) + fm(iHCLRG, ii, jj) + fm(iHCFRG, ii, jj) + &
-             fm(iHCLP, ii, jj) + fm(iHCFP, ii, jj) + fm(iHCEVAP, ii, jj) + fm(iHCCOND, ii, jj)
+    hc_sum = coupler_heat_content(ii, jj)
     call check_real(error, nHeat(i) * fx%US%C_to_degC * fx%GV%H_to_kg_m2, dt_s * (exp_heat(ii, jj) + hc_sum) / Cp_mks, &
                     thr=1.0e-10*abs(dt_s*fm(iSW, ii, jj)/Cp_mks), &
                     more="the heat content of the mass fluxes from the coupler is in the net heat [degC kg m-2]")
+    ! The rate of heating leaves out all of the heat content from the coupler, including that of runoff and calving.
+    ! This follows the legacy choice for runoff and calving that is described in the comment before the call to
+    ! extractFluxes1d in MOM_diabatic_aux.F90 ("The old method did not included river/calving contributions to heat
+    ! flux"): the rates give the surface buoyancy flux as if the mass fluxes entered at the temperature of the top
+    ! layer.  The heat content from the coupler was added to the net heat later, and not to the rate.
+    call check_real(error, (rHeat(i) * (dt_s * fx%US%s_to_T) - nHeat(i)) * fx%US%C_to_degC * fx%GV%H_to_kg_m2, &
+                    -dt_s * hc_sum / Cp_mks, thr=1.0e-10*abs(dt_s*fm(iSW, ii, jj)/Cp_mks), &
+                    more="the rate of heating leaves out the heat content from the coupler [degC kg m-2]")
     call check_real(error, st%tv%TempxPmE(i,j) * fx%US%C_to_degC * fx%US%RZ_to_kg_m2, dt_s * hc_sum / Cp_mks, &
                     thr=1.0e-10*abs(dt_s*fm(iSW, ii, jj)/Cp_mks), &
                     more="TempxPmE is the heat content of the mass fluxes from the coupler [degC kg m-2]")
@@ -950,6 +1148,170 @@ subroutine test_extract_enthalpy(error)
   call test_fixture_end(fx)
 end subroutine test_extract_enthalpy
 
+!> With three bands of penetrating shortwave radiation, with 0.3, 0.2 and 0.1 of the shortwave radiation, each band
+!! is extracted with its own share, and the net heat leaves out the sum of the bands, which is pen_frac of the
+!! shortwave radiation as with one band.  The rates are the same per unit time.  Below the surface the buoyancy flux
+!! is that of the sum over the bands of the radiation that remains at each interface, each band decaying with its
+!! own e-folding depth.  A number of bands that differs from that of the optics gives a warning.
+subroutine test_extract_bands(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(flux_state), target :: st ! The state
+  type(optics_type), pointer :: optics_p ! A pointer to the optics
+  real, allocatable :: nIO(:), nOut(:), nHeat(:), nSalt(:), pen(:,:), nonpen(:) ! The extracted fluxes
+                         ! [H ~> m or kg m-2], [C H ~> degC m or degC kg m-2] and [S H ~> ppt m or ppt kg m-2]
+  real, allocatable :: rHeat(:), rPen(:,:) ! The rates of heating and of penetrating shortwave radiation
+                         ! [C H T-1 ~> degC m s-1 or degC kg m-2 s-1]
+  real, allocatable :: mIO(:), mOut(:), mHeat(:), mSalt(:), pen4(:,:) ! The fluxes extracted with 4 bands
+  real, allocatable :: B(:,:), nHM(:), nS(:) ! The buoyancy flux [L2 T-3 ~> m2 s-3], the net heat excluding the
+                         ! shortwave radiation [C H T-1 ~> degC m s-1 or degC kg m-2 s-1] and the net salt flux
+                         ! [S H T-1 ~> ppt m s-1 or ppt kg m-2 s-1] for one row
+  real, allocatable :: B3(:,:,:), nHM2(:,:), nS2(:,:) ! The same for all rows
+  character(len=line_len) :: lines(max_lines) ! The output that is captured
+  character(len=256) :: stderr_name ! The file that the standard error unit was connected to
+  real :: dt ! The time step [T ~> s]
+  real :: H2kg ! The conversion from thickness units to kg m-2 [kg m-2 H-1 ~> 1 or kg m-3]
+  real :: BtoMKS ! The conversion of the buoyancy flux to m2 s-3 [m2 s-3 L-2 T3 ~> 1]
+  real :: rhoref ! The reference density of the buoyancy flux [kg m-3]
+  real :: Heat, Salt ! The net heat [degC kg m-2 s-1] and salt [ppt kg m-2 s-1] fluxes
+  real :: pen_K ! The penetrating shortwave radiation that reaches an interface [W m-2]
+  real :: B_exp ! The expected buoyancy flux [m2 s-3]
+  integer :: i, j, k, n, is, ie, js, ii, jj, isd, ied, jsd, jed, nz, n_lines
+  logical :: warned
+
+  call test_fixture_init(fx, "forcing_extract_bands", [ eos_lines, optics3_lines ])
+  call set_up_state(fx, st, .false.)
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc
+  isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed ; nz = fx%GV%ke
+  dt = dt_s * fx%US%s_to_T ; H2kg = fx%GV%H_to_kg_m2 ; BtoMKS = fx%US%L_to_m**2 * fx%US%s_to_T**3
+  optics_p => st%optics
+  call check(error, st%optics%nbands, 3, more="the optics have three bands")
+  allocate(nIO(isd:ied), nOut(isd:ied), nHeat(isd:ied), nSalt(isd:ied), nonpen(isd:ied), pen(3,isd:ied))
+  allocate(rHeat(isd:ied), rPen(3,isd:ied))
+  allocate(B(isd:ied,nz+1), nHM(isd:ied), nS(isd:ied))
+  allocate(B3(isd:ied,jsd:jed,nz+1), nHM2(isd:ied,jsd:jed), nS2(isd:ied,jsd:jed), source=0.0)
+  rhoref = rho0_mks(fx)
+  if (.not.fx%GV%Boussinesq) rhoref = 1000.0 - 0.2*T_top + 0.8*S_ref
+
+  j = js + 1 ; jj = j - js
+  call extract_row(fx, st, j, 0.0, .false., .false., .true., 3, nIO, nOut, nHeat, nSalt, pen, nonpen=nonpen, &
+                   rHeat=rHeat, rPen=rPen)
+  call check(error, st%fl%num_msg, 0, more="the bands do not add up to more than the shortwave radiation")
+  do i=is,ie
+    ii = i - is
+    do n=1,3
+      call chk(error, pen(n,i) * fx%US%C_to_degC * H2kg, dt_s * band_frac(n, 3) * fm(iSW, ii, jj) / Cp_mks, &
+               "each band of penetrating shortwave radiation is that of the optics [degC kg m-2]")
+      call chk(error, rPen(n,i) * dt, pen(n,i), "the rate of each band times the time step is that band")
+    enddo
+    call chk(error, nHeat(i) * fx%US%C_to_degC * H2kg, dt_s * exp_heat(ii, jj) / Cp_mks, &
+             "net heat is the surface heat less the sum of the bands [degC kg m-2]")
+    call chk(error, nonpen(i) * fx%US%C_to_degC * H2kg, dt_s * (1.0 - pen_frac) * fm(iSW, ii, jj) / Cp_mks, &
+             "non-penetrating shortwave radiation is the shortwave radiation less the sum of the bands [degC kg m-2]")
+    call chk(error, rHeat(i) * dt, nHeat(i), "the rate of heating with three bands times the time step is the net heat")
+  enddo
+
+  ! The buoyancy flux, with the bands summed in sumSWoverBands
+  call calculateBuoyancyFlux1d(fx%G, fx%GV, fx%US, st%fl, optics_p, 3, st%h, st%tv%T, st%tv%S, st%tv, j, B, nHM, nS)
+  do i=is,ie
+    ii = i - is
+    Heat = (exp_heat(ii, jj) + pen_frac*fm(iSW, ii, jj)) / Cp_mks
+    Salt = 1000.0*fm(iSALT, ii, jj) - S_ref*exp_mass_in(fx, ii, jj)
+    call chk(error, B(i,1) * BtoMKS, (g_mks(fx) / rhoref**2) * (0.2*Heat - 0.8*Salt), &
+             "surface buoyancy flux with three bands [m2 s-3]")
+    call chk(error, nHM(i) * fx%US%C_to_degC * H2kg * fx%US%s_to_T, exp_heat(ii, jj) / Cp_mks, &
+             "net heat flux without the shortwave radiation of the three bands [degC kg m-2 s-1]")
+    do k=2,nz+1
+      pen_K = 0.0
+      do n=1,3
+        pen_K = pen_K + band_frac(n, 3) * fm(iSW, ii, jj) * exp(-interface_depth(fx, k) / band_scale(n))
+      enddo
+      B_exp = (g_mks(fx) / rhoref**2) * 0.2 * (pen_K / Cp_mks)
+      call check_real(error, B(i,k) * BtoMKS, B_exp, thr=1.0e-10*abs(B(i,2) * BtoMKS), &
+                      more="buoyancy flux of the three bands of penetrating shortwave at an interface [m2 s-3]")
+    enddo
+  enddo
+  ! The 2-d routine takes the number of bands from the optics.
+  call calculateBuoyancyFlux2d(fx%G, fx%GV, fx%US, st%fl, optics_p, st%h, st%tv%T, st%tv%S, st%tv, B3, nHM2, nS2)
+  do k=1,nz+1
+    call check_real_array(error, B3(is:ie,j,k), B(is:ie,k), thr=0.0, &
+                          more="the 2-d buoyancy flux of a row with three bands is that of the 1-d routine")
+  enddo
+
+  ! A number of bands that differs from that of the optics gives a warning.  It is larger than that of the optics
+  ! here, because extract_optics_slice fills the bands of the optics for each column into an array that it takes to
+  ! have the number of bands of the optics, so the bands are mislaid in the array of extractFluxes1d, and an array with
+  ! fewer bands than the optics would be overrun.  The array starts at zero so that what is not filled is defined.
+  ! The fluxes of mass and salt do not depend on the bands.
+  allocate(mIO(isd:ied), mOut(isd:ied), mHeat(isd:ied), mSalt(isd:ied), pen4(4,isd:ied), source=0.0)
+  call load_fluxes(fx, st%fl)
+  call capture_start("MOM_forcing_type_tests_bands.out", stderr_name)
+  call extract_row(fx, st, j, 0.0, .false., .false., .true., 4, mIO, mOut, mHeat, mSalt, pen4)
+  call capture_end("MOM_forcing_type_tests_bands.out", stderr_name, lines, n_lines)
+  warned = .false.
+  do n=1,n_lines
+    if (index(lines(n), "mismatch in the number of bands of shortwave radiation") > 0) warned = .true.
+  enddo
+  call check(error, warned, more="a number of bands that differs from that of the optics gives a warning")
+  call check_real_array(error, mIO(is:ie), nIO(is:ie), thr=0.0, more="the net mass does not depend on the bands")
+  call check_real_array(error, mSalt(is:ie), nSalt(is:ie), thr=0.0, more="the net salt does not depend on the bands")
+  call tear_down_state(st)
+  call test_fixture_end(fx)
+end subroutine test_extract_bands
+
+!> When the heat content of mass fluxes is provided by the coupler (heat_content_evap is allocated), the heat
+!! content of runoff and calving is in the net heat whether or not USE_RIVER_HEAT_CONTENT and
+!! USE_CALVING_HEAT_CONTENT are set, because the water of all of the mass fluxes enters the ocean with no heat
+!! (EnthalpyConst = 0 in applyBoundaryFluxesInOut) and its heat content is that from the coupler.  The heat budget
+!! of MOM_sum_output also counts the heat content of runoff and calving from the coupler once.  So the net heat is
+!! the same as without these flags: the surface heat less the penetrating shortwave radiation plus the heat content
+!! of all of the mass fluxes from the coupler, counted once.  TempxPmE is the heat content of all of the mass fluxes
+!! from the coupler, divided by the heat capacity.
+!!
+!! This fails until #246 is fixed: with the flags, extractFluxes1d also adds the heat content of runoff
+!! and calving less that of the same water at the temperature of the top layer (source lines 732-737 and 753-758), on
+!! top of the heat content from the coupler (lines 789-795), which counts it twice and takes away heat that the
+!! water never brought.  TempxPmE is right, because it is set again with "=" from the heat content from the coupler
+!! (line 951), which discards what the river and calving blocks added to it.
+subroutine test_runoff_enthalpy(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(flux_state), target :: st ! The state
+  real, allocatable :: nIO(:), nOut(:), nHeat(:), nSalt(:), pen(:,:) ! The extracted fluxes
+                         ! [H ~> m or kg m-2], [C H ~> degC m or degC kg m-2] and [S H ~> ppt m or ppt kg m-2]
+  real :: hc_sum ! The heat content of the water fluxes from the coupler [W m-2]
+  real :: tol ! The tolerance of the comparisons [degC kg m-2]
+  character(len=80) :: label ! A name for the case
+  integer :: i, j, is, ie, js, ii, jj, isd, ied, n
+  logical :: river, calving
+
+  call test_fixture_init(fx, "forcing_runoff_enthalpy", [ eos_lines, optics_lines ])
+  call set_up_state(fx, st, .true.)
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; isd = fx%G%isd ; ied = fx%G%ied
+  j = js ; jj = 0
+  allocate(nIO(isd:ied), nOut(isd:ied), nHeat(isd:ied), nSalt(isd:ied), pen(1,isd:ied))
+  do n=0,3
+    ! Case 0 has neither flag, 1 only USE_RIVER_HEAT_CONTENT, 2 only USE_CALVING_HEAT_CONTENT and 3 both.
+    river = btest(n, 0) ; calving = btest(n, 1)
+    write(label, '("with river heat content ",l1," and calving heat content ",l1)') river, calving
+    call load_fluxes(fx, st%fl)
+    st%tv%TempxPmE(:,:) = 0.0
+    call extract_row(fx, st, j, 0.0, river, calving, .true., 1, nIO, nOut, nHeat, nSalt, pen)
+    do i=is,ie
+      ii = i - is
+      hc_sum = coupler_heat_content(ii, jj)
+      tol = 1.0e-10*abs(dt_s*fm(iSW, ii, jj)/Cp_mks)
+      call check_real(error, nHeat(i) * fx%US%C_to_degC * fx%GV%H_to_kg_m2, dt_s * (exp_heat(ii, jj) + hc_sum) / &
+                      Cp_mks, thr=tol, more=trim(label)//": the heat content of runoff and calving from the "//&
+                      "coupler is counted once in the net heat (#246) [degC kg m-2]")
+      call check_real(error, st%tv%TempxPmE(i,j) * fx%US%C_to_degC * fx%US%RZ_to_kg_m2, dt_s * hc_sum / Cp_mks, &
+                      thr=tol, more=trim(label)//": TempxPmE is the heat content from the coupler [degC kg m-2]")
+    enddo
+  enddo
+  call tear_down_state(st)
+  call test_fixture_end(fx)
+end subroutine test_runoff_enthalpy
+
 ! ----------------------------------------------------------------------------------------------------------------
 !  Buoyancy flux and friction velocity
 ! ----------------------------------------------------------------------------------------------------------------
@@ -961,7 +1323,8 @@ end subroutine test_extract_enthalpy
 !! ppt kg m-2 s-1, and rhoref is the Boussinesq reference density or, if not Boussinesq, the density of the top layer.
 !! This is positive (stabilizing) for heating and for fresh water.  Below the surface the buoyancy flux is that of
 !! the penetrating shortwave radiation remaining at each interface, which decays exponentially with the optical
-!! depth above the interface (the part that reaches the bottom is not redistributed in this flux).
+!! depth above the interface (the part that reaches the bottom is not redistributed in this flux).  When not
+!! Boussinesq the depths of the interfaces come from the specific volumes of the layers.
 !! The 2-d routine is the 1-d routine for each row.
 subroutine test_buoyancy(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
@@ -1003,17 +1366,18 @@ subroutine test_buoyancy(error)
              "net heat flux without the shortwave radiation [degC kg m-2 s-1]")
     call chk(error, nS(i) * fx%US%S_to_ppt * H2kg * fx%US%s_to_T, Salt, &
              "net salt flux including the dilution by the water flux [ppt kg m-2 s-1]")
-    if (fx%GV%Boussinesq) then
-      pen_tot = pen_frac * fm(iSW, ii, jj)
-      do k=2,nz+1
-        ! The penetrating heat flux at the top of layer k decays exponentially with the optical depth above it.  What
-        ! reaches the bottom is not redistributed in this flux, so it is not zero at the bottom.
-        frac = exp(-real(k-1)*layer_m/pen_scale)
-        B_exp = (g_mks(fx) / rhoref**2) * 0.2 * (pen_tot * frac / Cp_mks)
-        call check_real(error, B(i,k) * BtoMKS, B_exp, thr=1.0e-10*abs(B(i,2) * BtoMKS), &
-                        more="buoyancy flux of the penetrating shortwave radiation at an interface [m2 s-3]")
-      enddo
-    endif
+    pen_tot = pen_frac * fm(iSW, ii, jj)
+    do k=2,nz+1
+      ! The penetrating heat flux at the top of layer k decays exponentially with the optical depth above it, which is
+      ! the depth of the interface over pen_scale.  When not Boussinesq the depth is found from the masses of the
+      ! layers and their densities, which differ from layer to layer.  What reaches the bottom is not redistributed
+      ! in this flux, so it is not zero at the bottom.  The buoyancy flux uses the expansion coefficient of the top
+      ! layer at every interface.
+      frac = exp(-interface_depth(fx, k)/pen_scale)
+      B_exp = (g_mks(fx) / rhoref**2) * 0.2 * (pen_tot * frac / Cp_mks)
+      call check_real(error, B(i,k) * BtoMKS, B_exp, thr=1.0e-10*abs(B(i,2) * BtoMKS), &
+                      more="buoyancy flux of the penetrating shortwave radiation at an interface [m2 s-3]")
+    enddo
   enddo
   call check(error, all(B(is:ie,1) > 0.0), more="heating and net fresh water make the surface buoyancy flux positive")
 
@@ -1058,7 +1422,7 @@ subroutine check_ustar_cases(error, fx, use_forces)
   real :: got ! The friction velocity from the routine in MKS units [m s-1] or [kg m-2 s-1]
   character(len=60) :: label ! A name for the case
   integer :: i, j, is, ie, js, je, isd, ied, jsd, jed, icase, units, hs
-  logical :: bous, halo_ok
+  logical :: bous
 
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed
   is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
@@ -1103,7 +1467,6 @@ subroutine check_ustar_cases(error, fx, use_forces)
           call find_ustar(fl, tv_spv, U, fx%G, fx%GV, fx%US, halo=hs, H_T_units=(units == 2))
         endif
       endif
-      halo_ok = .true.
       do j=js-hs,je+hs ; do i=is-hs,ie+hs
         us_mks = 0.01 * pat(i-is, j-js) ; tau_mks = 0.1 * pat(i-is, j-js)
         spv_mks = (1.0 + 0.001*real(i-is)) / 1030.0
@@ -1121,7 +1484,6 @@ subroutine check_ustar_cases(error, fx, use_forces)
           got = U(i,j) * fx%US%Z_to_m * fx%US%s_to_T
         endif
         call chk(error, got, expect, trim(label)//": the friction velocity")
-        if ((i < is) .or. (i > ie) .or. (j < js) .or. (j > je)) halo_ok = .false.
       enddo ; enddo
       ! Only the computational domain and the requested halo are set.
       call check(error, (U(is-1,js-1) == -1.0) .eqv. (hs == 0), &
@@ -1402,7 +1764,8 @@ end subroutine test_copy
 !! The squared stress of a cell is the mean of the squares of the stresses on the two faces, weighted by the face
 !! masks, and the magnitude of the stress is the square root of the sum of those of the two components.  The
 !! friction velocity is sqrt(|tau| / Rho0), with both expressions for it (with and without the bug).  The faces on
-!! the south and north walls of the grid are closed, so the cells next to them use the one open face.
+!! the south and north walls of the grid are closed, so the cells next to them use the one open face.  Without
+!! either component of the stress the gustless fields are not changed.
 subroutine test_derived(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1410,7 +1773,7 @@ subroutine test_derived(error)
   type(mech_forcing) :: fo ! The mechanical forcing
   real :: tx2, ty2, mag, m1, m2 ! The squared stresses and the magnitude of the stress [Pa2] and [Pa], and masks
                                 ! [nondim]
-  integer :: i, j, is, ie, js, je, I1, J1, isB, jsB, bug
+  integer :: i, j, is, ie, js, je, I1, J1, bug, which
   real :: pa_conv ! The conversion from Pa to the units of stress [R L Z T-2 Pa-1 ~> 1]
 
   call test_fixture_init(fx, "forcing_derived")
@@ -1452,29 +1815,56 @@ subroutine test_derived(error)
   call check_real(error, maxval(abs(fl%ustar_gustless(is:ie,js:je))), 0.0, thr=0.0, &
                   more="there is no friction velocity without a stress")
 
-  ! Nothing is derived without the gustless fields or without the stress.
-  fl%ustar_gustless(:,:) = -1.0
+  ! Without either component of the stress nothing is derived, and the gustless fields keep the values they had.
+  fo%taux(:,:) = 0.1 * pa_conv ; fo%tauy(:,:) = 0.1 * pa_conv
+  do which=1,2
+    if (which == 1) then
+      deallocate(fo%taux) ; nullify(fo%taux)
+    else
+      deallocate(fo%tauy) ; nullify(fo%tauy)
+    endif
+    fl%ustar_gustless(:,:) = -1.0 ; fl%tau_mag_gustless(:,:) = -2.0
+    call set_derived_forcing_fields(fo, fl, fx%G, fx%US, fx%GV%Rho0)
+    call check(error, all(fl%ustar_gustless == -1.0) .and. all(fl%tau_mag_gustless == -2.0), &
+               more="the gustless fields are not set without both components of the stress")
+    if (which == 1) then
+      allocate(fo%taux(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed), source=0.1*pa_conv)
+    else
+      allocate(fo%tauy(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB), source=0.1*pa_conv)
+    endif
+  enddo
+
+  ! Without the gustless fields there is nothing to set, and set_derived_forcing_fields does not allocate them.
   deallocate(fl%ustar_gustless, fl%tau_mag_gustless) ; nullify(fl%ustar_gustless, fl%tau_mag_gustless)
   call set_derived_forcing_fields(fo, fl, fx%G, fx%US, fx%GV%Rho0)
-  call check(error, .not.associated(fl%ustar_gustless), more="nothing is allocated by set_derived_forcing_fields")
-  call deallocate_forcing_type(fl) ; call deallocate_mech_forcing(fo)
+  call check(error, .not.(associated(fl%ustar_gustless) .or. associated(fl%tau_mag_gustless)), &
+             more="set_derived_forcing_fields does not allocate the gustless fields")
+  call deallocate_forcing_type(fl) ; call free_leaks(fl) ; call deallocate_mech_forcing(fo)
   call test_fixture_end(fx)
 end subroutine test_derived
 
 !> The net mass source is the sum of the liquid and frozen precipitation, the virtual precipitation, the four
 !! kinds of runoff, the evaporation and the sea ice melt, which is the net mass flux into the ocean, over the
 !! computational domain, and fluxes that are not allocated are not included.  set_net_mass_forcing stores it in the
-!! mechanical forcing if there is room for it.  It agrees with the net mass that extractFluxes1d extracts.
+!! mechanical forcing if there is room for it.  Over a time step it is the net mass that extractFluxes1d extracts,
+!! except when not Boussinesq: then extractFluxes1d also adds the mass of the salt flux (source lines 669-673), and
+!! get_net_mass_forcing does not.
 subroutine test_net_mass(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(forcing) :: fl ! The fluxes
   type(mech_forcing) :: fo ! The mechanical forcing
+  type(flux_state), target :: st ! The state for extractFluxes1d
   real, allocatable :: nms(:,:) ! The net mass source [R Z T-1 ~> kg m-2 s-1]
+  real, allocatable :: nIO(:), nOut(:), nHeat(:), nSalt(:), pen(:,:) ! The extracted fluxes
+                         ! [H ~> m or kg m-2], [C H ~> degC m or degC kg m-2] and [S H ~> ppt m or ppt kg m-2]
   real :: expect ! The expected net mass source [kg m-2 s-1]
+  real :: dt ! The time step [T ~> s]
+  real :: salt_mass ! The mass of the salt flux over a time step [R Z ~> kg m-2]
+  real :: tol ! The tolerance for the comparison of the net masses [R Z ~> kg m-2]
   integer :: i, j, c, is, ie, js, je, isd, ied, jsd, jed
 
-  call test_fixture_init(fx, "forcing_net_mass")
+  call test_fixture_init(fx, "forcing_net_mass", [ eos_lines, optics_lines ])
   is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed
   call allocate_forcing_type(fx%G, fl, water=.true.)
@@ -1490,6 +1880,28 @@ subroutine test_net_mass(error)
   call check_real(error, nms(is-1,js) + nms(ie+1,je+1), 0.0, thr=0.0, &
       more="the net mass source is zero outside the domain")
   call check(error, any(nms(is:ie,js:je) /= 0.0), more="the net mass source is not zero")
+
+  ! The net mass source over a time step is the net mass that extractFluxes1d extracts, less the mass of the salt
+  ! flux when not Boussinesq.
+  call set_up_state(fx, st, .false.)
+  call get_net_mass_forcing(st%fl, fx%G, fx%US, nms)
+  dt = dt_s * fx%US%s_to_T
+  allocate(nIO(isd:ied), nOut(isd:ied), nHeat(isd:ied), nSalt(isd:ied), pen(1,isd:ied))
+  do j=js,je
+    call extract_row(fx, st, j, 0.0, .false., .false., .true., 1, nIO, nOut, nHeat, nSalt, pen)
+    do i=is,ie
+      salt_mass = 0.0 ; if (.not.fx%GV%Boussinesq) salt_mass = dt * st%fl%salt_flux(i,j)
+      tol = 0.0
+      do c=iEVAP,iSALT ; tol = tol + rel_tol * dt_s * abs(fm(c, i-is, j-js)) * fx%US%kg_m2s_to_RZ_T ; enddo
+      tol = tol * fx%US%s_to_T
+      call check_real(error, dt * nms(i,j) + salt_mass, nIO(i) * fx%GV%H_to_RZ, thr=tol, &
+                      more="the net mass source is the net mass extracted, less the salt when not Boussinesq")
+      if (.not.fx%GV%Boussinesq) &
+        call check(error, abs(dt * nms(i,j) - nIO(i) * fx%GV%H_to_RZ) > 100.0*tol, &
+                   more="when not Boussinesq the net mass extracted includes the salt, and the net mass source not")
+    enddo
+  enddo
+  call tear_down_state(st)
 
   ! Fluxes that are not allocated are left out.
   deallocate(fl%evap, fl%frunoff_glc) ; nullify(fl%evap, fl%frunoff_glc)
@@ -1591,6 +2003,8 @@ subroutine test_rotate(error)
   call test_fixture_init(fx, "forcing_rotate")
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed
   call set_rotated_indices(fx, Gr)
+  ! TODO: Add shelf=.true. once #42 is fixed.  Until then the part of rotate_forcing that rotates the fields of the
+  ! ice shelf (source lines 4114-4119) is not run, because it fails as described in #42.
   call allocate_forcing_type(fx%G, fl, water=.true., heat=.true., ustar=.true., tau_mag=.true., press=.true., &
                              salt=.true., iceberg=.true.)
   allocate(fl%sw_vis_dir(isd:ied,jsd:jed), fl%sw_vis_dif(isd:ied,jsd:jed), fl%sw_nir_dir(isd:ied,jsd:jed), &
@@ -1622,7 +2036,14 @@ subroutine test_rotate(error)
     lrot = list_fluxes(rot)
     call check(error, size(lrot), size(lfl), more="the rotated fluxes have the same number of fields")
     do n=1,size(lfl)
-      if (trim(lfl(n)%name) == 'mass_berg') cycle   ! This field is not rotated.
+      ! rotate_forcing does not rotate mass_berg of the fluxes (source lines 4122-4125), though rotate_mech_forcing
+      ! rotates that of the forces, so the rotated copy keeps the zeros it was allocated with.  Nothing in src reads the
+      ! values of fluxes%mass_berg (MOM_marine_ice.F90 only checks that it is associated), so this has no effect.
+      if (trim(lfl(n)%name) == 'mass_berg') then
+        call check_real(error, maxval(abs(lrot(n)%p)), 0.0, thr=0.0, &
+                        more="mass_berg of the fluxes is not rotated and stays zero")
+        cycle
+      endif
       call check(error, rot_ok(lfl(n)%p, lrot(n)%p, turns, 1.0), more=trim(lfl(n)%name)//" is rotated")
     enddo
     call check_real(error, rot%dt_buoy_accum + rot%vPrecGlobalAdj + rot%saltFluxGlobalAdj + rot%netFWGlobalAdj + &
@@ -1636,7 +2057,11 @@ subroutine test_rotate(error)
     call rotate_forcing(rot, back, 4-turns)
     lback = list_fluxes(back)
     do n=1,size(lfl)
-      if (trim(lfl(n)%name) == 'mass_berg') cycle
+      if (trim(lfl(n)%name) == 'mass_berg') then
+        call check_real(error, maxval(abs(lback(n)%p)), 0.0, thr=0.0, &
+                        more="mass_berg of the fluxes is not rotated back either and stays zero")
+        cycle
+      endif
       call check(error, rot_ok(lfl(n)%p, lback(n)%p, 0, 1.0), more=trim(lfl(n)%name)//" is the same after a full turn")
     enddo
 
@@ -1704,7 +2129,9 @@ end function interior_mean
 
 !> Homogenizing the fluxes sets every wet point to the area mean of the field, so that the integral over the domain
 !! is unchanged, and leaves the halos as they were.  The cells of the grid have equal areas and are all wet, so the
-!! mean is the mean of the interior values.  Fields that are not homogenized (mass_berg) are not changed.
+!! mean is the mean of the interior values.  Fields that are not homogenized are not changed: homogenize_forcing
+!! leaves out mass_berg of the fluxes (source lines 4393-4396), though homogenize_mech_forcing homogenizes that of
+!! the forces.  Nothing in src reads the values of fluxes%mass_berg, so this has no effect.
 subroutine test_homogenize(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1910,6 +2337,61 @@ subroutine test_chksum(error)
   call deallocate_forcing_type(fl) ; call free_leaks(fl) ; call deallocate_mech_forcing(fo)
   call test_fixture_end(fx)
 end subroutine test_chksum
+
+!> The debugging print of the fluxes at a point writes a line for each field, with the name of the field and either
+!! its value at the point or that it is not associated.  Every field that is printed with a value has the value of
+!! the field of that name, to the 4 significant digits of the print, and heat_content_massout and heat_content_cond
+!! are each printed once.  This fails until #247 is fixed: forcing_SinglePointPrint prints
+!! heat_content_cond a second time, under the label heat_content_massout (source line 1539), before the real
+!! heat_content_massout.
+subroutine test_spprint(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(forcing) :: fl ! The fluxes
+  type(field_ref), allocatable :: lfl(:) ! The fields of the fluxes
+  character(len=line_len) :: lines(max_lines) ! The output that is captured
+  character(len=256) :: stderr_name ! The file that the standard error unit was connected to
+  character(len=*), parameter :: prefix = 'forcing_SinglePointPrint: ' ! What precedes the name of a field
+  character(len=40) :: name ! The name of a field in a line of output
+  real :: val ! The value in a line of output [various]
+  integer :: n, m, p, q, n_lines, n_massout, n_cond, n_values, ios
+  logical :: found
+
+  call test_fixture_init(fx, "forcing_spprint")
+  call allocate_forcing_type(fx%G, fl, water=.true., heat=.true., ustar=.true., salt=.true.)
+  lfl = list_fluxes(fl) ; call fill_unique(lfl)
+  call check(error, associated(fl%heat_content_massout) .and. associated(fl%heat_content_cond), &
+             more="the heat content of the mass out and of condensation are allocated")
+  call capture_start("MOM_forcing_type_tests_spprint.out", stderr_name)
+  call forcing_SinglePointPrint(fl, fx%G, fx%G%isc, fx%G%jsc, "test_spprint")
+  call capture_end("MOM_forcing_type_tests_spprint.out", stderr_name, lines, n_lines)
+  n_massout = 0 ; n_cond = 0 ; n_values = 0
+  do n=1,n_lines
+    p = index(lines(n), prefix)
+    q = index(lines(n), ' = ')
+    if ((p == 0) .or. (q == 0)) cycle
+    name = lines(n)(p+len(prefix):q-1)
+    if (trim(name) == 'lon,lat') cycle  ! The position of the point
+    read(lines(n)(q+3:), *, iostat=ios) val
+    call check(error, ios == 0, more="the value of "//trim(name)//" can be read")
+    if (ios /= 0) cycle
+    if (trim(name) == 'heat_content_massout') n_massout = n_massout + 1
+    if (trim(name) == 'heat_content_cond') n_cond = n_cond + 1
+    found = .false.
+    do m=1,size(lfl)
+      if (trim(lfl(m)%name) /= trim(name)) cycle
+      found = .true. ; n_values = n_values + 1
+      call check_real(error, val, lfl(m)%p(fx%G%isc,fx%G%jsc), thr=5.0e-4*abs(lfl(m)%p(fx%G%isc,fx%G%jsc)), &
+                      more="the value printed for "//trim(name)//" is that of "//trim(name)//" (#247)")
+    enddo
+    call check(error, found, more="the field "//trim(name)//" that is printed with a value is allocated")
+  enddo
+  call check(error, n_values > 20, more="the values of the fields that are allocated are printed")
+  call check(error, n_massout, 1, more="heat_content_massout is printed once (#247)")
+  call check(error, n_cond, 1, more="heat_content_cond is printed once")
+  call deallocate_forcing_type(fl) ; call free_leaks(fl)
+  call test_fixture_end(fx)
+end subroutine test_spprint
 
 !> Concatenate all of the values of the fields of a list into a vector
 function pack_fields(list) result(v)
