@@ -15,11 +15,15 @@
 !!  - A fluid at rest with flat interfaces and no forcing stays at rest, with unchanged thicknesses.
 !!  - A uniform zonal wind stress on a resting fluid with no rotation, no horizontal gradients and no viscosity gives
 !!    every column the velocity increment tau*dt/(rho0*h) in its top layer, and nothing below it.  With a vertical
-!!    viscosity the layers below the top layer move, but the momentum of the whole column is still tau*dt/rho0.
+!!    viscosity the layers below the top layer move, and with no bottom drag law (only the no-slip coupling of the
+!!    bottom layer through KV, which takes a negligible part of the momentum in one step) the momentum of the whole
+!!    column is still tau*dt/rho0.
 !!  - The thickness equation is in flux form, so the volume of each layer is conserved to round-off, and the meridional
 !!    velocity vanishes at the walls.
 !!  - A state that is uniform in x stays uniform in x, with and without rotation.
 !!  - The steppers agree with each other, to a loose tolerance, for a small internal wave over a short time.
+!!  - Run time options that change the discretization change the evolved state, those that must not change the
+!!    answers do not, and none of them changes the volume of a layer.
 !! All of the quantities that are checked are converted to MKS units, so a driver that runs the tests with dimensional
 !! rescaling checks the dimensional consistency of the steppers.
 module MOM_dynamics_tests
@@ -185,7 +189,7 @@ subroutine collect_tests(tests)
     new_unittest("layer volumes are conserved and the walls are closed", test_volume), &
     new_unittest("a state that is uniform in x stays uniform in x", test_zonal_symmetry), &
     new_unittest("a surface pressure gradient accelerates every layer", test_surface_pressure), &
-    new_unittest("run time options do not change a column driven by wind", test_options) ]
+    new_unittest("run time options change the evolved state as expected", test_options) ]
 end subroutine collect_tests
 
 !> Collect the test of the diagnostics of the unsplit stepper
@@ -344,19 +348,24 @@ subroutine dyn_setup(fx, st, name, lines, scheme)
   character(len=*),                intent(in)    :: lines(:) !< Lines of MOM_input text for the test
   integer,               optional, intent(in)    :: scheme !< The stepper, by default that of the driver
   ! Local variables
-  character(len=100), allocatable :: all_lines(:) ! The lines of the test and the default lines it does not set
+  character(len=100) :: all_lines(size(lines)+size(default_lines)) ! The lines of the test and the default lines
+                                                                   ! that it does not set
   logical :: new_run ! True if this is a new run, which it is
-  integer :: n, isd, ied, jsd, jed, IsdB, IedB, JsdB, JedB, nz
+  integer :: n, nl, isd, ied, jsd, jed, IsdB, IedB, JsdB, JedB, nz
 
   st%scheme = cur_scheme ; if (present(scheme)) st%scheme = scheme
   call set_calendar_type(GREGORIAN)
-  allocate(all_lines(0))
-  all_lines = [ character(len=100) :: lines ]
+  ! The lines are copied one at a time into a buffer of the full length, rather than gathered with a typed array
+  ! constructor, because gfortran 13 writes past the end of the result of a typed constructor of character arrays
+  ! whose length differs from that of the type.
+  nl = 0
+  do n=1,size(lines) ; nl = nl + 1 ; all_lines(nl) = lines(n) ; enddo
   do n=1,size(default_lines)
-    if (.not.sets_key(lines, default_lines(n)(1:index(default_lines(n), ' ')-1))) &
-      all_lines = [ character(len=100) :: all_lines, default_lines(n) ]
+    if (.not.sets_key(lines, default_lines(n)(1:index(default_lines(n), ' ')-1))) then
+      nl = nl + 1 ; all_lines(nl) = default_lines(n)
+    endif
   enddo
-  call test_fixture_init(fx, name, all_lines)
+  call test_fixture_init(fx, name, all_lines(1:nl))
   ! The layers of the vertical grid all have the same density, so give them a reduced gravity at each interface.
   st%Rlay_save = fx%GV%Rlay ; st%gp_save = fx%GV%g_prime
   do n=2,fx%GV%ke
@@ -387,6 +396,11 @@ subroutine dyn_setup(fx, st, name, lines, scheme)
   allocate(st%pbv%por_layer_widthU(IsdB:IedB,jsd:jed,nz+1), source=1.0)
   allocate(st%pbv%por_layer_widthV(isd:ied,JsdB:JedB,nz+1), source=1.0)
   st%VarMix%use_variable_mixing = .false. ; st%VarMix%Resoln_scaled_Kh = .false.
+  ! The stochastic control structure is not set up by stochastics_init, and its flags have no default values (issue
+  ! #6), but horizontal_viscosity reads STOCH%skeb_use_frict when STOCH is present, as it is for all of the steppers
+  ! but split RK2b, so all of the flags are turned off here rather than left to whatever is in memory.
+  st%STOCH%do_sppt = .false. ; st%STOCH%do_skeb = .false. ; st%STOCH%skeb_use_gm = .false.
+  st%STOCH%skeb_use_frict = .false. ; st%STOCH%pert_epbl = .false.
   st%Time_local = fx%Time
   st%nstep = 0
 end subroutine dyn_setup
@@ -553,7 +567,7 @@ end subroutine set_wind
 !! error of the velocity from the expected one and the largest meridional velocity.  With no viscosity the top layer
 !! has the velocity tau*dt/(rho0*h) and the others none, and the thickness is unchanged because the flow is uniform
 !! in x.  With a vertical viscosity the thickness-weighted sum of the velocities is tau*dt/rho0 instead.
-subroutine wind_scenario(name, lines, visc_on, err_top, err_below, err_mom, v_err, h_err, err_bc)
+subroutine wind_scenario(name, lines, visc_on, err_top, err_below, err_mom, v_err, h_err, err_bc, mom_ratio)
   character(len=*),        intent(in)  :: name      !< The name of the test, used for its parameter file
   character(len=*),        intent(in)  :: lines(:)  !< Lines of MOM_input text for the test
   logical,                 intent(in)  :: visc_on   !< If true, the viscosity is not set to zero
@@ -569,21 +583,31 @@ subroutine wind_scenario(name, lines, visc_on, err_top, err_below, err_mom, v_er
                                                     !! their thickness-weighted mean from those that the
                                                     !! inviscid column would have, relative to the top
                                                     !! layer velocity change [nondim]
+  real,          optional, intent(out) :: mom_ratio(2) !< The smallest and largest ratios of the momentum of
+                                                    !! a column to tau*dt/rho0 [nondim]
   ! Local variables
   type(test_fixture_type), target :: fx ! The model setup
   type(dyn_state), target :: st ! The state
+  character(len=100) :: all_lines(size(lines)+1) ! The lines of the test and the line that sets the viscosity
   real :: du ! The expected velocity change in the top layer [m s-1]
   real :: mom ! The momentum per unit area of a column divided by the density [m2 s-1]
+  real :: mom_wind ! The momentum per unit area that the wind stress gives a column in a step, divided by the
+                   ! density [m2 s-1]
   real :: ubar ! The thickness-weighted mean velocity of a column [m s-1]
   real :: dz_tot ! The total thickness of a column [m]
-  integer :: i, j, k
+  real :: r_min, r_max ! The smallest and largest ratios of the momentum of a column to mom_wind [nondim]
+  integer :: i, j, k, n
 
-  call dyn_setup(fx, st, name, ([ character(len=100) :: lines, merge('KV = 1.0e-3', 'KV = 0.0   ', visc_on) ]))
+  ! The lines are copied one at a time rather than with a typed array constructor, as in dyn_setup.
+  do n=1,size(lines) ; all_lines(n) = lines(n) ; enddo
+  all_lines(size(lines)+1) = merge('KV = 1.0e-3', 'KV = 0.0   ', visc_on)
+  call dyn_setup(fx, st, name, all_lines)
   call dyn_start(fx, st)
   call set_wind(fx, st, tau_pa)
   call dyn_run(fx, st, 1)
   du = tau_pa * dt_s / ((fx%GV%Rho0 * fx%US%R_to_kg_m3) * hm_uni)
-  err_top = 0.0 ; err_below = 0.0 ; err_mom = 0.0 ; err_bc = 0.0
+  mom_wind = tau_pa * dt_s / (fx%GV%Rho0 * fx%US%R_to_kg_m3)
+  err_top = 0.0 ; err_below = 0.0 ; err_mom = 0.0 ; err_bc = 0.0 ; r_min = huge(1.0) ; r_max = -huge(1.0)
   do j=fx%G%jsc,fx%G%jec ; do i=fx%G%IscB,fx%G%IecB
     err_top = max(err_top, abs(st%u(i,j,1) * fx%US%L_T_to_m_s - du) / du)
     do k=2,fx%GV%ke
@@ -593,8 +617,8 @@ subroutine wind_scenario(name, lines, visc_on, err_top, err_below, err_mom, v_er
     do k=1,fx%GV%ke
       mom = mom + (st%u(i,j,k) * fx%US%L_T_to_m_s) * (st%h(i,j,k) * fx%GV%H_to_m)
     enddo
-    err_mom = max(err_mom, abs(mom - tau_pa * dt_s / (fx%GV%Rho0 * fx%US%R_to_kg_m3)) / &
-                           (tau_pa * dt_s / (fx%GV%Rho0 * fx%US%R_to_kg_m3)))
+    err_mom = max(err_mom, abs(mom - mom_wind) / mom_wind)
+    r_min = min(r_min, mom / mom_wind) ; r_max = max(r_max, mom / mom_wind)
     dz_tot = 0.0
     do k=1,fx%GV%ke ; dz_tot = dz_tot + st%h(i,j,k) * fx%GV%H_to_m ; enddo
     ubar = mom / dz_tot
@@ -605,6 +629,7 @@ subroutine wind_scenario(name, lines, visc_on, err_top, err_below, err_mom, v_er
   enddo ; enddo
   v_err = vmax_mks(fx, st)
   h_err = hdev_mks(fx, st)
+  if (present(mom_ratio)) mom_ratio(:) = [ r_min, r_max ]
   call dyn_finish(fx, st)
 end subroutine wind_scenario
 
@@ -612,11 +637,15 @@ end subroutine wind_scenario
 !  Tests
 ! ----------------------------------------------------------------------------------------------------------------
 
-!> Initialization sets the stencils, and the split steppers find the free surface height from the thicknesses
+!> Initialization sets the stencils, and the split steppers find the free surface height from the thicknesses.  A
+!! second initialization of a control structure that is already initialized is refused with a warning: it keeps the
+!! control structure and does not change the state, and the stepper still works afterwards.
 subroutine test_init(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(dyn_state), target :: st ! The state
+  real, parameter :: eta_mark = 1.0 ! A free surface height that no initialization would set [m]
+  logical :: same_cs ! True if the second initialization kept the control structure of the stepper
   integer :: i, j
 
   call dyn_setup(fx, st, "dyn_init", [ character(len=100) :: 'DEBUG = False' ])
@@ -631,42 +660,75 @@ subroutine test_init(error)
     enddo ; enddo
     call check(error, st%calc_dtbt, .true., more="the barotropic time step is to be calculated")
   endif
-  ! A second initialization of a control structure that is initialized is refused with a warning, without changes.
-  call dyn_start_again(fx, st)
-  call check(error, st%started, .true., more="the stepper is still set up after a second initialization")
+  ! The split steppers would set eta from the thicknesses if they initialized again, so give it a value that they
+  ! would not set, to see that they do not.
+  st%eta(:,:) = eta_mark * fx%GV%m_to_H
+  call dyn_start_again(fx, st, same_cs)
+  call check(error, same_cs, .true., more="a second registration keeps the control structure of the stepper")
+  if (st%scheme >= 3) then
+    call check_real(error, maxval(abs(st%eta(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec) * fx%GV%H_to_m - eta_mark)), &
+                    0.0, thr=0.0, more="a second initialization does not set the free surface height")
+  endif
+  st%eta(:,:) = 0.0
+  ! The stepper still works: a fluid at rest stays at rest.
+  call dyn_run(fx, st, 1)
+  call check_real(error, umax_mks(fx, st) + vmax_mks(fx, st), 0.0, thr=1.0e-14, &
+                  more="a fluid at rest stays at rest after a second initialization")
   call dyn_finish(fx, st)
 end subroutine test_init
 
-!> Call the initialization routines of the stepper a second time, which they refuse
-subroutine dyn_start_again(fx, st)
-  type(test_fixture_type), target, intent(inout) :: fx !< The model setup
-  type(dyn_state),         target, intent(inout) :: st !< The state
+!> Call the registration and initialization routines of the stepper a second time, which they refuse, and report
+!! whether the control structure of the stepper is still the one from the first initialization.  When they refuse,
+!! the initialization routines return without setting their intent(out) arguments calc_dtbt, cont_stencil and
+!! dyn_h_stencil, so those are formally undefined after the call, and scratch variables are passed for them
+!! rather than the values in the state.
+subroutine dyn_start_again(fx, st, same_cs)
+  type(test_fixture_type), target, intent(inout) :: fx      !< The model setup
+  type(dyn_state),         target, intent(inout) :: st      !< The state
+  logical,                         intent(out)   :: same_cs !< True if the control structure is unchanged
+  ! Local variables
+  type(MOM_dyn_unsplit_CS), pointer :: CS1 => NULL()     ! The control structure of the unsplit stepper
+  type(MOM_dyn_unsplit_RK2_CS), pointer :: CS2 => NULL() ! The control structure of the unsplit RK2 stepper
+  type(MOM_dyn_split_RK2_CS), pointer :: CS3 => NULL()   ! The control structure of the split RK2 stepper
+  type(MOM_dyn_split_RK2b_CS), pointer :: CS4 => NULL()  ! The control structure of the split RK2b stepper
+  integer :: cont_stencil, dyn_h_stencil ! Scratch stencils, which are left undefined
+  logical :: calc_dtbt ! A scratch flag for the barotropic time step, which is left undefined
 
   select case (st%scheme)
     case (1)
+      CS1 => st%CS1
       call register_restarts_dyn_unsplit(fx%G%HI, fx%GV, fx%PF, st%CS1)
       call initialize_dyn_unsplit(st%u, st%v, st%h, st%tv, fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, st%CS1, &
                                   st%ADp, st%CDp, st%MIS, st%OBC, st%update_OBC_CSp, st%ALE_CSp, st%svCS, st%visc, &
-                                  st%dirs, st%ntrunc, st%cont_stencil, st%dyn_h_stencil)
+                                  st%dirs, st%ntrunc, cont_stencil, dyn_h_stencil)
+      same_cs = associated(st%CS1, CS1)
     case (2)
+      CS2 => st%CS2
       call register_restarts_dyn_unsplit_RK2(fx%G%HI, fx%GV, fx%PF, st%CS2)
       call initialize_dyn_unsplit_RK2(st%u, st%v, st%h, st%tv, fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, st%CS2, &
                                       st%ADp, st%CDp, st%MIS, st%OBC, st%update_OBC_CSp, st%ALE_CSp, st%svCS, &
-                                      st%visc, st%dirs, st%ntrunc, st%cont_stencil, st%dyn_h_stencil)
+                                      st%visc, st%dirs, st%ntrunc, cont_stencil, dyn_h_stencil)
+      same_cs = associated(st%CS2, CS2)
     case (3)
+      CS3 => st%CS3
       call register_restarts_dyn_split_RK2(fx%G%HI, fx%GV, fx%US, fx%PF, st%CS3, st%restart_CS, st%uh, st%vh)
       call initialize_dyn_split_RK2(st%u, st%v, st%h, st%tv, st%uh, st%vh, st%eta, fx%Time, fx%G, fx%GV, fx%US, &
                                     fx%PF, fx%diag, st%CS3, st%HA_CSp, st%restart_CS, dt_s*fx%US%s_to_T, st%ADp, &
                                     st%CDp, st%MIS, st%VarMix, st%MEKE, st%TD, st%OBC, st%update_OBC_CSp, &
-                                    st%ALE_CSp, st%svCS, st%visc, st%dirs, st%ntrunc, st%pbv, st%calc_dtbt, &
-                                    st%cont_stencil, st%dyn_h_stencil)
+                                    st%ALE_CSp, st%svCS, st%visc, st%dirs, st%ntrunc, st%pbv, calc_dtbt, &
+                                    cont_stencil, dyn_h_stencil)
+      same_cs = associated(st%CS3, CS3)
     case (4)
+      CS4 => st%CS4
       call register_restarts_dyn_split_RK2b(fx%G%HI, fx%GV, fx%US, fx%PF, st%CS4, st%restart_CS, st%uh, st%vh)
       call initialize_dyn_split_RK2b(st%u, st%v, st%h, st%tv, st%uh, st%vh, st%eta, fx%Time, fx%G, fx%GV, fx%US, &
                                      fx%PF, fx%diag, st%CS4, st%HA_CSp, st%restart_CS, dt_s*fx%US%s_to_T, st%ADp, &
                                      st%CDp, st%MIS, st%VarMix, st%MEKE, st%TD, st%OBC, st%update_OBC_CSp, &
-                                     st%ALE_CSp, st%svCS, st%visc, st%dirs, st%ntrunc, st%pbv, st%calc_dtbt, &
-                                     st%cont_stencil, st%dyn_h_stencil)
+                                     st%ALE_CSp, st%svCS, st%visc, st%dirs, st%ntrunc, st%pbv, calc_dtbt, &
+                                     cont_stencil, dyn_h_stencil)
+      same_cs = associated(st%CS4, CS4)
+    case default
+      same_cs = .false.
   end select
 end subroutine dyn_start_again
 
@@ -686,6 +748,8 @@ subroutine test_rest(error)
   call check_real(error, hdev_mks(fx, st), 0.0, thr=1.0e-9, more="thickness of a fluid at rest")
   call check_real(error, maxval(abs(st%uhtr(fx%G%IscB:fx%G%IecB,fx%G%jsc:fx%G%jec,:))) * fx%GV%H_to_m * &
                   fx%US%L_to_m**2, 0.0, thr=1.0e-6, more="accumulated zonal transport of a fluid at rest")
+  call check_real(error, maxval(abs(st%vhtr(fx%G%isc:fx%G%iec,fx%G%JscB:fx%G%JecB,:))) * fx%GV%H_to_m * &
+                  fx%US%L_to_m**2, 0.0, thr=1.0e-6, more="accumulated meridional transport of a fluid at rest")
   do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
     call check_real(error, st%eta_av(i,j) * fx%GV%H_to_m, 0.0, thr=1.0e-9, &
                     more="free surface height of a fluid at rest")
@@ -695,32 +759,50 @@ end subroutine test_rest
 
 !> With no viscosity, the wind stress changes the velocity of the top layer only, by tau*dt/(rho0*h), uniformly
 !! in x and without a meridional velocity or a change of thickness.  The split RK2b stepper returns the baroclinic
-!! velocities at the end of the step, but a mean over the step for the barotropic velocity (the vertical mean), so
-!! for it only the velocities relative to the vertical mean, which are the same as those of the other steppers,
-!! are compared, and the vertical mean is only required to be a positive fraction of its final value.
+!! velocities at the end of the step, but replaces their vertical mean by the barotropic velocity that gives the
+!! time-mean barotropic transport of its barotropic solver.  With the time step of these tests the barotropic solver
+!! takes a single step as long as the baroclinic one, its transport uses a velocity projected forward by BEBT = 0.1,
+!! and it is filtered over a window (DT_BT_FILTER = -0.25) that extends past the end of the step, so the momentum of
+!! the column is 1.2 times that given by the wind stress.  Without the projection and the filter it is exactly that
+!! of the other steppers, so with BEBT = 0 and DT_BT_FILTER = 0 the split RK2b stepper is checked like the others.
 subroutine test_wind(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
-  real :: err_top, err_below, err_mom, v_err, h_err, err_bc ! The errors of the scenario
+  real :: err_top, err_below, err_mom, err_bc ! The relative errors of the scenario [nondim]
+  real :: v_err ! The largest meridional velocity [m s-1]
+  real :: h_err ! The largest change of a thickness [m]
+  real :: mom_ratio(2) ! The smallest and largest ratios of the momentum of a column to tau*dt/rho0 [nondim]
 
   call wind_scenario("dyn_wind", [ character(len=100) :: 'DEBUG = False' ], .false., &
-                     err_top, err_below, err_mom, v_err, h_err, err_bc)
+                     err_top, err_below, err_mom, v_err, h_err, err_bc, mom_ratio)
   call check_real(error, err_bc, 0.0, thr=1.0e-6, more="baroclinic velocities from the wind stress")
   if (cur_scheme /= 4) then
     call check_real(error, err_top, 0.0, thr=1.0e-6, more="top layer velocity change from the wind stress")
     call check_real(error, err_below, 0.0, thr=1.0e-6, more="velocity below the top layer without viscosity")
     call check_real(error, err_mom, 0.0, thr=1.0e-6, more="momentum of the column without viscosity")
   else
-    call check(error, (err_mom > 0.0) .and. (err_mom < 0.9), .true., more="time-mean momentum of the column is " // &
-               "a fraction of the final momentum")
+    call check(error, (mom_ratio(1) > 1.15) .and. (mom_ratio(2) < 1.25), .true., more="the momentum of the " // &
+               "column from the time-mean barotropic transport is 1.2 times that given by the wind stress")
   endif
   call check_real(error, v_err, 0.0, thr=1.0e-12, more="meridional velocity from a zonal wind stress")
   call check_real(error, h_err, 0.0, thr=1.0e-6, more="thickness change from a uniform zonal flow")
+
+  if (cur_scheme == 4) then
+    call wind_scenario("dyn_wind_nofilt", [ character(len=100) :: 'DEBUG = False', 'BEBT = 0.0', &
+                       'DT_BT_FILTER = 0.0' ], .false., err_top, err_below, err_mom, v_err, h_err, err_bc, mom_ratio)
+    call check_real(error, err_top, 0.0, thr=1.0e-6, more="top layer velocity change without the barotropic filter")
+    call check_real(error, err_below, 0.0, thr=1.0e-6, &
+                    more="velocity below the top layer without the barotropic filter")
+    call check_real(error, err_mom, 0.0, thr=1.0e-6, more="momentum of the column without the barotropic filter")
+    call check_real(error, v_err, 0.0, thr=1.0e-12, more="meridional velocity without the barotropic filter")
+  endif
 end subroutine test_wind
 
-!> With a vertical viscosity and no bottom drag, the layers below the top move too, but the stress is still the only
-!! source of momentum, so the thickness-weighted sum of the velocities is tau*dt/rho0.  The viscosity is too weak to
-!! mix the column in one step, so the top layer still has most of the momentum.  The split RK2b stepper returns a
-!! time-mean vertical mean velocity, so there only the baroclinic velocities are checked.
+!> With a vertical viscosity and no bottom drag law, the layers below the top move too.  The bottom layer is still
+!! coupled to a no-slip bottom through KV, but in one step almost none of the momentum reaches it, so the stress is
+!! in effect the only source of momentum and the thickness-weighted sum of the velocities is tau*dt/rho0.  The
+!! viscosity is too weak to mix the column in one step, so the top layer still has most of the momentum.  The split
+!! RK2b stepper replaces the vertical mean velocity by one from its time-mean barotropic transport (see test_wind), so
+!! there only the baroclinic velocities are checked.
 subroutine test_wind_visc(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   real :: err_top, err_below, err_mom, v_err, h_err, err_bc ! The errors of the scenario
@@ -739,11 +821,22 @@ end subroutine test_wind_visc
 
 !> An internal wave and a barotropic wave, with a zonal flow, evolve over several steps.  The thickness equation is
 !! in flux form, so the volume of every layer is conserved to round-off, and there is no flow through the walls.
+!! With rotation the zonal flow also drives a meridional flow, which vanishes at the walls, and the change of every
+!! thickness over the run is the convergence of the transports that the stepper accumulates in uhtr and vhtr, divided
+!! by the area of the cell.  All four steppers accumulate the transports of the continuity calls that update the
+!! thicknesses, so this holds to round-off: the largest residual that was measured is 1.1e-13 of the largest change
+!! of a thickness (for the unsplit stepper; 5e-14 for the others), while the convergences of the zonal and meridional
+!! transports are 0.98 and 0.053 of it, so the check is sensitive to both.
 subroutine test_volume(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(dyn_state), target :: st ! The state
   real :: vol0(5) ! The initial volumes of the layers [m3]
+  real, allocatable :: ua(:,:,:), va(:,:,:), ha(:,:,:) ! The state of the run with rotation [m s-1] and [m]
+  real :: budget(3) ! The largest residual of the thickness budget of the accumulated transports, and the largest
+                    ! convergences of the zonal and meridional accumulated transports, relative to the largest
+                    ! change of a thickness [nondim]
+  real :: vol_err ! The largest change of the volume of a layer, relative to its initial volume [nondim]
   integer :: k, i
 
   call dyn_setup(fx, st, "dyn_volume", [ character(len=100) :: 'DEBUG = False' ])
@@ -768,6 +861,17 @@ subroutine test_volume(error)
     call check_real(error, maxval(abs(st%v(i,fx%G%jec,:))), 0.0, thr=0.0, more="no flow through the northern wall")
   enddo
   call dyn_finish(fx, st)
+
+  call evolve(cur_scheme, 3, 5, "dyn_budget", ua, va, ha, u_amp=0.02, f=f_s1, vol_err=vol_err, budget=budget)
+  call check_real(error, vol_err, 0.0, thr=1.0e-11, more="layer volumes with rotation")
+  call check(error, (budget(2) > 1.0e-2) .and. (budget(3) > 1.0e-2), .true., &
+             more="both accumulated transports change the thicknesses")
+  call check_real(error, budget(1), 0.0, thr=1.0e-11, &
+                  more="the accumulated transports explain the change of the thicknesses")
+  ! The meridional velocity of evolve runs from the southern wall to the northern wall.
+  call check(error, maxval(abs(va)) > 1.0e-3, .true., more="rotation drives a meridional flow")
+  call check_real(error, maxval(abs(va(:,lbound(va,2),:))) + maxval(abs(va(:,ubound(va,2),:))), 0.0, thr=0.0, &
+                  more="no flow through the walls with rotation")
 end subroutine test_volume
 
 !> A state that is uniform in x, with an internal pattern in y, develops meridional flow, and with rotation zonal
@@ -869,48 +973,110 @@ subroutine test_surface_pressure(error)
   enddo
 end subroutine test_surface_pressure
 
-!> Options that do not change a column driven by wind: debugging output, and for each stepper its own parameters.
-!! The expected response is the same as in test_wind.
+!> The run time options of each stepper are run from the state of test_volume, with rotation, in which the pressure
+!! force, the Coriolis force and the advection of momentum all act.  With every set of options the volume of each layer
+!! is conserved, and the accumulated transports explain the change of every thickness, as in test_volume.  Options
+!! that change the discretization change the evolved state from that of a reference run
+!! without them, and options that must not change the answers leave it bitwise unchanged: debugging output, and for
+!! split RK2 recalculating the Coriolis accelerations at the start of a step from the same state rather than storing
+!! them from the end of the previous step.  VISC_REM_BUG sets the defaults of VISC_REM_TIMESTEP_BUG and
+!! VISC_REM_BT_WEIGHT_BUG, so setting it gives the same state as setting both of them.  These options are not tested:
+!!  - CALCULATE_SAL = False is the default, and True needs the set-up of self-attraction and loading.
+!!  - UNSPLIT_DT_VISC_BUG only changes the time step of set_viscous_ML in the unsplit RK2 stepper, which this
+!!    configuration does not use.
+!!  - DEBUG = True makes the split steppers call check_redundant, which needs an auxiliary domain that the shared grid
+!!    of the tests does not have.
+!!  - BT_USE_LAYER_FLUXES is not read by the split RK2b stepper.  With BT_USE_LAYER_FLUXES = False, the split RK2
+!!    stepper passes to btstep local pointers that it only sets when the option is true, and as they are implicitly
+!!    saved (issue #93) they keep the targets of an earlier call, so the result depends on what ran before.
+!! SPLIT_BOTTOM_STRESS = True is the last set, because it leaves the implicitly saved bottom stress pointers of the
+!! split steppers pointing to arrays that are deallocated at the end of the run, which later runs then use (#93).
 subroutine test_options(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
-  character(len=60) :: opts(3,5) ! The options to test, with up to three lines for each
-  character(len=60) :: lines(3) ! The lines of one set of options
-  real :: err_top, err_below, err_mom, v_err, h_err, err_bc ! The errors of the scenario
-  integer :: n
+  ! Local variables
+  integer, parameter :: same = 0      ! A set of options that must not change the state of the reference run
+  integer, parameter :: changes = 1   ! A set of options that must change the state of the reference run
+  integer, parameter :: as_prev = 2   ! A set of options that must give the same state as the previous set
+  character(len=60) :: opts(2,8)      ! The options to test, with up to two lines for each set
+  integer :: expect(8)                ! The expected effect of each set of options
+  character(len=100) :: buf(2)        ! The nonblank lines of one set of options
+  real, allocatable :: u0(:,:,:), v0(:,:,:), h0(:,:,:) ! The reference state [m s-1] and [m]
+  real, allocatable :: u1(:,:,:), v1(:,:,:), h1(:,:,:) ! The state with a set of options [m s-1] and [m]
+  real, allocatable :: up(:,:,:), vp(:,:,:), hp(:,:,:) ! The state with the previous set of options [m s-1] and [m]
+  real :: vol_err ! The largest change of the volume of a layer, relative to its initial volume [nondim]
+  real :: du, dv ! The largest differences of the velocities from the reference, relative to the largest zonal
+                 ! velocity of the reference [nondim]
+  real :: dh     ! The largest difference of the thicknesses from the reference, relative to the largest change of
+                 ! the thicknesses of the reference from the resting state [nondim]
+  real :: dprev  ! The largest difference from the state of the previous set of options, relative as for du and
+                 ! dh [nondim]
+  real :: budget(3) ! The largest residual of the thickness budget of the accumulated transports, and the largest
+                    ! convergences of the zonal and meridional accumulated transports, relative to the largest
+                    ! change of a thickness [nondim]
+  character(len=:), allocatable :: label ! A label for the checks of a set of options
+  integer :: n, nl, nsets
 
-  opts(:,:) = ' '
+  opts(:,:) = ' ' ; expect(:) = changes
   select case (cur_scheme)
     case (1)
-      opts(1,1) = 'DEBUG = True'
+      opts(1,1) = 'DEBUG = True' ; expect(1) = same
       opts(1,2) = 'UNSPLIT_DT_VISC_BUG = True'
-      opts(1,3) = 'CALCULATE_SAL = False'
-      opts(1,4) = 'CORIOLIS_SCHEME = "WENOVI5TH_PV_ENSTRO"'
+      opts(1,3) = 'CORIOLIS_SCHEME = "WENOVI5TH_PV_ENSTRO"'
+      nsets = 3
     case (2)
-      opts(1,1) = 'DEBUG = True'
-      opts(1,2) = 'UNSPLIT_DT_VISC_BUG = True'
-      opts(1,3) = 'BE = 0.8'
-      opts(2,3) = 'BEGW = 0.2'
+      opts(1,1) = 'DEBUG = True' ; expect(1) = same
+      opts(1,2) = 'BE = 0.8'
+      opts(1,3) = 'BEGW = 0.2'
       opts(1,4) = 'CORIOLIS_SCHEME = "WENOVI5TH_PV_ENSTRO"'
+      nsets = 4
     case (3)
-      opts(1,1) = 'BT_ADJ_CORR_MASS_SRC = True'
-      opts(1,2) = 'STORE_CORIOLIS_ACCEL = False'
-      opts(1,3) = 'SPLIT_BOTTOM_STRESS = True'
-    case (4)
-      opts(1,1) = 'BT_ADJ_CORR_MASS_SRC = True'
-      opts(1,2) = 'BT_USE_LAYER_FLUXES = False'
-      opts(1,3) = 'SPLIT_BOTTOM_STRESS = True'
+      opts(1,1) = 'STORE_CORIOLIS_ACCEL = False' ; expect(1) = same
+      opts(1,2) = 'BT_ADJ_CORR_MASS_SRC = False'
+      opts(1,3) = 'BE = 0.8'
+      opts(1,4) = 'BEGW = 0.2'
+      opts(1,5) = 'VISC_REM_BUG = True'
+      opts(1,6) = 'VISC_REM_TIMESTEP_BUG = True' ; opts(2,6) = 'VISC_REM_BT_WEIGHT_BUG = True' ; expect(6) = as_prev
+      opts(1,7) = 'CORIOLIS_SCHEME = "WENOVI5TH_PV_ENSTRO"'
+      opts(1,8) = 'SPLIT_BOTTOM_STRESS = True'
+      nsets = 8
+    case default
+      opts(1,1) = 'BT_ADJ_CORR_MASS_SRC = False'
+      opts(1,2) = 'BE = 0.8'
+      opts(1,3) = 'BEGW = 0.2'
+      opts(1,4) = 'VISC_REM_BUG = True'
+      opts(1,5) = 'VISC_REM_TIMESTEP_BUG = True' ; opts(2,5) = 'VISC_REM_BT_WEIGHT_BUG = True' ; expect(5) = as_prev
+      opts(1,6) = 'CORIOLIS_SCHEME = "WENOVI5TH_PV_ENSTRO"'
+      opts(1,7) = 'SPLIT_BOTTOM_STRESS = True'
+      nsets = 7
   end select
-  do n=1,5
-    lines(:) = opts(:,n)
-    if (all(len_trim(lines) == 0)) cycle
-    call wind_scenario("dyn_options", ([ character(len=100) :: pack(lines, len_trim(lines) > 0) ]), .false., &
-                       err_top, err_below, err_mom, v_err, h_err, err_bc)
-    call check_real(error, err_bc, 0.0, thr=1.0e-6, more="baroclinic velocities, options set "//char(ichar('0') + n))
-    if (cur_scheme /= 4) &
-      call check_real(error, err_top, 0.0, thr=1.0e-6, more="top layer velocity change, options set "// &
-                      char(ichar('0') + n))
-    call check_real(error, v_err, 0.0, thr=1.0e-12, &
-                    more="meridional velocity, options set "//char(ichar('0') + n))
+
+  call evolve(cur_scheme, 3, 5, "dyn_opt_ref", u0, v0, h0, u_amp=0.02, f=f_s1, vol_err=vol_err)
+  call check_real(error, vol_err, 0.0, thr=1.0e-11, more="layer volumes of the reference run")
+  up = u0 ; vp = v0 ; hp = h0
+  do n=1,nsets
+    nl = count(len_trim(opts(:,n)) > 0)
+    buf(1:nl) = pack(opts(:,n), len_trim(opts(:,n)) > 0)
+    label = ", options set "//char(ichar('0') + n)//" ("//trim(buf(1))//")"
+    call evolve(cur_scheme, 3, 5, "dyn_options", u1, v1, h1, lines=buf(1:nl), u_amp=0.02, f=f_s1, vol_err=vol_err, &
+                budget=budget)
+    call check_real(error, vol_err, 0.0, thr=1.0e-11, more="layer volumes"//label)
+    call check_real(error, budget(1), 0.0, thr=1.0e-11, more="thickness budget of the accumulated transports"//label)
+    du = maxval(abs(u1 - u0)) / maxval(abs(u0))
+    dv = maxval(abs(v1 - v0)) / maxval(abs(u0))
+    dh = maxval(abs(h1 - h0)) / maxval(abs(h0 - hm_uni))
+    dprev = max(maxval(abs(u1 - up)) / maxval(abs(u0)), maxval(abs(v1 - vp)) / maxval(abs(u0)), &
+                maxval(abs(h1 - hp)) / maxval(abs(h0 - hm_uni)))
+    select case (expect(n))
+      case (changes)
+        ! The smallest change that was measured is 5e-9, for UNSPLIT_DT_VISC_BUG with the unsplit stepper, and a run
+        ! that does not change is bitwise identical to the reference run.
+        call check(error, max(du, dv, dh) > 1.0e-10, .true., more="the option changes the evolved state"//label)
+      case (same)
+        call check_real(error, max(du, dv, dh), 0.0, thr=1.0e-14, more="the option does not change the state"//label)
+      case (as_prev)
+        call check_real(error, dprev, 0.0, thr=1.0e-14, more="the same state as the previous set"//label)
+    end select
+    up = u1 ; vp = v1 ; hp = h1
   enddo
 end subroutine test_options
 
@@ -941,8 +1107,9 @@ subroutine test_diags(error)
   call dyn_finish(fx, st)
 end subroutine test_diags
 
-!> Take steps of a stepper from a state with a profile of the thicknesses and return the velocities in MKS units
-subroutine evolve(scheme, kind, nsteps, name, ua, va, ha)
+!> Take steps of a stepper from a state with a profile of the thicknesses, and optionally a wave in the zonal
+!! velocity and rotation, and return the initial thicknesses and the final velocities and thicknesses in MKS units
+subroutine evolve(scheme, kind, nsteps, name, ua, va, ha, h0, lines, u_amp, f, vol_err, budget)
   integer,          intent(in)  :: scheme !< The stepper
   integer,          intent(in)  :: kind   !< The profile of the thicknesses
   integer,          intent(in)  :: nsteps !< The number of steps
@@ -950,63 +1117,130 @@ subroutine evolve(scheme, kind, nsteps, name, ua, va, ha)
   real, allocatable, intent(out) :: ua(:,:,:) !< The zonal velocity [m s-1]
   real, allocatable, intent(out) :: va(:,:,:) !< The meridional velocity [m s-1]
   real, allocatable, intent(out) :: ha(:,:,:) !< The layer thicknesses [m]
+  real, allocatable, optional, intent(out) :: h0(:,:,:) !< The initial layer thicknesses [m]
+  character(len=*), optional, intent(in) :: lines(:) !< Lines of MOM_input text, by default only 'DEBUG = False'
+  real,             optional, intent(in)  :: u_amp  !< The amplitude of a wave in the zonal velocity [m s-1]
+  real,             optional, intent(in)  :: f      !< The Coriolis parameter, by default 0 [s-1]
+  real,             optional, intent(out) :: vol_err !< The largest change of the volume of a layer, relative
+                                                    !! to its initial volume [nondim]
+  real,             optional, intent(out) :: budget(3) !< The largest residual of the thickness budget of a
+                                                    !! cell over the run, and the largest convergences of the
+                                                    !! accumulated zonal and meridional transports, all
+                                                    !! relative to the largest change of a thickness [nondim]
+  ! Local variables
   type(test_fixture_type), target :: fx ! The model setup
   type(dyn_state), target :: st ! The state
+  real, allocatable :: vol0(:) ! The initial volumes of the layers [m3]
+  real, allocatable :: h_start(:,:,:) ! The initial thicknesses [H ~> m or kg m-2]
+  real :: dh_max  ! The largest change of a thickness over the run [m]
+  real :: conv_x, conv_y ! The convergences of the accumulated zonal and meridional transports in a cell [m]
+  integer :: i, j, k
 
-  call dyn_setup(fx, st, name, [ character(len=100) :: 'DEBUG = False' ], scheme)
+  if (present(lines)) then
+    call dyn_setup(fx, st, name, lines, scheme)
+  else
+    call dyn_setup(fx, st, name, [ character(len=100) :: 'DEBUG = False' ], scheme)
+  endif
+  if (present(f)) call set_coriolis(fx%G, f * fx%US%T_to_s)
   call set_h(fx, st, kind)
+  if (present(u_amp)) call set_u_wave(fx, st, u_amp)
+  allocate(vol0(fx%GV%ke))
+  do k=1,fx%GV%ke ; vol0(k) = layer_volume(fx, st, k) ; enddo
+  if (present(h0)) then
+    allocate(h0(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,fx%GV%ke))
+    h0(:,:,:) = st%h(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,:) * fx%GV%H_to_m
+  endif
+  h_start = st%h
   call dyn_start(fx, st)
   call dyn_run(fx, st, nsteps)
+  if (present(budget)) then
+    ! The accumulated transports start from zero, so the change of each thickness over the run is the convergence
+    ! of the accumulated transports, divided by the area of the cell.
+    dh_max = 0.0 ; budget(:) = 0.0
+    do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+      dh_max = max(dh_max, abs(st%h(i,j,k) - h_start(i,j,k)) * fx%GV%H_to_m)
+    enddo ; enddo ; enddo
+    do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+      conv_x = (st%uhtr(I-1,j,k) - st%uhtr(I,j,k)) * fx%G%IareaT(i,j) * fx%GV%H_to_m
+      conv_y = (st%vhtr(i,J-1,k) - st%vhtr(i,J,k)) * fx%G%IareaT(i,j) * fx%GV%H_to_m
+      budget(1) = max(budget(1), abs((st%h(i,j,k) - h_start(i,j,k)) * fx%GV%H_to_m - (conv_x + conv_y)))
+      budget(2) = max(budget(2), abs(conv_x)) ; budget(3) = max(budget(3), abs(conv_y))
+    enddo ; enddo ; enddo
+    budget(:) = budget(:) / dh_max
+  endif
   allocate(ua(fx%G%IscB:fx%G%IecB,fx%G%jsc:fx%G%jec,fx%GV%ke))
   allocate(va(fx%G%isc:fx%G%iec,fx%G%JscB:fx%G%JecB,fx%GV%ke))
   allocate(ha(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,fx%GV%ke))
   ua(:,:,:) = st%u(fx%G%IscB:fx%G%IecB,fx%G%jsc:fx%G%jec,:) * fx%US%L_T_to_m_s
   va(:,:,:) = st%v(fx%G%isc:fx%G%iec,fx%G%JscB:fx%G%JecB,:) * fx%US%L_T_to_m_s
   ha(:,:,:) = st%h(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,:) * fx%GV%H_to_m
+  if (present(vol_err)) then
+    vol_err = 0.0
+    do k=1,fx%GV%ke ; vol_err = max(vol_err, abs(layer_volume(fx, st, k) - vol0(k)) / vol0(k)) ; enddo
+  endif
   call dyn_finish(fx, st)
 end subroutine evolve
 
-!> Compare the results of two steppers for an internal wave, with a relative tolerance on the velocity and thickness
-subroutine compare_two(error, sa, sb, kind, tol, label)
+!> Compare the results of two steppers for a wave that is uniform in y, with a relative tolerance on the velocity
+!! and one on the thickness relative to the change of the thickness.  Both steppers must change the thicknesses by
+!! comparable amounts, and neither may develop a meridional velocity.
+subroutine compare_two(error, sa, sb, kind, tol, htol, label)
   type(error_type), allocatable, intent(inout) :: error !< All failures, if any
   integer,          intent(in) :: sa    !< The first stepper
   integer,          intent(in) :: sb    !< The second stepper
   integer,          intent(in) :: kind  !< The profile of the thicknesses
   real,             intent(in) :: tol   !< The tolerance of the differences relative to the largest velocity [nondim]
+  real,             intent(in) :: htol  !< The tolerance of the differences of the thicknesses, relative to the
+                                        !! largest change of the thicknesses from their initial values [nondim]
   character(len=*), intent(in) :: label !< A label for the checks
   real, allocatable :: ua(:,:,:), va(:,:,:), ha(:,:,:) ! The results of the first stepper [m s-1] and [m]
   real, allocatable :: ub(:,:,:), vb(:,:,:), hb(:,:,:) ! The results of the second stepper [m s-1] and [m]
+  real, allocatable :: h0(:,:,:) ! The initial thicknesses [m]
   real :: umax ! The largest zonal velocity [m s-1]
+  real :: dha, dhb ! The largest changes of the thicknesses from their initial values for the two steppers [m]
 
-  call evolve(sa, kind, 2, "dyn_cmp_a", ua, va, ha)
+  call evolve(sa, kind, 2, "dyn_cmp_a", ua, va, ha, h0)
   call evolve(sb, kind, 2, "dyn_cmp_b", ub, vb, hb)
   umax = maxval(abs(ua))
+  dha = maxval(abs(ha - h0)) ; dhb = maxval(abs(hb - h0))
   call check(error, umax > 1.0e-6, .true., more=label//": the wave has a velocity")
   call check_real(error, maxval(abs(ua - ub)) / umax, 0.0, thr=tol, more=label//": zonal velocities agree")
-  call check_real(error, maxval(abs(ha - hb)), 0.0, thr=1.0e-3*hm_uni*amp_rel, more=label//": thicknesses agree")
+  ! The thicknesses change by a small amount in two steps, so the difference is compared with that change.
+  call check(error, min(dha, dhb) > 0.25 * max(dha, dhb), .true., &
+             more=label//": both steppers change the thicknesses by comparable amounts")
+  call check_real(error, maxval(abs(ha - hb)), 0.0, thr=htol*max(dha, dhb), more=label//": thicknesses agree")
+  ! The waves are uniform in y and there is no rotation, so there is no meridional flow.
+  call check_real(error, maxval(abs(va)), 0.0, thr=1.0e-12, more=label//": no meridional velocity, first stepper")
+  call check_real(error, maxval(abs(vb)), 0.0, thr=1.0e-12, more=label//": no meridional velocity, second stepper")
 end subroutine compare_two
 
-!> The two unsplit steppers, the RK3 and RK2 schemes, agree to 2% for an internal wave over 2 steps
+!> The two unsplit steppers, the RK3 and RK2 schemes, agree to 1% in the velocity for an internal wave over 2 steps
+!! (the measured difference is 0.50%).  The thicknesses change from rest in proportion to the square of the time, and
+!! the RK3 stepper changes them by half as much as the RK2 stepper in 2 steps, so the difference of the thicknesses is
+!! half of the largest change, and it is only required to be less than 3/4 of it.
 subroutine test_compare_unsplit(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
-  call compare_two(error, 1, 2, 1, 0.02, "unsplit RK3 and RK2")
+  call compare_two(error, 1, 2, 1, 0.01, 0.75, "unsplit RK3 and RK2")
 end subroutine test_compare_unsplit
 
-!> The split steppers agree with the unsplit RK2 stepper, to 5%, for an internal wave over 2 steps, and the split RK2b
-!! stepper agrees with the split RK2 stepper to 15% (the velocity that it returns is filtered over the step)
+!> The split RK2 stepper agrees with the unsplit RK2 stepper to 2% in the velocity and 20% of the change in the
+!! thicknesses for an internal wave over 2 steps (the measured differences are 0.97% and 8.8%).  The split RK2b
+!! stepper agrees with the split RK2 stepper to 15% in the velocity (7.7% is measured, as the velocity that it returns
+!! has the time-mean barotropic velocity of the step), and with the same thicknesses to round-off.
 subroutine test_compare_split(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
-  call compare_two(error, 2, 3, 1, 0.05, "unsplit RK2 and split RK2")
-  call compare_two(error, 3, 4, 1, 0.15, "split RK2 and split RK2b")
+  call compare_two(error, 2, 3, 1, 0.02, 0.2, "unsplit RK2 and split RK2")
+  call compare_two(error, 3, 4, 1, 0.15, 1.0e-6, "split RK2 and split RK2b")
 end subroutine test_compare_split
 
-!> The split steppers agree with each other for a wave with a barotropic part, which the barotropic solver handles
+!> The split steppers agree with each other for a wave with a barotropic part, which the barotropic solver handles,
+!! to 20% in the velocity (9.7% is measured) and to 1e-8 of the change in the thicknesses (7e-10 is measured)
 subroutine test_compare_split_bt(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
-  call compare_two(error, 3, 4, 3, 0.2, "split RK2 and split RK2b with a barotropic wave")
+  call compare_two(error, 3, 4, 3, 0.2, 1.0e-8, "split RK2 and split RK2b with a barotropic wave")
 end subroutine test_compare_split_bt
 
 end module MOM_dynamics_tests
