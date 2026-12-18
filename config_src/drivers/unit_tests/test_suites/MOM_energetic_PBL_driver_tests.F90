@@ -34,7 +34,7 @@ implicit none ; private
 
 public :: collect_tests
 ! These are shared with the tests of the diagnostics in MOM_energetic_PBL_diags_tests.
-public :: driver_result, set_up_state, run_driver, uniform_2d, eos_lines, dt_s, nz
+public :: driver_result, set_up_state, run_driver, uniform_2d, eos_lines, dt_s, nz, column_ref
 
 integer, parameter :: nz = 5 !< The number of layers in the fixture grid
 real, parameter :: dt_s = 3600.0 !< The time step used for the tests [s]
@@ -241,9 +241,12 @@ subroutine run_driver(fx, CS, tv, ustar, bflux, res, tke1, uvel, BBL_ustar, BBL_
   deallocate(stoch)
 end subroutine run_driver
 
-!> Call the column solver for the column at (i,j) in the way that the driver prepares its arguments, with
-!! the default answer date, and return the diffusivity and boundary layer depth in MKS units.
-subroutine column_ref(fx, CS, tv, i, j, ustar, bflux, tke1, Kd, MLD, uvel, absf_mks, ustar_used, MLD_guess)
+!> Call the column solver for the column at (i,j) in the way that the driver prepares its arguments, and return
+!! the diffusivity and boundary layer depth in MKS units, and optionally the column diagnostics and the velocity
+!! and length scales.  For answer dates before 20240101 the specific volume over the time step is given the unit
+!! conversion factors that the driver gives it in that case.
+subroutine column_ref(fx, CS, tv, i, j, ustar, bflux, tke1, Kd, MLD, uvel, absf_mks, ustar_used, MLD_guess, &
+                      eCD_out, mixvel_mks, mixlen_mks)
   type(test_fixture_type), intent(inout) :: fx !< The model setup
   type(energetic_PBL_CS), intent(in)  :: CS    !< The ePBL control structure
   type(thermo_var_ptrs),  intent(in)  :: tv    !< The thermodynamic state
@@ -259,12 +262,18 @@ subroutine column_ref(fx, CS, tv, i, j, ustar, bflux, tke1, Kd, MLD, uvel, absf_
   real,         optional, intent(in)  :: ustar_used !< The friction velocity used for mixing if it differs from
                                                 !! the one that sets the TKE input [m s-1]
   real,         optional, intent(in)  :: MLD_guess !< The first guess at the boundary layer depth [m]
+  type(ePBL_column_diags), optional, intent(out) :: eCD_out !< The column diagnostics, with the terms of the TKE
+                                                !! budget in [R Z3 T-3 ~> W m-2] if CS%TKE_diagnostics is true
+  real,         optional, intent(out) :: mixvel_mks(nz+1) !< The velocity scale at interfaces [m s-1]
+  real,         optional, intent(out) :: mixlen_mks(nz+1) !< The mixing length at interfaces [m]
   ! Local variables
-  type(ePBL_column_diags) :: eCD ! The column diagnostics, which are not used
+  type(ePBL_column_diags) :: eCD ! The column diagnostics
   type(wave_parameters_CS), pointer :: Waves ! No wave information
   real, dimension(nz) :: h, dz, u, v, T0, S0, dSdT, dSdS, TKEf ! The column state in internal units
   real, dimension(nz+1) :: SpV_dt, Kd_int, mixvel, mixlen ! Internal-unit specific volume over the time step
-                         ! [R-1 T-1 ~> m3 kg-1 s-1], diffusivity, mixing velocity and mixing length
+                         ! [R-1 T-1 ~> m3 kg-1 s-1] (or [m3 Z-3 R-1 T2 s-3 ~> m3 kg-1 s-1] for answer dates before
+                         ! 20240101), diffusivity [H Z T-1 ~> m2 s-1], mixing velocity [Z T-1 ~> m s-1] and mixing
+                         ! length [Z ~> m]
   real :: p(nz) ! The pressure, which the linear equation of state does not use [R L2 T-2 ~> Pa]
   real :: dt, u_star, u_star_used, B_flux, absf, mech_TKE, MLD_io ! The time step [T ~> s], the friction velocities
                          ! [Z T-1 ~> m s-1], buoyancy flux [Z2 T-3 ~> m2 s-3], Coriolis parameter [T-1 ~> s-1],
@@ -284,6 +293,7 @@ subroutine column_ref(fx, CS, tv, i, j, ustar, bflux, tke1, Kd, MLD, uvel, absf_
   enddo
   T0(:) = tv%T(i,j,:) ; S0(:) = tv%S(i,j,:)
   SpV_dt(:) = 1.0 / (dt * fx%GV%Rho0)
+  if (CS%answer_date < 20240101) SpV_dt(:) = (fx%US%Z_to_m**3 * fx%US%s_to_T**3) * SpV_dt(:)
   u_star = ustar * (fx%US%m_to_Z * fx%US%T_to_s) ; u_star_used = u_star
   if (present(ustar_used)) u_star_used = ustar_used * (fx%US%m_to_Z * fx%US%T_to_s)
   u_star_used = max(u_star_used, CS%ustar_min)
@@ -298,6 +308,9 @@ subroutine column_ref(fx, CS, tv, i, j, ustar, bflux, tke1, Kd, MLD, uvel, absf_
                    mech_TKE, dt, MLD_io, Kd_int, mixvel, mixlen, fx%GV, fx%US, CS, eCD, Waves, fx%G, i, j)
   Kd(:) = Kd_int(:) * fx%GV%HZ_T_to_m2_s
   MLD = MLD_io * fx%US%Z_to_m
+  if (present(eCD_out)) eCD_out = eCD
+  if (present(mixvel_mks)) mixvel_mks(:) = mixvel(:) * (fx%US%Z_to_m * fx%US%s_to_T)
+  if (present(mixlen_mks)) mixlen_mks(:) = mixlen(:) * fx%US%Z_to_m
 end subroutine column_ref
 
 !> Return true if the diffusivities of a column are all finite and non-negative.
