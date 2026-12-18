@@ -480,8 +480,8 @@ subroutine test_linearity(error)
   call accumulate(CS2, G, 0.0, hour, 800, -2.0, a2, b2, x2, r2, xom=xom, xamp=-0.5)
   ! 2.5 * (first field) - 1.5 * (second field), built from data scaled by the factors: the signal is linear in
   ! (m, a, b, xamp), so sum the signals with the combined parameters.
-  call accumulate(CS3, G, 0.0, hour, 800, (2.5 * 1.0) + (-1.5 * -2.0), (2.5 * a) - (1.5 * a2), &
-                  (2.5 * b) - (1.5 * b2), x3, r3, xom=xom, xamp=(2.5 * 0.3) - (1.5 * -0.5))
+  call accumulate(CS3, G, 0.0, hour, 800, (2.5 * 1.0) + (-1.5 * (-2.0)), (2.5 * a) - (1.5 * a2), &
+                  (2.5 * b) - (1.5 * b2), x3, r3, xom=xom, xamp=(2.5 * 0.3) - (1.5 * (-0.5)))
   ! The mean is x(:,:,1) + ref, and the reference is also linear in the data, so compare x(:,:,1) directly.
   do k=1,9
     ! Round-off of the accumulation and solve, amplified by the condition number (see fit_tol).

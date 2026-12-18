@@ -191,14 +191,14 @@ subroutine test_first_steps(error)
   call Filt_accum(u, u1, set_time(17), US, CS)
   c1 = w * 2.0 ; c2 = 1.0 - (al * c1)
   s_2 = (c1 * u_1) + s_1
-  u_2 = (-c1 * (s_2 - (al * -1.0))) + (c2 * u_1)
+  u_2 = (-c1 * (s_2 - (al * (-1.0)))) + (c2 * u_1)
   call check_real(error, CS%s1(1,2,1), s_2, more="s1 after step 2", thr=1.0e-15)
   call check_real(error, u1(1,2,1), u_2, more="u1 after step 2", thr=1.0e-15)
   ! The second filter used its own frequency and bandwidth
   c1 = 3.0 * w * 5.0 ; u_1 = 0.2 * c1 * 4.0 ! Filter 2 after step 1
   c1 = 3.0 * w * 2.0 ; c2 = 1.0 - (0.2 * c1)
   s_2 = c1 * u_1
-  u_2 = (-c1 * (s_2 - (0.2 * -1.0))) + (c2 * u_1)
+  u_2 = (-c1 * (s_2 - (0.2 * (-1.0)))) + (c2 * u_1)
   call check_real(error, CS%s1(1,1,2), s_2, more="filter 2 s1 after step 2", thr=1.0e-15)
   call check_real(error, u1(1,1,2), u_2, more="filter 2 u1 after step 2", thr=1.0e-15)
   call unit_scaling_end(US)

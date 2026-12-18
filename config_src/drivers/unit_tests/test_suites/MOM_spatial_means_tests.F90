@@ -73,9 +73,9 @@ subroutine test_area_mean(error)
     sa = sa + (T(i,j)*fx%US%C_to_degC) * (alt_area(i,j) * fx%US%L_to_m**2)
   enddo ; enddo
   ! The mean is divided by the global area that was found when the grid was set up, which is the unmasked area.
-  mean_ref = s1 / (1.0 / (fx%G%IareaT_global * fx%US%L_to_m**-2))
+  mean_ref = s1 / (1.0 / (fx%G%IareaT_global * fx%US%L_to_m**(-2)))
 
-  call check_real(error, 1.0 / (fx%G%IareaT_global * fx%US%L_to_m**-2), 12.0 * (1.0e5)**2, rel=.true., thr=rel, &
+  call check_real(error, 1.0 / (fx%G%IareaT_global * fx%US%L_to_m**(-2)), 12.0 * (1.0e5)**2, rel=.true., thr=rel, &
                   more="the global area of the shared grid is 12 cells of 100 km by 100 km [m2]")
   call check_real(error, global_area_mean(T, fx%G, scale=fx%US%C_to_degC), mean_ref, rel=.true., thr=rel, &
                   more="area mean with scale, in degC")

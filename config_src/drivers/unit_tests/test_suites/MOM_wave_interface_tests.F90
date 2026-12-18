@@ -551,7 +551,7 @@ subroutine test_freq_mode(error)
 
   dates = [ character(len=80) :: 'WAVE_INTERFACE_ANSWER_DATE = 20221231', 'WAVE_INTERFACE_ANSWER_DATE = 20240101' ]
   do pass=1,2
-    call setup_bands(fx, "waves_freq_mode", CS, [ dates(pass), 'SURFBAND_MIN_THICK_AVG = 1.5' ])
+    call setup_bands(fx, "waves_freq_mode", CS, [ character(len=80) :: dates(pass), 'SURFBAND_MIN_THICK_AVG = 1.5' ])
     call columns(fx, dz, ustar)
     call Update_Surface_Waves(fx%G, fx%GV, fx%US, fx%Time, set_time(60), CS)
     call Update_Stokes_Drift(fx%G, fx%GV, fx%US, CS, dz, ustar, 60.0 * fx%US%s_to_T, .false.)
