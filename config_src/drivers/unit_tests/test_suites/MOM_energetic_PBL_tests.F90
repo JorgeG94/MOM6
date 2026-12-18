@@ -9,7 +9,8 @@
 !! The tests cover the grid-free helper routines: the mstar closures (find_mstar) and the Langmuir
 !! enhancement of mstar, the potential energy change of mixing across a single interface (find_PE_chg
 !! and find_Kd_from_PE_chg), the TKE-decay adjustment factor (exp_decay_TKE_adjust), and the
-!! column solver ePBL_column on idealised single columns.
+!! column solver ePBL_column on idealised single columns, whose TKE budgets must close and whose solutions are
+!! compared with stored reference values.
 !!
 !! All unit scaling factors are 1, so internal units are the same as MKS units and the comments
 !! below use MKS units.  The energetic_PBL_CS control structure is filled directly with the
@@ -89,8 +90,10 @@ subroutine collect_tests(testsuite)
     new_unittest("TKE decay adjustment: equal-layer closed form, limits and monotonicity", test_exp_decay_adjust), &
     new_unittest("TKE decay adjustment: continuous across its series-expansion branches", test_exp_decay_continuity), &
     new_unittest("ePBL column: no forcing gives no mixing", test_column_unforced), &
-    new_unittest("ePBL column: wind mixing is bounded and deepens with ustar", test_column_wind), &
-    new_unittest("ePBL column: surface cooling deepens the boundary layer", test_column_cooling), &
+    new_unittest("ePBL column: wind mixing closes its budget, deepens with ustar and matches references", &
+                 test_column_wind), &
+    new_unittest("ePBL column: surface cooling deepens the boundary layer, and MSTAR_CONV_ADJ uses the buoyancy flux", &
+                 test_column_cooling), &
     new_unittest("ePBL column: original and incremental PE calculations agree", test_column_pe_forms) &
   ]
 end subroutine collect_tests
@@ -253,10 +256,13 @@ subroutine test_mstar_convective_reduction(error)
   type(unit_scale_type), pointer :: US !  Unit scaling, all 1
   real :: mstar0 ! The mstar without convective reduction [nondim]
   real :: mstar  ! The returned value of mstar [nondim]
-  real :: T1, T2 ! The convective and mechanical terms [m3 s-3]
+  real :: T1, T2 ! The convective and mechanical terms [m3 s-3], or for the old answer date [m2 s-3]
   real :: ustar  ! The friction velocity [m s-1]
   real :: BLD    ! The boundary layer depth [m]
   real :: Bf     ! The buoyancy flux [m2 s-3]
+  real, parameter :: Bs(3) = [-1.0e-7, 0.0, 1.0e-7] ! Buoyancy fluxes for the old answer date [m2 s-3]
+  real, parameter :: BLDs(3) = [5.0, 30.0, 200.0]   ! Boundary layer depths for the old answer date [m]
+  integer :: n, m
 
   US => NULL() ; call unit_no_scaling_init(US)
   call set_default_CS(CS)
@@ -284,6 +290,24 @@ subroutine test_mstar_convective_reduction(error)
   mstar0 = mstar_of(CS, US, -1.0e-7, ustar, BLD, 1.0e-4)
   mstar = mstar_of(CS, US, -1.0e-5, ustar, BLD, 1.0e-4)
   call check(error, mstar < mstar0, more="stronger convection reduces mstar more")
+
+  ! For answer dates before 20190101 the factor is 1 - c (|B| + 1e-10)/((|B| + 1e-10) + 2 mstar u*^3/h), with an
+  ! offset of 1e-10 m2 s-3 on the buoyancy flux, so mstar is reduced slightly even without convection.  This differs
+  ! from the current form by 8e-5 to 7e-3 of mstar for these cases, so it needs its own expected values.
+  do n=1,2
+    call set_default_CS(CS) ; CS%answer_date = 20180101
+    if (n == 2) CS%mstar_scheme = mstar_from_Ekman
+    do m=1,3
+      ! mstar without the reduction, using the old form of the OM4 closure for that scheme
+      CS%mstar_convect_coef = 0.0
+      mstar0 = mstar_of(CS, US, Bs(m), ustar, BLDs(m), 1.0e-4)
+      CS%mstar_convect_coef = 0.5
+      mstar = mstar_of(CS, US, Bs(m), ustar, BLDs(m), 1.0e-4)
+      T1 = -min(0.0, Bs(m)) + 1.0e-10 ; T2 = 2.0 * mstar0 * ustar**3 / BLDs(m)
+      call check_real(error, mstar, mstar0 * (1.0 - 0.5 * (T1 / (T1 + T2))), thr=1.0e-12, rel=.true., &
+                      more="old answer date, scheme and case: "//digit(n)//digit(m))
+    enddo
+  enddo
 end subroutine test_mstar_convective_reduction
 
 !> The answer dates before 20190101 use slightly different (offset) expressions for the same closures, and they
@@ -296,6 +320,7 @@ subroutine test_mstar_answer_dates(error)
   integer :: scheme, n
   real :: Bs(3) ! Buoyancy fluxes [m2 s-3]
   real :: BLDs(3) ! Boundary layer depths [m]
+  real, parameter :: thr(2) = [2.0e-6, 1.0e-14] ! The relative tolerances for OM4 and RH18 [nondim]
   integer :: m
 
   US => NULL() ; call unit_no_scaling_init(US)
@@ -308,9 +333,10 @@ subroutine test_mstar_answer_dates(error)
     do m=1,3
       m_old = mstar_of(CS_old, US, Bs(m), 0.01, BLDs(m), 1.0e-4)
       m_new = mstar_of(CS_new, US, Bs(m), 0.01, BLDs(m), 1.0e-4)
-      ! The old forms add 1e-10 s-1 to f, which changes the result by less than 1e-6 of its size here.
-      ! (The convective reduction, which also has an offset, is tested separately and is off here.)
-      call check_real(error, m_old, m_new, thr=2.0e-5, rel=.true., &
+      ! The old OM4 forms add 1e-10 s-1 to f = 1e-4 s-1, which changes mstar by up to 8.3e-7 of its size here,
+      ! while the old and new RH18 forms are the same expression rearranged and differ by 3e-16.  (The convective
+      ! reduction, which also has an offset, is off here; its old form is tested in test_mstar_convective_reduction.)
+      call check_real(error, m_old, m_new, thr=thr(n), rel=.true., &
                       more="old vs new answer date, scheme and case: "//digit(scheme)//digit(m))
     enddo
   enddo
@@ -528,6 +554,8 @@ subroutine test_langmuir_modified_la(error)
                                             ! number with the current and old answer dates [nondim]
   real :: La ! The Langmuir number [nondim]
   real :: Ek_Ob, h_Ob ! The ratios of Ekman and boundary layer depths to the Obukhov depth [nondim]
+  real :: Bf ! A buoyancy flux [m2 s-3]
+  integer :: n
 
   US => NULL() ; call unit_no_scaling_init(US)
   call set_default_CS(CS)
@@ -556,14 +584,21 @@ subroutine test_langmuir_modified_la(error)
                   Convect_Langmuir_Number=LAmod)
   call check_real(error, LAmod, La * (1.0 + (0.3 * Ek_Ob + 0.2 * h_Ob)), more="destabilizing", thr=1.0e-9, rel=.true.)
 
-  ! The expressions for answer dates before 20190101 differ only by small offsets.
+  ! The expressions for answer dates before 20190101 differ only by small offsets.  With the default coefficient of
+  ! the h/L_Ek term (-0.87, which here changes LAmod by 9%), all three terms are used in both forms.
+  CS%LaC_MLD_Ek = -0.87
   CS_old = CS ; CS_old%answer_date = 20180101
-  call find_mstar(CS_old, US, 1.0e-7, 0.01, 10.0, 1.0e-4, .false., mstar, Langmuir_Number=La, mstar_LT=mstar_LT, &
-                  Convect_Langmuir_Number=LAmod_old)
-  call find_mstar(CS, US, 1.0e-7, 0.01, 10.0, 1.0e-4, .false., mstar, Langmuir_Number=La, mstar_LT=mstar_LT, &
-                  Convect_Langmuir_Number=LAmod)
-  ! The old form adds 1e-10 to f in a ratio with f = 1e-4, a relative change of 1e-6 in L_Ek.
-  call check_real(error, LAmod_old, LAmod, more="old vs new answer date", thr=1.0e-5, rel=.true.)
+  do n=1,2
+    Bf = 1.0e-7 ; if (n == 2) Bf = -1.0e-7
+    call find_mstar(CS_old, US, Bf, 0.01, 10.0, 1.0e-4, .false., mstar, Langmuir_Number=La, mstar_LT=mstar_LT, &
+                    Convect_Langmuir_Number=LAmod_old)
+    call find_mstar(CS, US, Bf, 0.01, 10.0, 1.0e-4, .false., mstar, Langmuir_Number=La, mstar_LT=mstar_LT, &
+                    Convect_Langmuir_Number=LAmod)
+    ! The old form adds 1e-10 m-1 to the inverse Ekman length f/u* = 1e-2 m-1, a relative change of 1e-8 in
+    ! L_Ek/L_Ob, which changes LAmod by 8.0e-9 (stabilizing) and 5.5e-9 (destabilizing) of its size.
+    call check_real(error, LAmod_old, LAmod, more="old vs new answer date, B="//trim(real_str(Bf)), thr=1.0e-7, &
+                    rel=.true.)
+  enddo
 end subroutine test_langmuir_modified_la
 
 ! ----------------------------------------------------------------------------------------------------
@@ -790,6 +825,7 @@ subroutine test_pe_chg_colht(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(two_layer_type) :: col ! The two-layer column
   real :: PE0, PE1, cor ! Potential energy changes without and with the correction, and the correction [J m-2]
+  real :: dPE_max ! The limit of the potential energy change for large Kddt_h [J m-2]
   real :: dT_c ! The core temperature term [degC m2]
   real :: ColHt_chg ! The change in the column height [m]
   real :: K, B ! The diffusivity increment times the time step over the thickness [m], and h_a h_b [m2]
@@ -812,6 +848,9 @@ subroutine test_pe_chg_colht(error)
   call pe_of(col, K, PE1, pres_Z=pres, hT_b_in=0.3*col%hT_b, PE_ColHt_cor=cor)
   call check_real(error, cor, -pres * ColHt_chg, more="PE_ColHt_cor", thr=1.0e-10, rel=.true.)
   call check_real(error, PE1 - PE0, cor, more="PE_chg shifted by the correction", thr=1.0e-9, rel=.true.)
+  ! The limit for large Kddt_h includes the correction too
+  call pe_of(col, 1.0e12, PE1, pres_Z=pres, hT_b_in=0.3*col%hT_b, dPE_max=dPE_max)
+  call check_real(error, dPE_max, PE1, more="dPE_max of a falling column at huge Kddt_h", thr=1.0e-9, rel=.true.)
 
   ! With a lower layer height factor 3x as large the column height rises, which gives no correction
   call pe_of(col, K, PE0, pres_Z=0.0, hT_b_in=3.0*col%hT_b)
@@ -829,6 +868,7 @@ subroutine test_kd_from_pe(error)
                                                                     ! [J m-2] and the energy fraction [nondim]
   real :: Kd_prev, dKd_max, dt_h ! The previous and maximum added diffusivities [m2 s-1] and the time step over
                                  ! the layer thickness [s m-1]
+  real :: hT_b ! A reduced lower-layer factor relating temperature change to column height [m degC-1]
   integer :: n
 
   col = make_two_layer(10.0, 30.0, 18.0, 12.0, 35.0, 34.7)
@@ -855,12 +895,29 @@ subroutine test_kd_from_pe(error)
                              col%h_a*col%S_a, col%h_b*col%T_b, col%h_b*col%S_b, col%cT_a, col%cS_a, col%cT_b, &
                              col%cS_b, 0.0, col%hT_a, col%hS_a, col%hT_b, col%hS_b, Kd_add, PE_chg, &
                              frac_dKd_max_PE=frac)
+    ! In the energy-limited branch PE_chg is set to the available energy, so this checks that this branch is taken.
     call check_real(error, PE_chg, 0.25 * real(n) * PE_full, more="limited energy: PE_chg", thr=1.0e-12, rel=.true.)
     call check(error, (Kd_add > 0.0) .and. (Kd_add < dKd_max), more="limited energy: Kd_add below dKd_max")
     call pe_of(col, Kd_add * dt_h, PE_check, Kddt_h0=Kd_prev * dt_h)
     call check_real(error, PE_check, PE_chg, more="find_PE_chg at Kd_add reproduces the energy", thr=1.0e-9, rel=.true.)
     call check_real(error, frac, 0.25 * real(n), more="limited energy: fraction supplied", thr=1.0e-9, rel=.true.)
   enddo
+
+  ! A column whose height falls as it mixes (the lower layer's height factor is 0.3 times that of the linear
+  ! equation of state, as in test_pe_chg_colht), at an interface pressure of 2e5 Pa, with half the energy needed
+  ! for the full increment.  The column height correction (pres_Z times the fall) is then about 47% of the energy.
+  hT_b = 0.3 * col%hT_b
+  call pe_of(col, dKd_max * dt_h, PE_full, Kddt_h0=Kd_prev * dt_h, pres_Z=2.0e5, hT_b_in=hT_b, dPE_max=PE_dmax)
+  call find_Kd_from_PE_chg(Kd_prev, dKd_max, dt_h, 0.5 * PE_full, col%h_a, col%h_b, col%h_a*col%T_a, &
+                           col%h_a*col%S_a, col%h_b*col%T_b, col%h_b*col%S_b, col%cT_a, col%cS_a, col%cT_b, &
+                           col%cS_b, 2.0e5, col%hT_a, col%hS_a, hT_b, col%hS_b, Kd_add, PE_chg, dPE_max=dPE_max, &
+                           frac_dKd_max_PE=frac)
+  call check(error, (Kd_add > 0.0) .and. (Kd_add < dKd_max), more="falling column: Kd_add below dKd_max")
+  call pe_of(col, Kd_add * dt_h, PE_check, Kddt_h0=Kd_prev * dt_h, pres_Z=2.0e5, hT_b_in=hT_b)
+  call check_real(error, PE_check, PE_chg, more="falling column: find_PE_chg at Kd_add reproduces the energy", &
+                  thr=1.0e-12, rel=.true.)
+  call check_real(error, frac, 0.5, more="falling column: fraction supplied", thr=1.0e-12, rel=.true.)
+  call check_real(error, dPE_max, PE_dmax, more="falling column: dPE_max", thr=1.0e-12, rel=.true.)
 
   ! An unstable column releases energy, so the maximum increment is always used
   col = make_two_layer(10.0, 30.0, 10.0, 18.0, 35.0, 35.0)
@@ -927,21 +984,27 @@ subroutine test_exp_decay_continuity(error)
   real, parameter :: k_sw = 2.2e-4 ! The location of the switches in k = h/L [nondim]
   real, parameter :: d = 1.0e-9 ! The offset from the switch [nondim]
 
-  ! Across khb = k_sw with kha fixed (both above and below its own switch)
+  ! Across khb = k_sw with kha fixed (both above and below its own switch).  The series are accurate to about 1e-8
+  ! relative here, limited by cancellation in exp(-k) - (1 - k): the measured jumps are 2.2e-12 and 6.0e-9.
   f_lo = exp_decay_TKE_adjust(k_sw*(1.0-d), 0.5, 1.0) ; f_hi = exp_decay_TKE_adjust(k_sw*(1.0+d), 0.5, 1.0)
-  ! The series are accurate to about 1e-8 relative here, limited by cancellation in exp(-k) - (1 - k).
-  call check_real(error, f_lo, f_hi, more="across khb=2.2e-4, kha=0.5", thr=1.0e-6, rel=.true.)
+  call check_real(error, f_lo, f_hi, more="across khb=2.2e-4, kha=0.5", thr=1.0e-7, rel=.true.)
   f_lo = exp_decay_TKE_adjust(k_sw*(1.0-d), 1.0e-5, 1.0) ; f_hi = exp_decay_TKE_adjust(k_sw*(1.0+d), 1.0e-5, 1.0)
-  call check_real(error, f_lo, f_hi, more="across khb=2.2e-4, kha=1e-5", thr=1.0e-6, rel=.true.)
-  ! Across kha = k_sw with khb fixed
+  call check_real(error, f_lo, f_hi, more="across khb=2.2e-4, kha=1e-5", thr=1.0e-7, rel=.true.)
+  ! Across kha = k_sw with khb fixed: the measured jumps are 2.1e-12 and 3.6e-9.
   f_lo = exp_decay_TKE_adjust(0.5, k_sw*(1.0-d), 1.0) ; f_hi = exp_decay_TKE_adjust(0.5, k_sw*(1.0+d), 1.0)
-  call check_real(error, f_lo, f_hi, more="across kha=2.2e-4, khb=0.5", thr=1.0e-6, rel=.true.)
+  call check_real(error, f_lo, f_hi, more="across kha=2.2e-4, khb=0.5", thr=1.0e-7, rel=.true.)
   f_lo = exp_decay_TKE_adjust(1.0e-5, k_sw*(1.0-d), 1.0) ; f_hi = exp_decay_TKE_adjust(1.0e-5, k_sw*(1.0+d), 1.0)
-  call check_real(error, f_lo, f_hi, more="across kha=2.2e-4, khb=1e-5", thr=1.0e-6, rel=.true.)
-  ! Across the overflow guard at kha = 77.0739 the factor is already about 1e-30 on both sides
+  call check_real(error, f_lo, f_hi, more="across kha=2.2e-4, khb=1e-5", thr=1.0e-7, rel=.true.)
+  ! Above the overflow guard at kha = 77.0739 the factor is the floor of 1e-30.  Just below the guard it is close to
+  ! the large-ha form 0.5 (khb + kha) kha exp(-kha), which is 1e-30 at the guard only for small khb: the guard is
+  ! nearly continuous for hb = 1, but for hb = 1000 the factor drops from 1.4e-29 below the guard to 1e-30 above it.
   f_lo = exp_decay_TKE_adjust(1.0, 77.07, 1.0) ; f_hi = exp_decay_TKE_adjust(1.0, 77.08, 1.0)
-  call check_real(error, f_lo, 1.0e-30, more="below the guard: near the floor", thr=1.0e-30)
-  call check_real(error, f_hi, 1.0e-30, more="above the guard: the floor", thr=1.0e-40)
+  call check_real(error, f_lo, 1.0e-30, more="hb=1, below the guard: near the floor", thr=1.0e-31)
+  call check_real(error, f_hi, 1.0e-30, more="hb=1, above the guard: the floor", thr=1.0e-40)
+  f_lo = exp_decay_TKE_adjust(1000.0, 77.07, 1.0) ; f_hi = exp_decay_TKE_adjust(1000.0, 77.08, 1.0)
+  call check_real(error, f_lo, 0.5 * (1077.07 * 77.07) * exp(-77.07), more="hb=1000, below the guard: large-ha form", &
+                  thr=1.0e-12, rel=.true.)
+  call check_real(error, f_hi, 1.0e-30, more="hb=1000, above the guard: the floor", thr=1.0e-40)
 end subroutine test_exp_decay_continuity
 
 ! ----------------------------------------------------------------------------------------------------
@@ -994,82 +1057,138 @@ subroutine run_column(CS, ustar, Bflux, TKE_conv, dTdk, res)
   res%MLD = MLD_io
 end subroutine run_column
 
+!> Check the properties that every solution of the stably stratified column of run_column must have when it is
+!! forced by wind, and possibly by cooling, as in check_column of MOM_energetic_PBL_more_tests: finite non-negative
+!! diffusivities that are positive above the boundary layer depth and zero below it, a boundary layer that ends
+!! within the column, and a TKE budget that closes.
+subroutine check_column(error, res, label)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  type(column_result_type), intent(in) :: res !< The solution
+  character(len=*), intent(in) :: label   !< A label for failures
+  real :: z_int      ! The depth of an interface [m]
+  real :: budget     ! The sum of the terms of the TKE budget, which is the TKE left at the bottom [W m-2]
+  real :: budget_mag ! The largest magnitude of the terms of the TKE budget [W m-2]
+  integer :: K, nbad, n_unmixed, n_mixed_below
+
+  nbad = 0
+  do K=1,21
+    if (.not.(ieee_is_finite(res%Kd(K)) .and. (res%Kd(K) >= 0.0))) nbad = nbad + 1
+  enddo
+  call check(error, nbad, 0, more=label//": number of invalid diffusivities")
+  ! The energy is used up within this stably stratified column, so the boundary layer ends above the bottom.
+  call check(error, res%MLD < 100.0, more=label//": the boundary layer is shallower than the water column")
+  call check(error, res%Kd(2) > 0.0, more=label//": the first interior interface is mixed")
+  ! The boundary layer depth adds the part of the layer below each interface that is mixed until the energy is
+  ! used up, so the interfaces above that depth are mixed and those at or below it are not mixed at all.
+  n_unmixed = 0 ; n_mixed_below = 0
+  do K=2,20
+    z_int = 5.0 * real(K-1)
+    if ((z_int < res%MLD) .and. .not.(res%Kd(K) > 0.0)) n_unmixed = n_unmixed + 1
+    if ((z_int >= res%MLD) .and. (res%Kd(K) /= 0.0)) n_mixed_below = n_mixed_below + 1
+  enddo
+  call check(error, n_unmixed, 0, more=label//": number of unmixed interfaces above the boundary layer depth")
+  call check(error, n_mixed_below, 0, more=label//": number of mixed interfaces below the boundary layer depth")
+  ! The TKE budget closes: the wind (dTKE_wind), surface and convective forcing (dTKE_forcing and dTKE_conv) and
+  ! the energy from the mean flow (dTKE_MKE) are used for mixing (dTKE_mixing, negative), decay as the mechanical
+  ! TKE goes down (dTKE_mech_decay, negative), or are lost to the drop in the efficiency of convection
+  ! (dTKE_conv_decay, which is positive for a loss, as in MOM_energetic_PBL_diags_tests, so it is subtracted).
+  ! Their sum is the TKE left at the bottom, which is zero when the boundary layer ends within the column.  The
+  ! measured sums are at most 1e-19 W m-2, against terms of 3e-5 to 2e-2 W m-2.
+  budget = ((res%eCD%dTKE_wind + res%eCD%dTKE_forcing) + (res%eCD%dTKE_MKE + res%eCD%dTKE_conv)) + &
+           ((res%eCD%dTKE_mixing + res%eCD%dTKE_mech_decay) - res%eCD%dTKE_conv_decay)
+  budget_mag = max(abs(res%eCD%dTKE_wind), abs(res%eCD%dTKE_forcing), abs(res%eCD%dTKE_MKE), &
+                   abs(res%eCD%dTKE_conv), abs(res%eCD%dTKE_mixing), abs(res%eCD%dTKE_mech_decay), &
+                   abs(res%eCD%dTKE_conv_decay))
+  call check(error, abs(budget) <= 1.0e-12 * budget_mag, &
+             more=label//": the TKE budget closes, sum "//trim(real_str(budget))//" W m-2")
+end subroutine check_column
+
+!> Check a column solution against stored reference values of the boundary layer depth and of the diffusivities at
+!! the five interfaces below the surface, which include every mixed interface of these solutions.  The references
+!! were found with gfortran 13 and agree between runs to all digits; the relative tolerance allows for
+!! differences in rounding between compilers.  Zero reference diffusivities must be exactly zero.
+subroutine check_reference(error, res, MLD_ref, Kd_ref, label)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  type(column_result_type), intent(in) :: res !< The solution
+  real,             intent(in) :: MLD_ref   !< The reference boundary layer depth [m]
+  real,             intent(in) :: Kd_ref(5) !< The reference diffusivities at interfaces 2 to 6 [m2 s-1]
+  character(len=*), intent(in) :: label     !< A label for failures
+  real, parameter :: rtol = 1.0e-10 ! The relative tolerance [nondim]
+  integer :: K
+
+  call check_real(error, res%MLD, MLD_ref, thr=rtol, rel=.true., more=label//": reference boundary layer depth")
+  do K=2,6
+    call check_real(error, res%Kd(K), Kd_ref(K-1), thr=rtol, rel=.true., &
+                    more=label//": reference diffusivity at interface "//digit(K))
+  enddo
+end subroutine check_reference
+
 !> Without wind stress or buoyancy forcing there is no energy to drive mixing, so the diffusivity vanishes.
 subroutine test_column_unforced(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(energetic_PBL_CS) :: CS ! The control structure
   type(column_result_type) :: res ! The column solution
-  integer :: k, nbad
 
   call set_default_CS(CS)
+  ! With u* = 1e-6 m s-1 the wind energy is negligible (mstar Rho0 u*^3 = 1.2e-15 W m-2), and the mechanical TKE
+  ! decays as exp(-TKE_decay f h/u*) = exp(-1250) over the top layer, which is exactly 0 in double precision, so
+  ! there is no mixing at all.  (A u* of exactly 0 would divide by zero in the decay rate; in the model
+  ! u* >= EPBL_USTAR_MIN > 0.)
   call run_column(CS, 1.0e-6, 0.0, 0.0, 0.1, res)
-  ! mstar u*^3 with u* = 1e-6 gives 1.2e-18 W m-2 times Rho0, which is far below anything that matters.
-  nbad = 0
-  do k=1,21
-    if (.not.(ieee_is_finite(res%Kd(k)) .and. (res%Kd(k) >= 0.0) .and. (res%Kd(k) < 1.0e-9))) nbad = nbad + 1
-  enddo
-  call check(error, nbad, 0, more="number of interfaces with non-negligible or invalid diffusivity")
-
-  ! Exactly zero forcing in a stratified column mixes nothing
-  CS%ustar_min = 0.0
-  call run_column(CS, 0.0, 0.0, 0.0, 0.1, res)
-  call check_real_array(error, res%Kd, spread(0.0, 1, 21), more="zero ustar: Kd", thr=1.0e-30)
-  ! The top and bottom interfaces never mix
-  call check_real(error, res%Kd(1), 0.0, more="surface interface", thr=1.0e-30)
-  call check_real(error, res%Kd(21), 0.0, more="bottom interface", thr=1.0e-30)
+  call check_real_array(error, res%Kd, spread(0.0, 1, 21), more="u*=1e-6: Kd", thr=0.0)
+  call check_real(error, res%MLD, 5.0, more="u*=1e-6: the boundary layer is the top layer", thr=0.0)
 end subroutine test_column_unforced
 
-!> Wind-driven mixing in a stratified column has finite non-negative diffusivities that vanish at the boundaries,
-!! uses no more than the available energy, and the boundary layer deepens with u*.
+!> Wind-driven mixing in a stratified column has the properties of check_column, a TKE budget in which the wind
+!! energy is mstar rho0 u*^3, a boundary layer that deepens with u*, and the stored reference solutions.
 subroutine test_column_wind(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(energetic_PBL_CS) :: CS ! The control structure
   type(column_result_type) :: res(4) ! The column solutions for increasing u*
   real, parameter :: ustars(4) = [0.003, 0.006, 0.012, 0.024] ! Friction velocities [m s-1]
-  integer :: n, k, nbad
-  real :: avail ! The energy per unit time available from the wind [W m-2]
+  real, parameter :: MLD_ref(4) = [6.1069734783042113E+00, 8.1581077982219838E+00, 1.5355022895446160E+01, &
+                                   2.9427396456004757E+01] ! Reference boundary layer depths [m]
+  real :: Kd_ref(5,4) ! Reference diffusivities at interfaces 2 to 6 [m2 s-1]
+  integer :: n
 
+  Kd_ref(:,1) = [1.1250758953512606E-04, 0.0, 0.0, 0.0, 0.0]
+  Kd_ref(:,2) = [1.5544355233243138E-03, 0.0, 0.0, 0.0, 0.0]
+  Kd_ref(:,3) = [1.2996126291353861E-02, 9.6781630356257507E-03, 1.1063862715222542E-04, 0.0, 0.0]
+  Kd_ref(:,4) = [3.6856262806673097E-02, 4.9234068365008897E-02, 4.5464354560204950E-02, 3.3538446625795533E-02, &
+                 1.2448991927706776E-02]
   call set_default_CS(CS)
   do n=1,4
     call run_column(CS, ustars(n), 0.0, 0.0, 0.1, res(n))
-    nbad = 0
-    do k=1,21
-      if (.not.(ieee_is_finite(res(n)%Kd(k)) .and. (res(n)%Kd(k) >= 0.0))) nbad = nbad + 1
-    enddo
-    call check(error, nbad, 0, more="invalid diffusivities, ustar="//trim(real_str(ustars(n))))
-    call check_real(error, res(n)%Kd(1), 0.0, more="surface interface Kd, ustar="//trim(real_str(ustars(n))), &
-                    thr=1.0e-30)
-    call check_real(error, res(n)%Kd(21), 0.0, more="bottom interface Kd, ustar="//trim(real_str(ustars(n))), &
-                    thr=1.0e-30)
-    call check(error, (res(n)%MLD >= 5.0) .and. (res(n)%MLD <= 100.0 + 1.0e-9), &
-               more="boundary layer depth within the water column, ustar="//trim(real_str(ustars(n))))
-    call check(error, res(n)%Kd(2) > 0.0, &
-               more="the first interior interface is mixed, ustar="//trim(real_str(ustars(n))))
-    ! The energy used for mixing (-dTKE_mixing, in W m-2) cannot exceed the wind energy, mstar Rho0 u*^3.
-    avail = res(n)%eCD%dTKE_wind
-    call check(error, -res(n)%eCD%dTKE_mixing <= avail * (1.0 + 1.0e-9), &
-               more="energy used does not exceed the energy supplied, ustar="//trim(real_str(ustars(n))))
-    call check_real(error, avail, 1.2 * Rho0 * ustars(n)**3, more="wind energy is mstar rho0 u*^3", &
-                    thr=1.0e-9, rel=.true.)
+    call check_column(error, res(n), "wind, ustar="//trim(real_str(ustars(n))))
+    call check_real(error, res(n)%eCD%dTKE_wind, 1.2 * Rho0 * ustars(n)**3, more="wind energy is mstar rho0 u*^3", &
+                    thr=1.0e-12, rel=.true.)
+    ! Without cooling there are no convective terms in the budget.
+    call check(error, (res(n)%eCD%dTKE_forcing == 0.0) .and. (res(n)%eCD%dTKE_conv == 0.0) .and. &
+               (res(n)%eCD%dTKE_conv_decay == 0.0), more="no convective TKE, ustar="//trim(real_str(ustars(n))))
+    call check_reference(error, res(n), MLD_ref(n), Kd_ref(:,n), "wind, ustar="//trim(real_str(ustars(n))))
   enddo
   do n=2,4
-    call check(error, res(n)%MLD >= res(n-1)%MLD, &
-               more="boundary layer does not get shallower for stronger wind, ustar="//trim(real_str(ustars(n))))
+    call check(error, res(n)%MLD > res(n-1)%MLD, &
+               more="boundary layer is deeper for stronger wind, ustar="//trim(real_str(ustars(n))))
   enddo
-  call check(error, res(4)%MLD > res(1)%MLD, more="boundary layer is deeper for 8x stronger wind")
   ! The diffusivity at the first interior interface increases with u* too
   call check(error, res(4)%Kd(2) > res(1)%Kd(2), more="Kd increases with u*")
 end subroutine test_column_wind
 
-!> Surface cooling releases potential energy, which with the same wind drives deeper mixing.
+!> Surface cooling releases potential energy, which with the same wind drives deeper mixing.  With the default
+!! constant mstar and MSTAR_CONV_ADJ = 0, the surface buoyancy flux B_flux reaches only find_mstar, where it has no
+!! effect, so the deepening comes from the convective TKE forcing of the top layer alone.  With MSTAR_CONV_ADJ > 0 the
+!! destabilizing buoyancy flux also reduces mstar, and so the wind energy.
 subroutine test_column_cooling(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(energetic_PBL_CS) :: CS ! The control structure
-  type(column_result_type) :: calm, cool, cooler ! The solutions with no cooling and with two cooling rates
+  type(column_result_type) :: calm, cool, cool_noB, cooler, adj, adj_noB ! The solutions with and without cooling
   real :: Q_heat ! The surface heat loss [W m-2]
   real :: Bflux, E ! The buoyancy flux [m2 s-3] and the energy released over the time step in the first layer [J m-2]
-  integer :: k, nbad
+  real :: mstar_shallow, mstar_deep ! The reduced mstar at the depth found plus and minus MLD_tol [nondim]
+  type(unit_scale_type), pointer :: US !  Unit scaling, all 1
 
+  US => NULL() ; call unit_no_scaling_init(US)
   call set_default_CS(CS)
   ! A heat loss Q gives a destabilizing buoyancy flux g alpha Q/(rho cp) and, over a step of 3600 s, a convective
   ! energy release of about rho0 |B| dt h_1/2 in the top 5 m layer.
@@ -1077,40 +1196,88 @@ subroutine test_column_cooling(error)
   E = Rho0 * abs(Bflux) * 3600.0 * 2.5
   call run_column(CS, 0.006, 0.0, 0.0, 0.1, calm)
   call run_column(CS, 0.006, Bflux, E, 0.1, cool)
+  call run_column(CS, 0.006, 0.0, E, 0.1, cool_noB)
   call run_column(CS, 0.006, 4.0 * Bflux, 4.0 * E, 0.1, cooler)
 
+  call check_column(error, cool, "cooling")
+  call check_column(error, cooler, "4x cooling")
   call check(error, cool%MLD > calm%MLD, more="cooling deepens the boundary layer")
-  call check(error, cooler%MLD >= cool%MLD, more="more cooling does not make the boundary layer shallower")
-  nbad = 0
-  do k=1,21
-    if (.not.(ieee_is_finite(cool%Kd(k)) .and. (cool%Kd(k) >= 0.0))) nbad = nbad + 1
-    if (.not.(ieee_is_finite(cooler%Kd(k)) .and. (cooler%Kd(k) >= 0.0))) nbad = nbad + 1
-  enddo
-  call check(error, nbad, 0, more="invalid diffusivities with cooling")
-  call check(error, sum(cool%Kd) > sum(calm%Kd), more="column-summed Kd is larger with cooling")
-  ! The diagnosed energy used for mixing is bounded by the energy supplied by wind and convection
-  call check(error, -cool%eCD%dTKE_mixing <= (cool%eCD%dTKE_wind + cool%eCD%dTKE_forcing) * (1.0 + 1.0e-9), &
-             more="energy used does not exceed the energy supplied (wind plus convection)")
+  call check(error, cooler%MLD > cool%MLD, more="more cooling deepens the boundary layer more")
+  call check(error, cool%Kd(2) > calm%Kd(2), more="cooling increases the diffusivity")
+  ! The convective energy enters the budget as nstar times the forcing, and part of it is lost as nstar is
+  ! reduced for rotation.
+  call check_real(error, cool%eCD%dTKE_forcing, CS%nstar * E / 3600.0, more="cooling: dTKE_forcing", &
+                  thr=1.0e-12, rel=.true.)
+  call check(error, cool%eCD%dTKE_conv_decay > 0.0, more="cooling: some convective TKE is lost to rotation")
+  ! Here the buoyancy flux has no effect
+  call check_real_array(error, cool_noB%Kd, cool%Kd, thr=0.0, more="constant mstar: Kd does not depend on B")
+  call check_real(error, cool_noB%MLD, cool%MLD, thr=0.0, more="constant mstar: the depth does not depend on B")
+  call check_reference(error, cool, 8.4250465645917565E+00, [2.1372662930680621E-03, 0.0, 0.0, 0.0, 0.0], &
+                       "cooling")
+  call check_reference(error, cooler, 9.5021308074896673E+00, [5.1389942558349730E-03, 0.0, 0.0, 0.0, 0.0], &
+                       "4x cooling")
+
+  ! With MSTAR_CONV_ADJ = 0.5 the buoyancy flux reduces mstar by the factor 1 - c T1/(T1 + T2) with T1 = h |B|
+  ! and T2 = 2 mstar u*^3, evaluated at the last guess at the boundary layer depth h, which is within MLD_tol of
+  ! the depth found.  Here the reduction of the wind energy outweighs the convective energy, so the boundary layer
+  ! is shallower than without cooling.
+  CS%mstar_convect_coef = 0.5
+  call run_column(CS, 0.006, Bflux, E, 0.1, adj)
+  call run_column(CS, 0.006, 0.0, E, 0.1, adj_noB)
+  call check_column(error, adj, "cooling, MSTAR_CONV_ADJ=0.5")
+  ! Without a buoyancy flux there is no reduction, so this is the same as with MSTAR_CONV_ADJ = 0.
+  call check_real_array(error, adj_noB%Kd, cool%Kd, thr=0.0, more="MSTAR_CONV_ADJ=0.5, B=0: Kd")
+  call check(error, adj%eCD%mstar < 1.2, more="MSTAR_CONV_ADJ=0.5: the buoyancy flux reduces mstar")
+  mstar_shallow = mstar_of(CS, US, Bflux, 0.006, adj%MLD - CS%MLD_tol, 1.0e-4)
+  mstar_deep = mstar_of(CS, US, Bflux, 0.006, adj%MLD + CS%MLD_tol, 1.0e-4)
+  call check(error, (adj%eCD%mstar <= mstar_shallow) .and. (adj%eCD%mstar >= mstar_deep), &
+             more="MSTAR_CONV_ADJ=0.5: mstar is the reduced value at a depth within MLD_tol of the depth found")
+  call check_real(error, adj%eCD%dTKE_wind, adj%eCD%mstar * Rho0 * 0.006**3, thr=1.0e-12, rel=.true., &
+                  more="MSTAR_CONV_ADJ=0.5: the wind energy is the reduced mstar rho0 u*^3")
+  call check(error, adj%MLD < cool%MLD, more="MSTAR_CONV_ADJ=0.5: the buoyancy flux makes the layer shallower")
+  call check_reference(error, adj, 7.9193428313881888E+00, [1.4029177195914345E-03, 0.0, 0.0, 0.0, 0.0], &
+                       "cooling, MSTAR_CONV_ADJ=0.5")
 end subroutine test_column_cooling
 
 !> The two potential energy formulations (EPBL_ORIGINAL_PE_CALC true or false) are algebraically equivalent
-!! and give the same diffusivities and boundary layer depth, up to the tolerance of the iteration.
+!! and give the same diffusivities and boundary layer depth to roundoff, for a column with wind and cooling whose
+!! solution has the properties of check_column and matches the stored reference.
 subroutine test_column_pe_forms(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(energetic_PBL_CS) :: CS_orig, CS_new ! The control structures for the two formulations
   type(column_result_type) :: r_orig, r_new ! The two solutions
   real :: Bflux, E ! The buoyancy flux [m2 s-3] and the convective energy release [J m-2]
+  integer :: K
 
   call set_default_CS(CS_orig) ; call set_default_CS(CS_new)
   CS_orig%orig_PE_calc = .true. ; CS_new%orig_PE_calc = .false.
   Bflux = -3.0e-8 ; E = Rho0 * abs(Bflux) * 3600.0 * 2.5
   call run_column(CS_orig, 0.008, Bflux, E, 0.1, r_orig)
   call run_column(CS_new, 0.008, Bflux, E, 0.1, r_new)
-  ! The inner iterations on Kd stop when the step is 1e-9 of Kd, and the outer MLD iteration is
-  ! deterministic, so the two forms agree to far better than 1e-6.
-  call check_real_array(error, r_new%Kd, r_orig%Kd, more="Kd, new vs original PE calculation", thr=1.0e-6)
-  call check_real(error, r_new%MLD, r_orig%MLD, more="MLD, new vs original PE calculation", thr=1.0e-6)
+  ! The two forms follow the same iterations, so they agree to roundoff: the measured differences are at most
+  ! 1.3e-13 of each diffusivity and 1.1e-14 of the depth.
+  do K=1,21
+    call check_real(error, r_new%Kd(K), r_orig%Kd(K), thr=1.0e-10, rel=.true., &
+                    more="Kd, new vs original PE calculation, interface "//int_str(K))
+  enddo
+  call check_real(error, r_new%MLD, r_orig%MLD, more="MLD, new vs original PE calculation", thr=1.0e-10, rel=.true.)
+  ! Here two interfaces are mixed, so the convective TKE is used both where there is enough energy for the
+  ! first guess at the diffusivity and where the diffusivity is limited by the energy.
+  call check_column(error, r_orig, "original PE calculation")
+  call check_column(error, r_new, "incremental PE calculation")
+  call check_reference(error, r_orig, 1.0923094330780305E+01, [6.3478494106591621E-03, 2.6770638214130427E-04, &
+                       0.0, 0.0, 0.0], "original PE calculation")
 end subroutine test_column_pe_forms
+
+!> A short text version of an integer, for labels
+function int_str(n) result(s)
+  integer, intent(in) :: n !< The integer to write
+  character(len=:), allocatable :: s !< The text
+  character(len=12) :: tmp ! The text with spaces
+
+  write(tmp, '(I0)') n
+  s = trim(tmp)
+end function int_str
 
 !> A short text version of a real, for labels
 function real_str(x) result(s)
