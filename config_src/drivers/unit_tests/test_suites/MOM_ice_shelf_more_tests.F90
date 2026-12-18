@@ -105,11 +105,11 @@ subroutine test_three_eq_tight(error)
     f0 = 0.0 ; if (pass >= 4) f0 = 1.0e-4
     fac = 1.0 ; if (pass == 6) fac = 0.5
     if (pass == 3) then
-      call setup_shelf(fx, "ishelf_more_tight", [character(len=60) :: 'TFREEZE_FORM = "LINEAR"', &
-                       'DTFREEZE_DP = 0.0', thr_line, 'ICE_SHELF_BUOYANCY_FLUX_ITT_BUGFIX = False'], S)
+      call setup_shelf(fx, "ishelf_more_tight", ([character(len=60) :: 'TFREEZE_FORM = "LINEAR"', &
+                       'DTFREEZE_DP = 0.0', thr_line, 'ICE_SHELF_BUOYANCY_FLUX_ITT_BUGFIX = False']), S)
     else
-      call setup_shelf(fx, "ishelf_more_tight", [character(len=60) :: 'TFREEZE_FORM = "LINEAR"', &
-                       'DTFREEZE_DP = 0.0', thr_line, 'ICE_SHELF_FLUX_FACTOR = '//merge('0.5', '1.0', pass == 6)], S)
+      call setup_shelf(fx, "ishelf_more_tight", ([character(len=60) :: 'TFREEZE_FORM = "LINEAR"', &
+                       'DTFREEZE_DP = 0.0', thr_line, 'ICE_SHELF_FLUX_FACTOR = '//merge('0.5', '1.0', pass == 6)]), S)
     endif
     S%CS%Grid%CoriolisBu(:,:) = f0 * fx%US%T_to_s
     do iu=1,size(u) ; do it=1,size(sst)
@@ -325,8 +325,8 @@ subroutine run_shelf(fx, name, extra, res)
   type(shelf_setup) :: S ! The shelf, its forcing and ocean state
   integer :: i, j
 
-  call setup_shelf(fx, name, [character(len=60) :: 'SHELF_THREE_EQN = False', 'SHELF_2EQ_GAMMA_T = 1.0E-4', &
-                   'ICE_SHELF_USTAR_FROM_VEL_BUGFIX = True', extra], S)
+  call setup_shelf(fx, name, ([character(len=60) :: 'SHELF_THREE_EQN = False', 'SHELF_2EQ_GAMMA_T = 1.0E-4', &
+                   'ICE_SHELF_USTAR_FROM_VEL_BUGFIX = True', extra]), S)
   call set_ocean(fx, S, 0.5, 34.5, 0.1, 0.05, ocean_mass_kg)
   do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
     S%sfc%frazil(i,j) = 1.0e5 * (1.0 + 0.1*real(i) + 0.01*real(j)) * fx%US%J_kg_to_Q * fx%US%kg_m3_to_R * fx%US%m_to_Z
@@ -362,8 +362,8 @@ subroutine test_rotated(error)
     if (pass == 1) then ; label = "debug output"
       call run_shelf(fx, "ishelf_more_rot", [character(len=60) :: 'DEBUG_IS = True'], res)
     else ; write(label, '(a,i1,a)') "rotated by ", pass-1, " quarter turns"
-      call run_shelf(fx, "ishelf_more_rot", [character(len=60) :: 'ROTATE_INDEX = True', &
-                     'INDEX_TURNS = '//char(ichar('0')+pass-1), 'DEBUG_IS = True'], res)
+      call run_shelf(fx, "ishelf_more_rot", ([character(len=60) :: 'ROTATE_INDEX = True', &
+                     'INDEX_TURNS = '//char(ichar('0')+pass-1), 'DEBUG_IS = True']), res)
     endif
     i0 = res%isc ; i1 = res%iec ; j0 = res%jsc ; j1 = res%jec
     call check_real_array(error, pack(res%frazil(i0:i1,j0:j1), .true.), pack(ref%frazil(i0:i1,j0:j1), .true.), &

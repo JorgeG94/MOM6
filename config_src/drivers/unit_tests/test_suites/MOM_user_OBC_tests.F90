@@ -595,9 +595,9 @@ subroutine test_tidal_bay(error)
 
   segs = [character(len=20) :: "I=N,J=0:N,FLATHER", "J=N,I=N:0,FLATHER", "I=0,J=N:0,FLATHER", "J=0,I=0:N,FLATHER"]
   do turns=0,3
-    call setup_obc_state(fx, st, "user_tidal_bay", with_data([character(len=100) :: 'OBC_NUMBER_OF_SEGMENTS = 1', &
+    call setup_obc_state(fx, st, "user_tidal_bay", with_data(([character(len=100) :: 'OBC_NUMBER_OF_SEGMENTS = 1', &
         'OBC_SEGMENT_001 = "'//trim(segs(turns+1))//'"', 'TIDAL_BAY_FLOW = 3.0e6', 'TIDAL_BAY_PERIOD = 43200.0', &
-        'TIDAL_BAY_SSH_ANOM = 0.1']))
+        'TIDAL_BAY_SSH_ANOM = 0.1'])))
     OBC => st%cs%OBC
     io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
     ok = register_tidal_bay_OBC(fx%PF, tcs, fx%US)
@@ -780,9 +780,9 @@ subroutine test_dyed_obcs(error)
     else
       extra = [character(len=100) :: 'NUM_DYE_TRACERS = 2', 'UNUSED_PARAMETER = 1']
     endif
-    call setup_obc_state(fx, st, "user_dyed_obcs", with_data([character(len=100) :: 'OBC_NUMBER_OF_SEGMENTS = 3', &
+    call setup_obc_state(fx, st, "user_dyed_obcs", with_data(([character(len=100) :: 'OBC_NUMBER_OF_SEGMENTS = 3', &
         'OBC_SEGMENT_001 = "I=0,J=N:0,SIMPLE"', 'OBC_SEGMENT_002 = "I=N,J=0:N,SIMPLE"', &
-        'OBC_SEGMENT_003 = "J=2,I=0:N,SIMPLE"', 'DYE_OBC_INFLOW = 0.8', extra]))
+        'OBC_SEGMENT_003 = "J=2,I=0:N,SIMPLE"', 'DYE_OBC_INFLOW = 0.8', extra])))
     OBC => st%cs%OBC
     io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
     call tracer_registry_init(fx%PF, Reg)

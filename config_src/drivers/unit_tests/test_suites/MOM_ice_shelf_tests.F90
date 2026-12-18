@@ -123,7 +123,7 @@ subroutine setup_shelf(fx, name, extra, S, with_mask, dyn_files, area_scale, the
   lines = [ character(len=60) :: 'ICE_PROFILE_CONFIG = "FILE"', 'ICE_THICKNESS_FILE = "'//name//'_thick.nc"', &
       'SHELF_THERMO = '//merge('True ', 'False', thermo_on), 'REENTRANT_X = False', 'DENSITY_ICE = 900.0', &
       'DRAG_BG_VEL_SHELF = 0.0' ]
-  lines = [ lines, [ character(len=60) :: extra ] ]
+  lines = [ character(len=60) :: lines, extra ]
   S%thick_file = name//"_thick.nc"
   call test_fixture_init(fx, name, lines)
   allocate(data(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 3), source=0.0)
@@ -136,11 +136,11 @@ subroutine setup_shelf(fx, name, extra, S, with_mask, dyn_files, area_scale, the
     endif
   enddo ; enddo
   if (present(with_mask)) then ; if (with_mask) then
-    call write_T_file(fx, name//"_thick.nc", ["h_shelf       ", "area_shelf_h ", "h_mask        "], data)
+    call write_T_file(fx, name//"_thick.nc", ["h_shelf     ", "area_shelf_h", "h_mask      "], data)
   else
-    call write_T_file(fx, name//"_thick.nc", ["h_shelf      ", "area_shelf_h"], data(:,:,1:2))
+    call write_T_file(fx, name//"_thick.nc", ["h_shelf     ", "area_shelf_h"], data(:,:,1:2))
   endif ; else
-    call write_T_file(fx, name//"_thick.nc", ["h_shelf      ", "area_shelf_h"], data(:,:,1:2))
+    call write_T_file(fx, name//"_thick.nc", ["h_shelf     ", "area_shelf_h"], data(:,:,1:2))
   endif
   if (present(dyn_files)) then ; if (dyn_files) then
     call write_dyn_files(fx, name)
@@ -1135,7 +1135,7 @@ subroutine test_solo_step(error)
   integer :: i, j, n, nsteps, pass, ii, jj
 
   do pass=1,2
-    call setup_shelf(fx, "ishelf_solo", [character(len=60) :: 'SHELF_THREE_EQN = False', &
+    call setup_shelf(fx, "ishelf_solo", ([character(len=60) :: 'SHELF_THREE_EQN = False', &
                      'SHELF_2EQ_GAMMA_T = 1.0E-4', 'DYNAMIC_SHELF_MASS = True', 'ICE_VELOCITY_TIMESTEP = 1.0e9', &
                      'BASAL_FRICTION_EXP = 1.0', 'ICE_BASAL_FRICTION_CONFIG = "CONSTANT"', &
                      'BASAL_FRICTION_COEFF = 2.0e8', &
@@ -1143,7 +1143,7 @@ subroutine test_solo_step(error)
                      'ICE_SHELF_BC_FILE = "ishelf_solo_bc.nc"', &
                      'ICE_A_GLEN_CONFIG = "CONSTANT"', 'A_GLEN = 2.261e-25', &
                      'ICE_SHELF_ENERGYFILE = "ishelf_solo.stats"', &
-                     'ADVECT_SHELF = '//merge('True ', 'False', pass == 2)], &
+                     'ADVECT_SHELF = '//merge('True ', 'False', pass == 2)]), &
                      S, with_mask=.true., dyn_files=.true.)
     i = S%CS%Grid%isc ; j = S%CS%Grid%jsc + 1
     allocate(fl%shelf_sfc_mass_flux(S%CS%Grid%isd:S%CS%Grid%ied,S%CS%Grid%jsd:S%CS%Grid%jed), source=0.0)

@@ -23,8 +23,9 @@ use MOM_diag_mediator, only : enable_averaging, disable_averaging
 use netcdf, only : nf90_create, nf90_def_dim, nf90_def_var, nf90_put_att, nf90_enddef, nf90_put_var, nf90_close
 use netcdf, only : NF90_CLOBBER, NF90_DOUBLE, NF90_UNLIMITED
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
+use MOM_test_fixture, only : shared_grid_copy, save_shared_grid, restore_shared_grid
 use MOM_time_manager, only : set_calendar_type, GREGORIAN
-use MOM_testdrive_utils, only : check, check_real, check_real_array, fail, nc_check, remove_file
+use MOM_testdrive_utils, only : check, check_real, check_real_array, fail, nc_check, remove_file, to_string
 use MOM_variables, only : thermo_var_ptrs
 use testdrive, only : error_type, new_unittest, unittest_type
 
@@ -60,6 +61,7 @@ subroutine collect_tests(tests)
   tests = [ &
     new_unittest("no sponge unless SPONGE is true", test_unused), &
     new_unittest("sponge columns and target thicknesses", test_columns), &
+    new_unittest("target thicknesses in height or thickness units", test_thickness_flags), &
     new_unittest("tracers relax toward remapped targets", test_relax_tracers), &
     new_unittest("PLM remapping of the targets", test_remap_plm), &
     new_unittest("velocities relax at u and v points", test_relax_velocity), &
@@ -70,7 +72,9 @@ subroutine collect_tests(tests)
     new_unittest("time-varying sponge columns", test_varying_init), &
     new_unittest("time-varying sponge from a file", test_varying_file), &
     new_unittest("time-varying sponge with missing data", test_varying_missing), &
+    new_unittest("time-varying velocities with different levels", test_varying_uv_levels), &
     new_unittest("rotation of a time-varying sponge", test_varying_rotate), &
+    new_unittest("velocity tendency diagnostics are off by default", test_diag_ids_default), &
     new_unittest("sponge end", test_end) ]
 end subroutine collect_tests
 
@@ -135,9 +139,9 @@ subroutine test_unused(error)
   call initialize_ALE_sponge(st%Ir, fx%G, fx%GV, fx%PF, st%CS, st%data_h, 2)
   call check(error, .not.associated(st%CS), more="no control structure when SPONGE is false")
   dt = dt_s * fx%US%s_to_T
-  st%f1(:,:,:) = 3.0
+  ! With no control structure apply_ALE_sponge returns at once.  No field is registered that it could change, so
+  ! only that it returns without a crash is tested here.
   call apply_ALE_sponge(st%h, tv, dt, fx%G, fx%GV, fx%US, st%CS, fx%Time)
-  call check_real(error, maxval(st%f1), 3.0, thr=0.0, more="apply_ALE_sponge without a sponge changes nothing")
   allocate(mask(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed))
   call get_ALE_sponge_thicknesses(fx%G, fx%GV, data_h, mask, st%CS)
   call check(error, size(data_h, 3), 1, more="without a sponge the thicknesses have one level")
@@ -157,7 +161,6 @@ subroutine test_columns(error)
   type(test_fixture_type), target :: fx
   type(sponge_state), target :: st
   real, allocatable :: data_h(:,:,:) ! The thicknesses of the sponge target data [H ~> m or kg m-2]
-  real, allocatable :: data_z(:,:,:) ! The thicknesses of the sponge target data [Z ~> m]
   real, allocatable :: dz(:) ! The thicknesses of the target layers [m]
   logical, allocatable :: mask(:,:) ! True where there is sponge at a tracer point
   logical :: expect ! The expected value [various]
@@ -180,7 +183,6 @@ subroutine test_columns(error)
 
   allocate(mask(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed))
   call get_ALE_sponge_thicknesses(fx%G, fx%GV, data_h, mask, st%CS)
-  allocate(data_z, mold=data_h)
   call check(error, size(data_h, 3), 3, more="thicknesses are returned for every target layer")
   nbad = 0 ; nbad_z = 0
   do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
@@ -198,7 +200,7 @@ subroutine test_columns(error)
   call check(error, count(mask), 6, more="six columns have a positive rate")
   call check(error, nbad_z, 0, more="thicknesses in H units are those given (and -1 outside the sponge)")
 
-  deallocate(data_h) ; deallocate(data_z)
+  deallocate(data_h)
   call get_ALE_sponge_thicknesses(fx%G, fx%GV, data_h, mask, st%CS, data_h_in_Z=.true.)
   nbad_z = 0
   do k=1,3 ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
@@ -214,6 +216,76 @@ subroutine test_columns(error)
   call ALE_sponge_end(st%CS)
   call test_fixture_end(fx)
 end subroutine test_columns
+
+!> Check the optional arguments that say that the thicknesses of the sponge data are given (data_h_is_Z of
+!! initialize_ALE_sponge) or returned (data_h_in_Z of get_ALE_sponge_thicknesses) as vertical extents in height
+!! units.  Leaving one out is documented to be the same as setting it to false, in which case the thicknesses are
+!! in thickness units.  The factors between thickness and height units of the shared vertical grid are changed by
+!! a factor of 2 for this test, so that the two units differ even when the dimensions are not rescaled.
+subroutine test_thickness_flags(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(sponge_state), target :: st
+  type(shared_grid_copy) :: gcopy ! A copy of the shared grids, which this test changes
+  type(ALE_sponge_CS), pointer :: CS_false => NULL() ! A sponge set up with data_h_is_Z = .false.
+  real, allocatable :: data_h(:,:,:) ! The thicknesses of the sponge target data [H ~> m or kg m-2] or [Z ~> m]
+  real, parameter :: dz(3) = [150.0, 150.0, 200.0] ! The thicknesses of the target layers [m]
+  logical, allocatable :: mask(:,:) ! True where there is sponge at a tracer point
+  integer :: i ! Loop index
+  integer :: j ! Loop index
+  integer :: k ! Loop index
+  integer :: nbad_absent ! The number of mismatches
+  integer :: nbad_false ! The number of mismatches
+
+  call test_fixture_init(fx, "ale_sponge_flags", [character(len=60) :: 'SPONGE = True'])
+  call save_shared_grid(fx, gcopy)
+  fx%GV%H_to_Z = 2.0 * fx%GV%H_to_Z ; fx%GV%Z_to_H = 0.5 * fx%GV%Z_to_H
+  call setup_state(fx, st, dz)   ! The thicknesses st%data_h are in thickness units.
+  allocate(mask(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed))
+
+  ! The thicknesses given with data_h_is_Z = .false. are in thickness units, as when the argument is left out, so
+  ! that both sponges return the layer extents in height units.  Setting it to false acts like true (bug #174).
+  call initialize_ALE_sponge(st%Ir, fx%G, fx%GV, fx%PF, st%CS, st%data_h, 3)
+  call initialize_ALE_sponge(st%Ir, fx%G, fx%GV, fx%PF, CS_false, st%data_h, 3, data_h_is_Z=.false.)
+  call get_ALE_sponge_thicknesses(fx%G, fx%GV, data_h, mask, st%CS, data_h_in_Z=.true.)
+  nbad_absent = 0
+  do k=1,3 ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    if (mask(i,j) .and. (abs(data_h(i,j,k)*fx%US%Z_to_m - dz(k)) > tol*dz(k))) nbad_absent = nbad_absent + 1
+  enddo ; enddo ; enddo
+  deallocate(data_h)
+  call get_ALE_sponge_thicknesses(fx%G, fx%GV, data_h, mask, CS_false, data_h_in_Z=.true.)
+  nbad_false = 0
+  do k=1,3 ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    if (mask(i,j) .and. (abs(data_h(i,j,k)*fx%US%Z_to_m - dz(k)) > tol*dz(k))) nbad_false = nbad_false + 1
+  enddo ; enddo ; enddo
+  deallocate(data_h)
+  call check(error, nbad_absent, 0, more="thicknesses given with data_h_is_Z left out are in thickness units")
+  call check(error, nbad_false, 0, more="thicknesses given with data_h_is_Z = .false. are in thickness units, "// &
+             "as when it is left out (bug #174)")
+
+  ! The thicknesses returned with data_h_in_Z = .false. are in thickness units, as when the argument is left out.
+  ! Setting it to false acts like true (bug #174).
+  call get_ALE_sponge_thicknesses(fx%G, fx%GV, data_h, mask, st%CS)
+  nbad_absent = 0
+  do k=1,3 ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    if (mask(i,j) .and. (abs(data_h(i,j,k) - st%data_h(i,j,k)) > tol*st%data_h(i,j,k))) nbad_absent = nbad_absent + 1
+  enddo ; enddo ; enddo
+  deallocate(data_h)
+  call get_ALE_sponge_thicknesses(fx%G, fx%GV, data_h, mask, st%CS, data_h_in_Z=.false.)
+  nbad_false = 0
+  do k=1,3 ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    if (mask(i,j) .and. (abs(data_h(i,j,k) - st%data_h(i,j,k)) > tol*st%data_h(i,j,k))) nbad_false = nbad_false + 1
+  enddo ; enddo ; enddo
+  call check(error, count(mask), 6, more="the thicknesses are returned for the six sponge columns")
+  call check(error, nbad_absent, 0, more="thicknesses returned with data_h_in_Z left out are in thickness units")
+  call check(error, nbad_false, 0, more="thicknesses returned with data_h_in_Z = .false. are in thickness units, "// &
+             "as when it is left out (bug #174)")
+
+  call ALE_sponge_end(CS_false)
+  call ALE_sponge_end(st%CS)
+  call restore_shared_grid(fx, gcopy)
+  call test_fixture_end(fx)
+end subroutine test_thickness_flags
 
 !> Check that tracers relax toward their targets, remapped to the model layers with the piecewise constant scheme.
 !! Target layers of 150, 150 and 200 m with values 1, 2 and 3 are remapped to model layers of 100 m, with the
@@ -310,6 +382,11 @@ subroutine test_remap_plm(error)
   ! value is damp/(1 + damp) times the remapped target.
   st%tgt(:,:,:) = 7.0
   call initialize_ALE_sponge(st%Ir, fx%G, fx%GV, fx%PF, st%CS, st%data_h, 3)
+  ! initialize_ALE_sponge_fixed does not give the remapping the negligible thicknesses, which have no default value
+  ! and which the piecewise linear reconstructions use (bug #176).  They are set here to the values that a
+  ! time-varying sponge uses with the newer remapping answers, so that this test does not depend on whatever the
+  ! memory held.  Which value the set-up leaves cannot be checked deterministically.
+  st%CS%remap_cs%h_neglect = fx%GV%dZ_subroundoff ; st%CS%remap_cs%h_neglect_edge = fx%GV%dZ_subroundoff
   call set_up_ALE_sponge_field(st%tgt, fx%G, fx%GV, st%f1, st%CS, "uniform")
   do k=1,3 ; st%tgt(:,:,k) = real(k) ; enddo
   call set_up_ALE_sponge_field(st%tgt, fx%G, fx%GV, st%f2, st%CS, "step")
@@ -360,16 +437,26 @@ subroutine setup_velocity(fx, st)
 end subroutine setup_velocity
 
 !> Register the velocities of a sponge with nz_data target layers.  set_up_ALE_sponge_vel_field_fixed does not set the
-!! number of layers of the target velocities, Ref_val_u%nz_data and Ref_val_v%nz_data, which apply_ALE_sponge reads, so
-!! that they are set here to the value that the older code used, the number of layers of the sponge data.  This works
-!! around a production bug in set_up_ALE_sponge_vel_field_fixed (MOM_ALE_sponge.F90): without it the target velocities
-!! keep an unset layer count.
-subroutine set_up_velocities(fx, st, nz_data)
+!! number of layers of the target velocities, Ref_val_u%nz_data and Ref_val_v%nz_data, which apply_ALE_sponge reads
+!! (bug #78), so that they are set here to the value that the older code used, the number of layers of the sponge
+!! data.  Without this the velocity tests would depend on whatever the memory of the counts held.  They are set to
+!! -1 before the set-up, so that if error is present the check of the counts that the set-up leaves is
+!! deterministic, and fails while the bug is there.
+subroutine set_up_velocities(fx, st, nz_data, error)
   type(test_fixture_type), intent(in)    :: fx      !< The model setup
   type(sponge_state),      intent(inout) :: st      !< The state with the sponge to set up
   integer,                 intent(in)    :: nz_data !< The number of layers of the sponge data
+  type(error_type), allocatable, optional, intent(inout) :: error !< All failures, if any, to which the check
+                                                    !! of the layer counts that the set-up leaves is added
 
+  st%CS%Ref_val_u%nz_data = -1 ; st%CS%Ref_val_v%nz_data = -1
   call set_up_ALE_sponge_vel_field(st%tgt_u, st%tgt_v, fx%G, fx%GV, st%u, st%v, st%CS, scale=fx%US%m_s_to_L_T)
+  if (present(error)) then
+    call check(error, st%CS%Ref_val_u%nz_data, nz_data, more="the set-up gives the target u velocities the "// &
+               "number of layers of the sponge data (bug #78)")
+    call check(error, st%CS%Ref_val_v%nz_data, nz_data, more="the set-up gives the target v velocities the "// &
+               "number of layers of the sponge data (bug #78)")
+  endif
   st%CS%Ref_val_u%nz_data = nz_data ; st%CS%Ref_val_v%nz_data = nz_data
 end subroutine set_up_velocities
 
@@ -401,7 +488,7 @@ subroutine test_relax_velocity(error)
   call setup_velocity(fx, st)
   call initialize_ALE_sponge(st%Ir, fx%G, fx%GV, fx%PF, st%CS, st%data_h, 5)
   call init_ALE_sponge_diags(fx%Time, fx%G, fx%diag, st%CS, fx%US)
-  call set_up_velocities(fx, st, 5)
+  call set_up_velocities(fx, st, 5, error)
   dt = dt_s * fx%US%s_to_T
   call apply_ALE_sponge(st%h, tv, dt, fx%G, fx%GV, fx%US, st%CS, fx%Time)
 
@@ -430,8 +517,11 @@ subroutine test_relax_velocity(error)
   call check(error, nbad_v, 0, more="v relaxes with the mean rate of the two tracer points of each face")
   call check(error, n_u > 0, more="some u points are in the sponge")
   call check(error, n_v > 0, more="some v points are in the sponge")
-  call check(error, st%CS%num_col_v < count(st%Ir(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec) > 0.0) + 6, &
-             more="closed faces at the northern and southern walls are not in the sponge")
+  ! The rates are positive in the second and third columns of the three rows.  The u faces in the sponge are the
+  ! three faces of each row that touch those columns, and not the face at the periodic edge, whose rate is 0.  The
+  ! v faces in the sponge are the two interior faces of each of those columns, and not those at the walls.
+  call check(error, st%CS%num_col_u, 9, more="three u faces of each row are in the sponge")
+  call check(error, st%CS%num_col_v, 4, more="closed faces at the northern and southern walls are not in the sponge")
   call ALE_sponge_end(st%CS)
   call test_fixture_end(fx)
 end subroutine test_relax_velocity
@@ -508,7 +598,7 @@ subroutine test_specific_volume(error)
   real :: damp ! The damping rate times the time step [nondim]
   real :: dt ! The time step [T ~> s]
   real :: expect ! The expected value [various]
-  logical :: bous ! The saved Boussinesq flag
+  type(shared_grid_copy) :: gcopy ! A copy of the shared grids, which this test changes
   integer :: i ! Loop index
   integer :: j ! Loop index
   integer :: k ! Loop index
@@ -516,7 +606,7 @@ subroutine test_specific_volume(error)
 
   call test_fixture_init(fx, "ale_sponge_spv", [character(len=60) :: 'SPONGE = True', &
                          'SPONGE_REMAPPING_SCHEME = "PCM"'])
-  bous = fx%GV%Boussinesq
+  call save_shared_grid(fx, gcopy)
   fx%GV%Boussinesq = .false.
   call setup_state(fx, st, [300.0, 300.0, 400.0])
   do k=1,3 ; st%tgt(:,:,k) = real(k) ; enddo
@@ -525,7 +615,7 @@ subroutine test_specific_volume(error)
   call set_up_ALE_sponge_field(st%tgt, fx%G, fx%GV, st%f1, st%CS, "f1")
   dt = dt_s * fx%US%s_to_T
   call apply_ALE_sponge(st%h, tv, dt, fx%G, fx%GV, fx%US, st%CS, fx%Time)
-  fx%GV%Boussinesq = bous
+  call restore_shared_grid(fx, gcopy)
 
   nbad = 0
   do k=1,5 ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
@@ -540,7 +630,9 @@ end subroutine test_specific_volume
 
 !> Check the extents of the layers at u and v points that follow from the specific volume.  With a specific volume
 !! twice the inverse of the reference density the model layers are 200 m thick, and a target on layers of 100, 300,
-!! 200, 200 and 200 m with values 1 to 5 has the remapped values 1.5, 2, 3, 4 and 5 on them.
+!! 200, 200 and 200 m with values 1 to 5 has the remapped values 1.5, 2, 3, 4 and 5 on them.  Every u and v face is
+!! checked, so that those outside the sponge must not change, and the faces at the edges of the computational
+!! domain use the layer extents of the halo columns, which apply_ALE_sponge updates.
 subroutine test_specific_volume_uv(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -549,16 +641,17 @@ subroutine test_specific_volume_uv(error)
   real, parameter :: remapped(5) = [1.5, 2.0, 3.0, 4.0, 5.0] ! The target remapped to the model layers [m s-1]
   real :: dt ! The time step [T ~> s]
   real :: damp ! The damping rate times the time step [nondim]
-  real :: expect ! The expected value [various]
-  logical :: bous ! The saved Boussinesq flag
+  real :: expect ! The expected value [m s-1]
+  type(shared_grid_copy) :: gcopy ! A copy of the shared grids, which this test changes
   integer :: i ! Loop index
   integer :: j ! Loop index
   integer :: k ! Loop index
   integer :: nbad_u ! The number of mismatches
+  integer :: nbad_v ! The number of mismatches
 
   call test_fixture_init(fx, "ale_sponge_spv_uv", [character(len=60) :: 'SPONGE = True', 'SPONGE_UV = True', &
                          'SPONGE_REMAPPING_SCHEME = "PCM"'])
-  bous = fx%GV%Boussinesq
+  call save_shared_grid(fx, gcopy)
   fx%GV%Boussinesq = .false.
   call setup_state(fx, st, [100.0, 300.0, 200.0, 200.0, 200.0])
   call setup_velocity(fx, st)
@@ -568,15 +661,29 @@ subroutine test_specific_volume_uv(error)
   call set_up_velocities(fx, st, 5)
   dt = dt_s * fx%US%s_to_T
   call apply_ALE_sponge(st%h, tv, dt, fx%G, fx%GV, fx%US, st%CS, fx%Time)
-  fx%GV%Boussinesq = bous
+  call restore_shared_grid(fx, gcopy)
 
-  nbad_u = 0
-  do k=1,5 ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec-1
-    damp = dt_s * 0.5 * (st%Ir(i,j) + st%Ir(i+1,j)) * fx%US%s_to_T
+  nbad_u = 0 ; nbad_v = 0
+  do k=1,5 ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%IsdB,fx%G%IedB
+    damp = 0.0
+    if ((i >= fx%G%isc-1) .and. (i <= fx%G%iec) .and. (j >= fx%G%jsc) .and. (j <= fx%G%jec)) &
+      damp = dt_s * 0.5 * (st%Ir(i,j) + st%Ir(i+1,j)) * fx%US%s_to_T
+    if (fx%G%mask2dCu(i,j) == 0.0) damp = 0.0
     expect = (0.3 + damp*(remapped(k) + 0.05*real(i - fx%G%isc))) / (1.0 + damp)
     if (abs(st%u(i,j,k)*fx%US%L_T_to_m_s - expect) > tol*abs(expect)) nbad_u = nbad_u + 1
   enddo ; enddo ; enddo
-  call check(error, nbad_u, 0, more="u points use the layer extents from the specific volume")
+  do k=1,5 ; do j=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied
+    damp = 0.0
+    if ((j >= fx%G%jsc-1) .and. (j <= fx%G%jec) .and. (i >= fx%G%isc) .and. (i <= fx%G%iec)) &
+      damp = dt_s * 0.5 * (st%Ir(i,j) + st%Ir(i,j+1)) * fx%US%s_to_T
+    if (fx%G%mask2dCv(i,j) == 0.0) damp = 0.0
+    expect = (-0.2 + damp*(remapped(k) + 0.07*real(j - fx%G%jsc))) / (1.0 + damp)
+    if (abs(st%v(i,j,k)*fx%US%L_T_to_m_s - expect) > tol*abs(expect)) nbad_v = nbad_v + 1
+  enddo ; enddo ; enddo
+  call check(error, nbad_u, 0, more="u points use the layer extents from the specific volume, and u outside "// &
+             "the sponge is unchanged")
+  call check(error, nbad_v, 0, more="v points use the layer extents from the specific volume, and v outside "// &
+             "the sponge is unchanged")
   call ALE_sponge_end(st%CS)
   call test_fixture_end(fx)
 end subroutine test_specific_volume_uv
@@ -670,19 +777,21 @@ end subroutine test_rotate
 
 !> Check the set up of the time-varying sponge, which finds the same columns as the fixed one and reads the
 !! parameters that are specific to it.  The older remapping answers, restoring rates given at u and v points, and the
-!! thicknesses that are negligible in a model that is not Boussinesq are covered.
+!! negligible thicknesses of the remapping for each form of the Boussinesq approximation are covered.
 subroutine test_varying_init(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(sponge_state), target :: st
   type(ALE_sponge_CS), pointer :: CSv => NULL()
-  logical, allocatable :: mask(:,:) ! True where there is sponge at a tracer point
-  real, allocatable :: data_h(:,:,:) ! The thicknesses of the sponge target data [H ~> m or kg m-2]
+  type(shared_grid_copy) :: gcopy ! A copy of the shared grids, which this test changes
   real, allocatable :: Ir_u(:,:) ! The restoring rate at u points [T-1 ~> s-1]
   real, allocatable :: Ir_v(:,:) ! The restoring rate at v points [T-1 ~> s-1]
-  logical :: bous ! The saved Boussinesq flag
-  logical :: semi ! The saved semi-Boussinesq flag
+  real :: dz_neglect      ! The expected negligible thickness for cell reconstructions [Z ~> m]
+  real :: dz_neglect_edge ! The expected negligible thickness for edge values [Z ~> m]
+  character(len=40) :: form ! The form of the Boussinesq approximation of a pass
+  integer :: c ! Loop index
   integer :: pass ! The index of a pass
+  integer :: nbad ! The number of mismatches
 
   call test_fixture_init(fx, "ale_sponge_varying", [character(len=60) :: 'SPONGE = True', 'SPONGE_UV = True', &
                          'SPONGE_DATA_ONGRID = True', 'VARYING_SPONGE_MASK_THICKNESS = 0.5', &
@@ -698,9 +807,13 @@ subroutine test_varying_init(error)
   call check(error, CSv%num_col, 6, more="the same six columns as with a fixed sponge")
   call check(error, CSv%num_col_u > 0, more="there are u points in the sponge")
   call check(error, CSv%num_col_v > 0, more="there are v points in the sponge")
-  allocate(mask(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed))
-  call get_ALE_sponge_thicknesses(fx%G, fx%GV, data_h, mask, CSv)
-  call check(error, count(mask), 6, more="the mask of the sponge columns")
+  ! The columns are those with a positive rate.  (get_ALE_sponge_thicknesses is only for fixed sponges: a
+  ! time-varying sponge does not set the number of layers of the fixed data that it reads.)
+  nbad = 0
+  do c=1,CSv%num_col
+    if (rate_s(CSv%col_i(c) - fx%G%isc + 1, CSv%col_j(c) - fx%G%jsc + 1) <= 0.0) nbad = nbad + 1
+  enddo
+  call check(error, nbad, 0, more="the sponge columns have a positive restoring rate")
   ! A second call with the control structure in place only warns.
   call initialize_ALE_sponge(st%Ir, fx%G, fx%GV, fx%US, fx%PF, CSv)
   call check(error, CSv%num_col, 6, more="a repeated initialization leaves the sponge as it was")
@@ -717,27 +830,57 @@ subroutine test_varying_init(error)
   call check(error, CSv%col_j_v(1), fx%G%jsc, more="the meridional index of the v point")
   call ALE_sponge_end(CSv)
 
-  ! The negligible thicknesses depend on the form of the Boussinesq approximation if the older remapping is used.
-  bous = fx%GV%Boussinesq ; semi = fx%GV%semi_Boussinesq
-  do pass=1,2
-    fx%GV%Boussinesq = .false. ; fx%GV%semi_Boussinesq = (pass == 1)
+  ! With the older remapping answers the negligible thicknesses depend on the form of the Boussinesq approximation:
+  ! 1e-30 and 1e-10 m if it is Boussinesq, the same masses per unit area in kg m-2 converted to heights if it is
+  ! semi-Boussinesq, and GV%dZ_subroundoff otherwise.
+  call save_shared_grid(fx, gcopy)
+  do pass=1,3
+    fx%GV%Boussinesq = (pass == 1) ; fx%GV%semi_Boussinesq = (pass <= 2)
+    if (pass == 1) then
+      form = "Boussinesq"
+      dz_neglect = fx%US%m_to_Z*1.0e-30 ; dz_neglect_edge = fx%US%m_to_Z*1.0e-10
+    elseif (pass == 2) then
+      form = "semi-Boussinesq"
+      dz_neglect = fx%GV%kg_m2_to_H*fx%GV%H_to_Z*1.0e-30 ; dz_neglect_edge = fx%GV%kg_m2_to_H*fx%GV%H_to_Z*1.0e-10
+    else
+      form = "non-Boussinesq"
+      dz_neglect = fx%GV%dZ_subroundoff ; dz_neglect_edge = fx%GV%dZ_subroundoff
+    endif
     call initialize_ALE_sponge(st%Ir, fx%G, fx%GV, fx%US, fx%PF, CSv)
     call check(error, CSv%num_col, 6, more="the columns do not depend on the Boussinesq approximation")
+    call check_real(error, CSv%remap_cs%h_neglect, dz_neglect, thr=1.0e-14, rel=.true., &
+                    more="the negligible thickness for reconstructions with the older answers, "//trim(form))
+    call check_real(error, CSv%remap_cs%h_neglect_edge, dz_neglect_edge, thr=1.0e-14, rel=.true., &
+                    more="the negligible thickness for edge values with the older answers, "//trim(form))
     call ALE_sponge_end(CSv)
   enddo
-  fx%GV%Boussinesq = bous ; fx%GV%semi_Boussinesq = semi
+  call restore_shared_grid(fx, gcopy)
+  call test_fixture_end(fx)
+
+  ! With the newer remapping answers both are GV%dZ_subroundoff, whatever the form of the approximation.
+  call test_fixture_init(fx, "ale_sponge_varying_2019", [character(len=60) :: 'SPONGE = True', &
+                         'REMAPPING_ANSWER_DATE = 20190101'])
+  call initialize_ALE_sponge(st%Ir, fx%G, fx%GV, fx%US, fx%PF, CSv)
+  call check(error, CSv%remap_answer_date, 20190101, more="REMAPPING_ANSWER_DATE is read")
+  call check_real(error, CSv%remap_cs%h_neglect, fx%GV%dZ_subroundoff, thr=1.0e-14, rel=.true., &
+                  more="the negligible thickness for reconstructions with the newer answers")
+  call check_real(error, CSv%remap_cs%h_neglect_edge, fx%GV%dZ_subroundoff, thr=1.0e-14, rel=.true., &
+                  more="the negligible thickness for edge values with the newer answers")
+  call ALE_sponge_end(CSv)
   call test_fixture_end(fx)
 end subroutine test_varying_init
 
 !> Write the fields T, U and V, on levels at depths of 50, 150, 250, 350 and 450 m to a netCDF file on the model grid:
 !! T = k + 0.1 (i - 1) + 0.2 (j - 1) for the indices i and j in the computational domain and the level k, with
 !! U = 2 T and V = -T.  The file has a time axis with a calendar, which is needed for the time interpolation, and one
-!! time record, so the fields do not vary with time.  The bottom level can be missing.  It is written with the
-!! netCDF library directly, because the model's file routines do not write the calendar of the time axis.
-subroutine write_sponge_file(fx, filename, missing_bottom)
+!! time record, so the fields do not vary with time.  The bottom level can be missing, and the file can have fewer
+!! levels, the upper ones of those.  It is written with the netCDF library directly, because the model's file
+!! routines do not write the calendar of the time axis.
+subroutine write_sponge_file(fx, filename, missing_bottom, nz_file)
   type(test_fixture_type), intent(in) :: fx       !< The model setup
   character(len=*),        intent(in) :: filename !< The name of the file
   logical,                 intent(in) :: missing_bottom !< If true, the bottom level of the fields is missing
+  integer,       optional, intent(in) :: nz_file  !< The number of levels of the file, 5 by default
   ! Local variables
   character(len=1), parameter :: name(3) = ["T", "U", "V"] ! The names of the fields
   real, allocatable :: a(:,:,:,:) ! The field to write [conc]
@@ -748,11 +891,13 @@ subroutine write_sponge_file(fx, filename, missing_bottom)
   integer :: n ! Loop index
   integer :: ni ! The number of columns
   integer :: nj ! The number of rows
+  integer :: nz ! The number of levels
 
   ni = fx%G%iec - fx%G%isc + 1 ; nj = fx%G%jec - fx%G%jsc + 1
+  nz = 5 ; if (present(nz_file)) nz = nz_file
   call nc_check(nf90_create(filename, NF90_CLOBBER, ncid))
   call nc_check(nf90_def_dim(ncid, "lon", ni, dim_x)) ; call nc_check(nf90_def_dim(ncid, "lat", nj, dim_y))
-  call nc_check(nf90_def_dim(ncid, "z", 5, dim_z)) ; call nc_check(nf90_def_dim(ncid, "Time", NF90_UNLIMITED, dim_t))
+  call nc_check(nf90_def_dim(ncid, "z", nz, dim_z)) ; call nc_check(nf90_def_dim(ncid, "Time", NF90_UNLIMITED, dim_t))
   call nc_check(nf90_def_var(ncid, "lon", NF90_DOUBLE, [dim_x], var_x))
   call nc_check(nf90_put_att(ncid, var_x, "cartesian_axis", "X"))
   call nc_check(nf90_put_att(ncid, var_x, "units", "degrees_E"))
@@ -775,15 +920,15 @@ subroutine write_sponge_file(fx, filename, missing_bottom)
   call nc_check(nf90_enddef(ncid))
   call nc_check(nf90_put_var(ncid, var_x, 90.0 + [(real(i), i=1,ni)]))
   call nc_check(nf90_put_var(ncid, var_y, 10.0 + [(real(j), j=1,nj)]))
-  call nc_check(nf90_put_var(ncid, var_z, [50.0, 150.0, 250.0, 350.0, 450.0]))
+  call nc_check(nf90_put_var(ncid, var_z, [(50.0 + 100.0*real(k-1), k=1,nz)]))
   call nc_check(nf90_put_var(ncid, var_t, [0.0]))
-  allocate(a(ni, nj, 5, 1), source=0.0)
+  allocate(a(ni, nj, nz, 1), source=0.0)
   do n=1,3
-    do k=1,5 ; do j=1,nj ; do i=1,ni
+    do k=1,nz ; do j=1,nj ; do i=1,ni
       a(i,j,k,1) = real(k) + 0.1*real(i - 1) + 0.2*real(j - 1)
       if (n == 2) a(i,j,k,1) = 2.0 * a(i,j,k,1)
       if (n == 3) a(i,j,k,1) = -a(i,j,k,1)
-      if (missing_bottom .and. (k == 5)) a(i,j,k,1) = -1.0e20
+      if (missing_bottom .and. (k == nz)) a(i,j,k,1) = -1.0e20
     enddo ; enddo ; enddo
     call nc_check(nf90_put_var(ncid, var_f(n), a))
   enddo
@@ -793,7 +938,9 @@ end subroutine write_sponge_file
 !> Check a time-varying sponge with targets read from a file on the model grid.  The file has levels at 50 m
 !! intervals, which are 100 m thick like the model layers, so the target is the file's profile T, U and V, remapped
 !! with the piecewise constant scheme.  The new fields are (x + damp target) / (1 + damp) in the sponge columns, with
-!! the target at u and v points the mean of the values at the two tracer points of the face.
+!! the target at u and v points the mean of the values at the two tracer points of the face.  The eastern column
+!! is also in the sponge here, so that the u face at the periodic edge of the domain, between the eastern and
+!! western columns, is damped toward the mean of the values in those columns.
 subroutine test_varying_file(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -810,6 +957,7 @@ subroutine test_varying_file(error)
   integer :: nbad ! The number of mismatches
   integer :: nbad_u ! The number of mismatches
   integer :: nbad_v ! The number of mismatches
+  integer :: n_edge ! The number of u points at the periodic edge that are damped
 
   call set_calendar_type(GREGORIAN)
   call test_fixture_init(fx, "ale_sponge_file", [character(len=60) :: 'SPONGE = True', 'SPONGE_UV = True', &
@@ -817,19 +965,23 @@ subroutine test_varying_file(error)
   call remove_file("ale_sponge_file.nc")
   call write_sponge_file(fx, "ale_sponge_file.nc", .false.)
   call setup_state(fx, st, [100.0])
+  st%Ir(fx%G%iec, fx%G%jsc:fx%G%jec) = 2.0e-3 * fx%US%T_to_s   ! The eastern column is in the sponge too
   call setup_velocity(fx, st)
   do k=1,5 ; st%f1(:,:,k) = 10.0 + real(k) ; enddo
   call initialize_ALE_sponge(st%Ir, fx%G, fx%GV, fx%US, fx%PF, st%CS)
   call set_up_ALE_sponge_field("ale_sponge_file.nc", "T", fx%Time, fx%G, fx%GV, fx%US, st%f1, st%CS, "T")
   call set_up_ALE_sponge_vel_field("ale_sponge_file.nc", "U", "ale_sponge_file.nc", "V", fx%Time, fx%G, fx%GV, &
                                    fx%US, st%CS, st%u, st%v, scale=fx%US%m_s_to_L_T)
+  ! The ids of the velocity tendency diagnostics have no default value (bug #5), and apply_ALE_sponge uses them, so
+  ! the diagnostics are initialized as the model does.  None is requested, so their ids are set to -1.
+  call init_ALE_sponge_diags(fx%Time, fx%G, fx%diag, st%CS, fx%US)
   call check(error, st%CS%fldno, 1, more="one field is registered")
   dt = dt_s * fx%US%s_to_T
   call apply_ALE_sponge(st%h, tv, dt, fx%G, fx%GV, fx%US, st%CS, fx%Time)
 
-  nbad = 0 ; nbad_u = 0 ; nbad_v = 0
+  nbad = 0 ; nbad_u = 0 ; nbad_v = 0 ; n_edge = 0
   do k=1,5 ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
-    damp = dt_s * rate_s(i - fx%G%isc + 1, j - fx%G%jsc + 1)
+    damp = dt_s * st%Ir(i,j) * fx%US%s_to_T
     expect = (10.0 + real(k) + damp*(real(k) + 0.1*real(i - fx%G%isc) + 0.2*real(j - fx%G%jsc))) / (1.0 + damp)
     if (abs(st%f1(i,j,k) - expect) > 1.0e-10*abs(expect)) nbad = nbad + 1
   enddo ; enddo ; enddo
@@ -845,7 +997,10 @@ subroutine test_varying_file(error)
       damp = dt_s * 0.5 * (st%Ir(i,j) + st%Ir(i+1,j)) * fx%US%s_to_T
     if (fx%G%mask2dCu(i,j) == 0.0) damp = 0.0
     t_u = 2.0 * (real(k) + 0.1*(real(i - fx%G%isc) + 0.5) + 0.2*real(j - fx%G%jsc))
-    if ((i == fx%G%isc-1) .or. (i == fx%G%iec)) t_u = 2.0 * (real(k) + 0.15 + 0.2*real(j - fx%G%jsc))
+    if ((i == fx%G%isc-1) .or. (i == fx%G%iec)) then
+      t_u = 2.0 * (real(k) + 0.15 + 0.2*real(j - fx%G%jsc))
+      if (damp > 0.0) n_edge = n_edge + 1
+    endif
     expect = (0.3 + damp*t_u) / (1.0 + damp)
     if (abs(st%u(i,j,k)*fx%US%L_T_to_m_s - expect) > 1.0e-10*abs(expect)) nbad_u = nbad_u + 1
   enddo ; enddo ; enddo
@@ -860,6 +1015,8 @@ subroutine test_varying_file(error)
   enddo ; enddo ; enddo
   call check(error, nbad_u, 0, more="u relaxes toward the mean of the data in the file at the two tracer points")
   call check(error, nbad_v, 0, more="v relaxes toward the mean of the data in the file at the two tracer points")
+  ! The faces at both edges of the 3 rows, in the 5 layers, are damped.
+  call check(error, n_edge, 30, more="the u faces at the periodic edge are in the sponge")
   call ALE_sponge_end(st%CS)
   call remove_file("ale_sponge_file.nc")
   call test_fixture_end(fx)
@@ -867,7 +1024,8 @@ end subroutine test_varying_file
 
 !> Check a time-varying sponge with the bottom level of the data missing.  The target in the layers that have
 !! no data is the value of the layer above, so that the fifth target is that of the fourth.  The velocities are
-!! checked in the layers that have data.
+!! expected to do the same, but for them apply_ALE_sponge keeps the missing value of the data, -1e20, as the target
+!! of the source layer that has no data (bug #172), so the bottom layer is checked on its own.
 subroutine test_varying_missing(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -877,11 +1035,17 @@ subroutine test_varying_missing(error)
   real :: damp ! The damping rate times the time step [nondim]
   real :: expect ! The expected value [various]
   real :: t_u ! The target at a u point [m s-1]
+  real :: t_v ! The target at a v point [m s-1]
+  real :: worst_u ! The value of u in the bottom layer with the largest magnitude [m s-1]
+  real :: worst_v ! The value of v in the bottom layer with the largest magnitude [m s-1]
   integer :: i ! Loop index
   integer :: j ! Loop index
   integer :: k ! Loop index
   integer :: nbad ! The number of mismatches
-  integer :: nbad_u ! The number of mismatches
+  integer :: nbad_u ! The number of mismatches in the layers with data
+  integer :: nbad_v ! The number of mismatches in the layers with data
+  integer :: nbad_u5 ! The number of mismatches in the bottom layer
+  integer :: nbad_v5 ! The number of mismatches in the bottom layer
 
   call set_calendar_type(GREGORIAN)
   call test_fixture_init(fx, "ale_sponge_missing", [character(len=60) :: 'SPONGE = True', 'SPONGE_UV = True', &
@@ -895,30 +1059,93 @@ subroutine test_varying_missing(error)
   call set_up_ALE_sponge_field("ale_sponge_missing.nc", "T", fx%Time, fx%G, fx%GV, fx%US, st%f1, st%CS, "T")
   call set_up_ALE_sponge_vel_field("ale_sponge_missing.nc", "U", "ale_sponge_missing.nc", "V", fx%Time, fx%G, &
                                    fx%GV, fx%US, st%CS, st%u, st%v, scale=fx%US%m_s_to_L_T)
+  ! The ids of the velocity tendency diagnostics have no default value (bug #5), and apply_ALE_sponge uses them, so
+  ! the diagnostics are initialized as the model does.  None is requested, so their ids are set to -1.
+  call init_ALE_sponge_diags(fx%Time, fx%G, fx%diag, st%CS, fx%US)
   dt = dt_s * fx%US%s_to_T
   call apply_ALE_sponge(st%h, tv, dt, fx%G, fx%GV, fx%US, st%CS, fx%Time)
 
-  nbad = 0 ; nbad_u = 0
+  nbad = 0
   do k=1,5 ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
     damp = dt_s * rate_s(i - fx%G%isc + 1, j - fx%G%jsc + 1)
     expect = (10.0 + real(k) + damp*(real(min(k,4)) + 0.1*real(i - fx%G%isc) + 0.2*real(j - fx%G%jsc))) / (1.0 + damp)
     if (abs(st%f1(i,j,k) - expect) > 1.0e-10*abs(expect)) nbad = nbad + 1
   enddo ; enddo ; enddo
   call check(error, nbad, 0, more="the layer without data takes the value of the layer above")
-  do k=1,4 ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec-1
+
+  ! The interior u and v faces, which are those in the sponge and those next to it, with the bottom target that
+  ! of the fourth layer.
+  nbad_u = 0 ; nbad_u5 = 0 ; worst_u = 0.3
+  do k=1,5 ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec-1
     damp = dt_s * 0.5 * (st%Ir(i,j) + st%Ir(i+1,j)) * fx%US%s_to_T
-    t_u = 2.0 * (real(k) + 0.1*(real(i - fx%G%isc) + 0.5) + 0.2*real(j - fx%G%jsc))
+    t_u = 2.0 * (real(min(k,4)) + 0.1*(real(i - fx%G%isc) + 0.5) + 0.2*real(j - fx%G%jsc))
     expect = (0.3 + damp*t_u) / (1.0 + damp)
-    if (abs(st%u(i,j,k)*fx%US%L_T_to_m_s - expect) > 1.0e-10*abs(expect)) nbad_u = nbad_u + 1
+    if (abs(st%u(i,j,k)*fx%US%L_T_to_m_s - expect) > 1.0e-10*abs(expect)) then
+      if (k < 5) nbad_u = nbad_u + 1
+      if (k == 5) nbad_u5 = nbad_u5 + 1
+    endif
+    if ((k == 5) .and. (abs(st%u(i,j,k)*fx%US%L_T_to_m_s) > abs(worst_u))) worst_u = st%u(i,j,k)*fx%US%L_T_to_m_s
+  enddo ; enddo ; enddo
+  nbad_v = 0 ; nbad_v5 = 0 ; worst_v = -0.2
+  do k=1,5 ; do j=fx%G%jsc,fx%G%jec-1 ; do i=fx%G%isc,fx%G%iec
+    damp = dt_s * 0.5 * (st%Ir(i,j) + st%Ir(i,j+1)) * fx%US%s_to_T
+    t_v = -(real(min(k,4)) + 0.1*real(i - fx%G%isc) + 0.2*(real(j - fx%G%jsc) + 0.5))
+    expect = (-0.2 + damp*t_v) / (1.0 + damp)
+    if (abs(st%v(i,j,k)*fx%US%L_T_to_m_s - expect) > 1.0e-10*abs(expect)) then
+      if (k < 5) nbad_v = nbad_v + 1
+      if (k == 5) nbad_v5 = nbad_v5 + 1
+    endif
+    if ((k == 5) .and. (abs(st%v(i,j,k)*fx%US%L_T_to_m_s) > abs(worst_v))) worst_v = st%v(i,j,k)*fx%US%L_T_to_m_s
   enddo ; enddo ; enddo
   call check(error, nbad_u, 0, more="u relaxes toward the data in the layers that have data")
+  call check(error, nbad_v, 0, more="v relaxes toward the data in the layers that have data")
+  call check(error, nbad_u5, 0, more="u in the layer without data relaxes toward the value of the layer above, "// &
+             "the largest u there is "//to_string(worst_u)//" m s-1 (bug #172)")
+  call check(error, nbad_v5, 0, more="v in the layer without data relaxes toward the value of the layer above, "// &
+             "the largest v there is "//to_string(worst_v)//" m s-1 (bug #172)")
   call ALE_sponge_end(st%CS)
   call remove_file("ale_sponge_missing.nc")
   call test_fixture_end(fx)
 end subroutine test_varying_missing
 
+!> Check the set up of a time-varying sponge whose target u and v velocities are read from files that have
+!! different numbers of levels, 5 for u and 3 for v.  The arrays of the targets of each velocity have the levels of
+!! its own file.  set_up_ALE_sponge_vel_field_varying gives those of u the levels of the v file (bug #175), so
+!! that apply_ALE_sponge would write past their end, and it is not called here.
+subroutine test_varying_uv_levels(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(sponge_state), target :: st
+
+  call set_calendar_type(GREGORIAN)
+  call test_fixture_init(fx, "ale_sponge_uv_levels", [character(len=60) :: 'SPONGE = True', 'SPONGE_UV = True', &
+                         'SPONGE_DATA_ONGRID = True', 'SPONGE_REMAPPING_SCHEME = "PCM"'])
+  call remove_file("ale_sponge_levels5.nc") ; call remove_file("ale_sponge_levels3.nc")
+  call write_sponge_file(fx, "ale_sponge_levels5.nc", .false.)
+  call write_sponge_file(fx, "ale_sponge_levels3.nc", .false., nz_file=3)
+  call setup_state(fx, st, [100.0])
+  call setup_velocity(fx, st)
+  call initialize_ALE_sponge(st%Ir, fx%G, fx%GV, fx%US, fx%PF, st%CS)
+  call set_up_ALE_sponge_vel_field("ale_sponge_levels5.nc", "U", "ale_sponge_levels3.nc", "V", fx%Time, fx%G, &
+                                   fx%GV, fx%US, st%CS, st%u, st%v, scale=fx%US%m_s_to_L_T)
+  call check(error, st%CS%Ref_val_u%nz_data, 5, more="the target u velocities have the 5 levels of the u file")
+  call check(error, st%CS%Ref_val_v%nz_data, 3, more="the target v velocities have the 3 levels of the v file")
+  call check(error, size(st%CS%Ref_val_v%p, 1), 3, more="the array of the target v velocities has 3 levels")
+  call check(error, size(st%CS%Ref_val_u%p, 1), 5, more="the array of the target u velocities has the 5 levels "// &
+             "of the u file (bug #175)")
+  call check(error, size(st%CS%Ref_val_u%dz, 1), 5, more="the array of the thicknesses of the target u "// &
+             "velocities has the 5 levels of the u file (bug #175)")
+  call ALE_sponge_end(st%CS)
+  call remove_file("ale_sponge_levels5.nc") ; call remove_file("ale_sponge_levels3.nc")
+  call test_fixture_end(fx)
+end subroutine test_varying_uv_levels
+
 !> Check the rotation of a time-varying sponge with no rotation: the rotated sponge damps the tracer in the same
-!! way as the original, from the data in the file.
+!! way as the original, from the data in the file, which is read with a scale factor.  rotate_ALE_sponge copies
+!! only the file handle and the numbers of levels and time records of the field, and not its name, long name,
+!! units, axes or scale factor (bug #173), so that the rotated sponge damps toward the unscaled data.  The
+!! model initializes the diagnostics of the rotated sponge, which use the name and units of each field, so with
+!! this bug that would read character variables that are not allocated, and it is not done here.
 subroutine test_varying_rotate(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -928,6 +1155,7 @@ subroutine test_varying_rotate(error)
   real, allocatable :: f_0(:,:,:) ! The tracer before damping [conc]
   real, allocatable :: f_1(:,:,:) ! The tracer after damping [conc]
   real :: dt ! The time step [T ~> s]
+  logical :: same_names ! True if the rotated field has the name, long name and units of the original
   integer :: k ! Loop index
 
   call set_calendar_type(GREGORIAN)
@@ -938,7 +1166,8 @@ subroutine test_varying_rotate(error)
   call setup_state(fx, st, [100.0])
   do k=1,5 ; st%f1(:,:,k) = 10.0 + real(k) ; enddo
   call initialize_ALE_sponge(st%Ir, fx%G, fx%GV, fx%US, fx%PF, st%CS)
-  call set_up_ALE_sponge_field("ale_sponge_vrotate.nc", "T", fx%Time, fx%G, fx%GV, fx%US, st%f1, st%CS, "T")
+  call set_up_ALE_sponge_field("ale_sponge_vrotate.nc", "T", fx%Time, fx%G, fx%GV, fx%US, st%f1, st%CS, "T", &
+                               sp_long_name="Temperature", sp_unit="K", scale=2.0)
   allocate(f_0, source=st%f1)
   dt = dt_s * fx%US%s_to_T
   call apply_ALE_sponge(st%h, tv, dt, fx%G, fx%GV, fx%US, st%CS, fx%Time)
@@ -947,9 +1176,22 @@ subroutine test_varying_rotate(error)
   call check(error, rot%time_varying_sponges, more="the rotated sponge is time-varying")
   call check(error, rot%fldno, 1, more="the rotated sponge has the field")
   call check(error, rot%num_col, st%CS%num_col, more="the rotated sponge has the same columns")
+  call check(error, rot%Ref_val(1)%nz_data, 5, more="the rotated field has the levels of the file")
+  call check_real(error, rot%Ref_val(1)%scale, 2.0, thr=0.0, more="the rotated field has the scale factor "// &
+                  "of the original (bug #173)")
+  ! Allocation is checked before the values, which are undefined if the character variables are not allocated.
+  same_names = .false.
+  if (allocated(rot%Ref_val(1)%name) .and. allocated(rot%Ref_val(1)%long_name) .and. &
+      allocated(rot%Ref_val(1)%unit)) then
+    same_names = (rot%Ref_val(1)%name == "T") .and. (rot%Ref_val(1)%long_name == "Temperature") .and. &
+                 (rot%Ref_val(1)%unit == "K")
+  endif
+  call check(error, same_names, more="the rotated field has the name, long name and units of the original, "// &
+             "which its diagnostics use (bug #173)")
   st%f1(:,:,:) = f_0(:,:,:)
   call apply_ALE_sponge(st%h, tv, dt, fx%G, fx%GV, fx%US, rot, fx%Time)
-  call check_real(error, maxval(abs(st%f1 - f_1)), 0.0, thr=0.0, more="the rotated sponge damps in the same way")
+  call check_real(error, maxval(abs(st%f1 - f_1)), 0.0, thr=0.0, more="the rotated sponge damps in the same way, "// &
+                  "toward the scaled data (bug #173)")
   call check(error, maxval(abs(st%f1 - f_0)) > 0.0, more="the tracer was damped")
   call ALE_sponge_end(rot)
   call ALE_sponge_end(st%CS)
@@ -1024,6 +1266,21 @@ subroutine test_diags(error)
   call ALE_sponge_end(st%CS)
   call test_fixture_end(fx)
 end subroutine test_diags
+
+!> Check that the diagnostics of the velocity tendencies are off in a control structure that has not been through
+!! init_ALE_sponge_diags, as those of the tracer tendencies are.  apply_ALE_sponge posts them if their ids are
+!! positive, with a diagnostic handle that only init_ALE_sponge_diags sets.  The ids of the velocity tendencies
+!! have no default value (bug #5).  initialize_ALE_sponge allocates the control structure, so that they hold
+!! whatever was in its memory, which a test cannot check deterministically.  This control structure is saved, so
+!! that it is in static memory, in which the components that have no default value are zero in practice.
+subroutine test_diag_ids_default(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(ALE_sponge_CS), save :: fresh_CS ! A control structure that has only the default values of its type
+
+  call check(error, fresh_CS%id_sp_tendency(1), -1, more="the tracer tendency diagnostics are off by default")
+  call check(error, fresh_CS%id_sp_u_tendency, -1, more="the u tendency diagnostic is off by default (bug #5)")
+  call check(error, fresh_CS%id_sp_v_tendency, -1, more="the v tendency diagnostic is off by default (bug #5)")
+end subroutine test_diag_ids_default
 
 !> Check that ending the sponge releases the control structure
 subroutine test_end(error)

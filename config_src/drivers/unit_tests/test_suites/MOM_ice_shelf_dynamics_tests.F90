@@ -106,7 +106,7 @@ subroutine setup_dyn(fx, name, extra, D, basal_exp)
   write(basal_line, '(a,f5.2)') 'BASAL_FRICTION_EXP = ', exponent
   lines = [ character(len=60) :: 'DYNAMIC_SHELF_MASS = True', 'ICE_VELOCITY_TIMESTEP = 3600.0', &
       basal_line, 'REENTRANT_X = False', 'DENSITY_ICE = 900.0' ]
-  lines = [ lines, [ character(len=60) :: extra ] ]
+  lines = [ character(len=60) :: lines, extra ]
   call test_fixture_init(fx, name, lines)
   call MOM_IS_diag_mediator_infrastructure_init()
   allocate(D%diag)
@@ -302,8 +302,8 @@ subroutine test_weertman(error)
       case (13) ; variant(1:3) = [character(len=60) :: 'NONLIN_SOLVE_ERR_MODE = 3', 'SSA_ADD_REL_RESID = True', &
                                  'ICE_SHELF_INNER_SOLVER = "CR"']
     end select
-    call setup_dyn(fx, "idyn_weertman", [character(len=60) :: &
-                   merge('DEBUG_IS = True ', 'DEBUG_IS = False', pass == 11), variant], D)
+    call setup_dyn(fx, "idyn_weertman", ([character(len=60) :: &
+                   merge('DEBUG_IS = True ', 'DEBUG_IS = False', pass == 11), variant]), D)
     G => fx%G
     h = 300.0
     call fill_slab(fx, D, 6, h, 0.0)
@@ -385,7 +385,7 @@ subroutine test_grounded(error)
       case (6) ; variant(1:3) = [character(len=60) :: 'GROUNDING_LINE_INTERPOLATE = True', &
                                  'GROUNDING_LINE_INTERP_SUBGRID_N = 3', 'NEWTON_AFTER_TOLERANCE = 1.0e-2']
     end select
-    call setup_dyn(fx, "idyn_grounded", [character(len=60) :: 'DEBUG_IS = False', variant], D)
+    call setup_dyn(fx, "idyn_grounded", ([character(len=60) :: 'DEBUG_IS = False', variant]), D)
     G => fx%G
     ! The thickness of the last two variants increases from 100 m to 400 m, so that the nodes of the cells in the
     ! middle are on both sides of the floatation thickness of 230 m on the bed at 200 m, which has the grounding line
@@ -1158,8 +1158,8 @@ subroutine test_slope_y(error)
   integer :: i, j, pass
 
   do pass=1,2
-    call setup_dyn(fx, "idyn_slopey", [character(len=60) :: 'DEBUG_IS = False', &
-                   merge('ICE_SHELF_TOP_SLOPE_BUG = True ', 'ICE_SHELF_TOP_SLOPE_BUG = False', pass == 1)], D)
+    call setup_dyn(fx, "idyn_slopey", ([character(len=60) :: 'DEBUG_IS = False', &
+                   merge('ICE_SHELF_TOP_SLOPE_BUG = True ', 'ICE_SHELF_TOP_SLOPE_BUG = False', pass == 1)]), D)
     G => fx%G
     do j=G%jsc,G%jec ; do i=G%isc,G%iec
       D%ISS%hmask(i,j) = 1.0
@@ -1376,7 +1376,7 @@ subroutine test_energy_file(error)
       case (3) ; pline(3) = 'ENERGYSAVEDAYS = 24.0' ; pline(4) = 'ENERGYSAVEDAYS_GEOMETRIC = 0.0'
       case default ; pline(3) = 'ENERGYSAVEDAYS = 1.0' ; pline(4) = 'ENERGYSAVEDAYS_GEOMETRIC = 0.0'
     end select
-    call setup_dyn(fx, "idyn_energy", [character(len=60) :: 'DEBUG_IS = False', pline], D)
+    call setup_dyn(fx, "idyn_energy", ([character(len=60) :: 'DEBUG_IS = False', pline]), D)
     G => fx%G
     call fill_slab(fx, D, 4, 300.0, 0.0)
     call finish_dyn(fx, D)

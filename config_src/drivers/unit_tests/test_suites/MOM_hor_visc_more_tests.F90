@@ -73,7 +73,7 @@ subroutine test_div_damp(error)
     lines(7) = 'KH = '//to_string(kh0)
     lap = any(icase == [3, 4, 7])
     do idir=1,2
-      call hv_setup(fx, st, "hv_divdamp"//to_string(icase)//to_string(idir), [character(len=80) :: lines])
+      call hv_setup(fx, st, "hv_divdamp"//to_string(icase)//to_string(idir), ([character(len=80) :: lines]))
       if (icase >= 6) then
         st%VarMix%use_variable_mixing = .true. ; st%VarMix%Resoln_scaled_div_damp = (icase == 6)
         allocate(st%VarMix%Res_fn_h(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=rfn)
@@ -162,11 +162,11 @@ subroutine test_obc_strain(error)
 
   do m=1,5
     do n=1,6
-      call begin_case(fx, "hv_obc_strain"//to_string(m)//to_string(n), [character(len=100) :: 'DT = 100.0', &
+      call begin_case(fx, "hv_obc_strain"//to_string(m)//to_string(n), ([character(len=100) :: 'DT = 100.0', &
                       'LAPLACIAN = True', 'BIHARMONIC = False', 'KH = '//to_string(kh), &
                       'OBC_NUMBER_OF_SEGMENTS = 1', 'OBC_SEGMENT_001 = "'//trim(seg(m))//'"', &
                       'OBC_STRAIN_CONFIG = "'//trim(cfg(n))//'"', &
-                      'OBC_SPECIFIED_STRAIN_BUG = '//merge('True ', 'False', n == 6)], oc)
+                      'OBC_SPECIFIED_STRAIN_BUG = '//merge('True ', 'False', n == 6)]), oc)
       OBC => oc%OBC
       lab = trim(cfg(n)) ; if (n == 6) lab = trim(lab)//' with the bug'
       call hv_setup(fx, st, "unused", [character(len=60) ::], opened=.true.)
@@ -256,10 +256,10 @@ subroutine test_gme(error)
   integer :: icase, nz
 
   do icase=1,3
-    call hv_setup(fx, st, "hv_gme"//to_string(icase), [character(len=60) :: 'LAPLACIAN = True', &
+    call hv_setup(fx, st, "hv_gme"//to_string(icase), ([character(len=60) :: 'LAPLACIAN = True', &
                   'BIHARMONIC = False', 'KH = '//to_string(kh), 'USE_GME = True', 'SPLIT = True', &
                   'GME_NUM_SMOOTHINGS = 0', 'GME_EFFICIENCY = '//to_string(effic), 'GME_H0 = '//to_string(h0), &
-                  merge('GME_LIMITER = 1.0e2', 'GME_LIMITER = 1.0e7', icase == 3)])
+                  merge('GME_LIMITER = 1.0e2', 'GME_LIMITER = 1.0e7', icase == 3)]))
     nz = fx%GV%ke
     call grid_mks(fx, dxm, dym) ; ly = real(n_j(fx)) * dym
     allocate(BT%ubtav(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed), source=0.0)

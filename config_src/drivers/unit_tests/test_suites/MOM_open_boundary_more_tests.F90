@@ -334,7 +334,7 @@ subroutine test_thickness_reservoirs(error)
                           'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_OUT = 1000.0', &
                           'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_IN = 0.0']
     end select
-    call setup_obc_state(fx, st, "obc_hres_"//trim(mode_name(mode)), [character(len=100) :: data_segments, lines])
+    call setup_obc_state(fx, st, "obc_hres_"//trim(mode_name(mode)), ([character(len=100) :: data_segments, lines]))
     OBC => st%cs%OBC
     io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
     associate (G => fx%G, GV => fx%GV, US => fx%US)
@@ -761,9 +761,9 @@ subroutine test_remap_reservoirs(error)
       'salinity reservoir', 'thickness reservoir', 'radiation rate', 'oblique x-rate', 'oblique y-rate', &
       'oblique denominator']
 
-  call setup_obc_state(fx, st, "obc_remap", [character(len=100) :: radiating_segments, &
+  call setup_obc_state(fx, st, "obc_remap", ([character(len=100) :: radiating_segments, &
       'OBC_TRACER_RESERVOIR_LENGTH_SCALE_OUT = 5000.0', 'OBC_TRACER_RESERVOIR_LENGTH_SCALE_IN = 5000.0', &
-      'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_OUT = 1000.0', 'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_IN = 3000.0'])
+      'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_OUT = 1000.0', 'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_IN = 3000.0']))
   OBC => st%cs%OBC
   io = fx%G%isc - 1 ; jo = fx%G%jsc - 1 ; nk = fx%GV%ke
   base = [100.0, 150.0, 200.0, 250.0, 300.0]
@@ -1079,7 +1079,7 @@ subroutine test_tides(error)
                             'TIDE_ADD_NODAL = True', 'TIDE_REF_DATE = 2000, 1, 1', 'TIDE_NODAL_REF_DATE = 0, 0, 0']
     if (pass == 4) extra = [ character(len=60) :: 'TIDES = False', 'TIDE_USE_EQ_PHASE = True', &
                             'TIDE_ADD_NODAL = True', 'TIDE_REF_DATE = 2000, 1, 1', 'TIDE_NODAL_REF_DATE = 0, 0, 0']
-    call setup_obc_state(fx, st, "obc_tides"//char(ichar('0')+pass), [character(len=220) :: lines, extra])
+    call setup_obc_state(fx, st, "obc_tides"//char(ichar('0')+pass), ([character(len=220) :: lines, extra]))
     OBC => st%cs%OBC
     io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
     associate (G => fx%G, GV => fx%GV, US => fx%US)
@@ -1156,10 +1156,10 @@ subroutine test_remap_neglect(error)
 
   dates = [ character(len=20) :: '20181231', '20181231', '20230101' ]
   do pass=1,3
-    call begin_case(fx, "obc_neglect"//char(ichar('0')+pass), [character(len=100) :: &
+    call begin_case(fx, "obc_neglect"//char(ichar('0')+pass), ([character(len=100) :: &
          'OBC_NUMBER_OF_SEGMENTS = 1', 'OBC_SEGMENT_001 = "I=0,J=N:0,ORLANSKI"', &
          'OBC_SEGMENT_001_DATA = "TEMP=value:10.0,SALT=value:35.0"', 'OBC_TEMP_SALT_NEEDED_BUG = False', &
-         'REMAPPING_ANSWER_DATE = '//trim(dates(pass))], cs)
+         'REMAPPING_ANSWER_DATE = '//trim(dates(pass))]), cs)
     call save_shared_grid(fx, gcopy)
     associate (GV => fx%GV, US => fx%US, OBC => cs%OBC)
       GV%Boussinesq = (pass == 1) ; GV%semi_Boussinesq = (pass <= 2)

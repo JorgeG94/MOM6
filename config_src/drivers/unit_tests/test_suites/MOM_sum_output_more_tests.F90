@@ -88,7 +88,7 @@ subroutine prep(fx, name, params, h, u, v, CS, tfc, ntrunc, bathy_mode, start_ti
   integer,                 intent(in)    :: start_time !< The start time of the run [s]
   integer :: i, j, k
 
-  call test_fixture_init(fx, name, [character(len=60) :: 'DT = 600.', 'ENERGYFILE = '//name, params])
+  call test_fixture_init(fx, name, ([character(len=60) :: 'DT = 600.', 'ENERGYFILE = '//name, params]))
   allocate(u(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)
   allocate(v(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,fx%GV%ke), source=0.0)
   allocate(h(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)
@@ -304,8 +304,8 @@ subroutine test_depth_list(error)
 
   call remove_file(dl_file)
   ! The first run creates the file, and the second reads it back.
-  call run_and_check(error, "stats_dl_create", [character(len=60) :: 'READ_DEPTH_LIST = True', &
-                     'DEPTH_LIST_FILE = '//dl_file], 1, "create list", 1, .true.)
+  call run_and_check(error, "stats_dl_create", ([character(len=60) :: 'READ_DEPTH_LIST = True', &
+                     'DEPTH_LIST_FILE = '//dl_file]), 1, "create list", 1, .true.)
   inquire(file=dl_file, exist=here)
   call check(error, here, .true., more="the depth list file is created")
   call read_list(dl_file, depth, area, vol, n)
@@ -332,11 +332,11 @@ subroutine test_depth_list(error)
       enddo
     endif
   endif
-  call run_and_check(error, "stats_dl_read", [character(len=60) :: 'READ_DEPTH_LIST = True', &
-                     'DEPTH_LIST_FILE = '//dl_file], 1, "read list", 1, .true.)
+  call run_and_check(error, "stats_dl_read", ([character(len=60) :: 'READ_DEPTH_LIST = True', &
+                     'DEPTH_LIST_FILE = '//dl_file]), 1, "read list", 1, .true.)
   ! Another depth with a stale list, which does not require matching checksums, uses the list from the file
-  call run_and_check(error, "stats_dl_stale", [character(len=60) :: 'READ_DEPTH_LIST = True', &
-                     'DEPTH_LIST_FILE = '//dl_file, 'REQUIRE_DEPTH_LIST_CHECKSUMS = False'], 1, &
+  call run_and_check(error, "stats_dl_stale", ([character(len=60) :: 'READ_DEPTH_LIST = True', &
+                     'DEPTH_LIST_FILE = '//dl_file, 'REQUIRE_DEPTH_LIST_CHECKSUMS = False']), 1, &
                      "stale list", 2, .false.)
   call read_list(dl_file, depth, area, vol, n)
   call check(error, n > 0, .true., more="the stale depth list can still be read")
@@ -355,8 +355,8 @@ subroutine test_depth_list_checksums(error)
   integer :: n
 
   call remove_file(dl_file) ; call remove_file("sum_output_copy.nc")
-  call run_and_check(error, "stats_dlc_make", [character(len=60) :: 'READ_DEPTH_LIST = True', &
-                     'DEPTH_LIST_FILE = '//dl_file], 2, "make list of mode 2", 2, .true.)
+  call run_and_check(error, "stats_dlc_make", ([character(len=60) :: 'READ_DEPTH_LIST = True', &
+                     'DEPTH_LIST_FILE = '//dl_file]), 2, "make list of mode 2", 2, .true.)
   call read_list(dl_file, depth, area, vol, n)
   call check(error, n > 0, .true., more="the list of mode 2 is written")
   if (n > 0) call check_real(error, depth(1), 1100.0, more="the deepest depth of the list of mode 2", thr=1.0e-9)
@@ -375,9 +375,9 @@ subroutine test_depth_list_checksums(error)
   if (n > 0) call check_real(error, depth(1), 1000.0, more="the deepest depth of the replaced list", thr=1.0e-9)
 
   ! The file of mode 2 does not match the bathymetry of mode 1 either
-  call run_and_check(error, "stats_dlc_mismatch", [character(len=60) :: 'READ_DEPTH_LIST = True', &
+  call run_and_check(error, "stats_dlc_mismatch", ([character(len=60) :: 'READ_DEPTH_LIST = True', &
                      'DEPTH_LIST_FILE = '//dl_file, 'REQUIRE_DEPTH_LIST_CHECKSUMS = False', &
-                     'UPDATE_DEPTH_LIST_CHECKSUMS = True'], 1, "list with checksums that do not match", 1, .true.)
+                     'UPDATE_DEPTH_LIST_CHECKSUMS = True']), 1, "list with checksums that do not match", 1, .true.)
   call read_list(dl_file, depth, area, vol, n)
   call check(error, n > 0, .true., more="the list that did not match can be read")
   if (n > 0) call check_real(error, depth(1), 1000.0, more="the deepest depth of the list that did not match", &
@@ -547,8 +547,8 @@ subroutine test_text_file(error)
     write(name, '("stats_text",i1)') m
     call remove_file(trim(name))
     ntrunc = 3
-    call prep(fx, trim(name), [character(len=60) :: 'TIMEUNIT = '//trim(unit_str(m)), 'MAXTRUNC = 5', &
-              'ISO_DATE_STAMPED_STDOUT = True', 'ENABLE_THERMODYNAMICS = False', 'CALCULATE_APE = False'], &
+    call prep(fx, trim(name), ([character(len=60) :: 'TIMEUNIT = '//trim(unit_str(m)), 'MAXTRUNC = 5', &
+              'ISO_DATE_STAMPED_STDOUT = True', 'ENABLE_THERMODYNAMICS = False', 'CALCULATE_APE = False']), &
               h, u, v, CS, tfc, ntrunc, 0, 0)
     call write_energy(u, v, h, tv, set_time(0), 0, fx%G, fx%GV, fx%US, CS, tfc)
     call check(error, ntrunc, 0, more="the count of truncations is reset by the output")

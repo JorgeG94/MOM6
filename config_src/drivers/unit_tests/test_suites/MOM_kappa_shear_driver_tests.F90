@@ -404,7 +404,7 @@ subroutine test_driver_vs_kernel(error)
   real, allocatable :: hk(:), uk(:), vk(:), Tk(:), Sk(:), kexp(:), texp(:), tlast(:) ! Profiles and expected
   integer :: i, j, nz
 
-  call test_fixture_init(fx, "ks_driver_kernel", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True'])
+  call test_fixture_init(fx, "ks_driver_kernel", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   nz = fx%GV%ke
   allocate(hk(nz), uk(nz), vk(nz), Tk(nz), Sk(nz), kexp(nz+1), texp(nz+1), tlast(nz+1))
@@ -445,7 +445,7 @@ subroutine test_driver_psurf(error)
   real, allocatable :: hk(:), uk(:), vk(:), Tk(:), Sk(:) ! The profiles
   integer :: nz
 
-  call test_fixture_init(fx, "ks_driver_psurf", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True'])
+  call test_fixture_init(fx, "ks_driver_psurf", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   nz = fx%GV%ke
   allocate(hk(nz), uk(nz), vk(nz), Tk(nz), Sk(nz))
@@ -474,7 +474,7 @@ subroutine test_driver_regimes(error)
   real :: shear ! The vertical shear [s-1]
   integer :: n, nz, i, j
 
-  call test_fixture_init(fx, "ks_driver_regimes", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True'])
+  call test_fixture_init(fx, "ks_driver_regimes", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   nz = fx%GV%ke
   allocate(hk(nz), uk(nz), vk(nz), Tk(nz), Sk(nz))
@@ -558,7 +558,7 @@ subroutine test_driver_reference(error)
                                    1.656838795352566e-2, 1.0e-20] !< The reference TKE [m2 s-2]
   integer :: nz
 
-  call test_fixture_init(fx, "ks_driver_reference", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True'])
+  call test_fixture_init(fx, "ks_driver_reference", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   nz = fx%GV%ke
   allocate(hk(nz), uk(nz), vk(nz), Tk(nz), Sk(nz))
@@ -585,7 +585,7 @@ subroutine test_driver_swap_uv(error)
   real, allocatable :: hk(:), uk(:), vk(:), Tk(:), Sk(:) ! The profiles
   integer :: nz, i, j
 
-  call test_fixture_init(fx, "ks_driver_swap", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True'])
+  call test_fixture_init(fx, "ks_driver_swap", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   nz = fx%GV%ke
   allocate(hk(nz), uk(nz), vk(nz), Tk(nz), Sk(nz))
@@ -620,8 +620,8 @@ subroutine test_driver_options(error)
   real, allocatable :: hk(:), uk(:), vk(:), Tk(:), Sk(:) ! The profiles
   integer :: nz
 
-  call test_fixture_init(fx, "ks_driver_prandtl", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
-                                                   'PRANDTL_TURB = 2.5'])
+  call test_fixture_init(fx, "ks_driver_prandtl", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
+                                                   'PRANDTL_TURB = 2.5']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   nz = fx%GV%ke
   allocate(hk(nz), uk(nz), vk(nz), Tk(nz), Sk(nz))
@@ -629,22 +629,22 @@ subroutine test_driver_options(error)
   call check_driver_vs_kernel(error, fx, CS, tv, hk, uk, vk, Tk, Sk, "Prandtl number 2.5")
   deallocate(CS) ; call test_fixture_end(fx)
 
-  call test_fixture_init(fx, "ks_driver_tke_bug", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
-                                                   'KAPPA_SHEAR_ALL_LAYER_TKE_BUG = True'])
+  call test_fixture_init(fx, "ks_driver_tke_bug", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
+                                                   'KAPPA_SHEAR_ALL_LAYER_TKE_BUG = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   call check_driver_vs_kernel(error, fx, CS, tv, hk, uk, vk, Tk, Sk, "latest TKE estimate")
   deallocate(CS) ; call test_fixture_end(fx)
 
-  call test_fixture_init(fx, "ks_driver_iter_bug", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
+  call test_fixture_init(fx, "ks_driver_iter_bug", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
                                                     'KAPPA_SHEAR_ITER_BUG = True', &
-                                                    'USE_RESTRICTIVE_TOLERANCE_CHECK = True', 'LZ_RESCALE = 0.5'])
+                                                    'USE_RESTRICTIVE_TOLERANCE_CHECK = True', 'LZ_RESCALE = 0.5']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   call check_driver_vs_kernel(error, fx, CS, tv, hk, uk, vk, Tk, Sk, "iteration bug, restrictive tolerance")
   deallocate(CS) ; call test_fixture_end(fx)
 
   ! Without merging, a column in which no layer is massless is the same as with merging.
-  call test_fixture_init(fx, "ks_driver_no_merge", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
-                                                    'KAPPA_SHEAR_ELIM_MASSLESS = False'])
+  call test_fixture_init(fx, "ks_driver_no_merge", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
+                                                    'KAPPA_SHEAR_ELIM_MASSLESS = False']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   call check(error, CS%eliminate_massless, .false., more="massless layers are not merged")
   call check_driver_vs_kernel(error, fx, CS, tv, hk, uk, vk, Tk, Sk, "no merging of massless layers")
@@ -669,7 +669,7 @@ subroutine test_driver_massless(error)
   real :: kfull(6), tfull(6) ! The expected values at all interfaces [m2 s-1], [m2 s-2]
   logical :: keep(5)
 
-  call test_fixture_init(fx, "ks_driver_massless", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True'])
+  call test_fixture_init(fx, "ks_driver_massless", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   nz = fx%GV%ke
   allocate(hk(nz), uk(nz), vk(nz), Tk(nz), Sk(nz))
@@ -711,7 +711,7 @@ subroutine test_driver_land(error)
   real, allocatable :: hk(:), uk(:), vk(:), Tk(:), Sk(:) ! The profiles
   integer :: nz, i, j, il, jl
 
-  call test_fixture_init(fx, "ks_driver_land", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True'])
+  call test_fixture_init(fx, "ks_driver_land", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   nz = fx%GV%ke
   allocate(hk(nz), uk(nz), vk(nz), Tk(nz), Sk(nz))
@@ -746,15 +746,15 @@ subroutine test_driver_debug(error)
   real, allocatable :: hk(:), uk(:), vk(:), Tk(:), Sk(:) ! The profiles
   integer :: nz, i, j
 
-  call test_fixture_init(fx, "ks_driver_nodebug", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True'])
+  call test_fixture_init(fx, "ks_driver_nodebug", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   nz = fx%GV%ke
   allocate(hk(nz), uk(nz), vk(nz), Tk(nz), Sk(nz))
   call set_profile(fx, 10.0, 0.02, 0.05 * 0.02**2, hk, uk, vk, Tk, Sk)
   call run_tracer_driver(fx, CS, tv, hk, uk, vk, Tk, Sk, kappa, tke, kv)
   deallocate(CS) ; call test_fixture_end(fx)
-  call test_fixture_init(fx, "ks_driver_debug", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
-                                                 'DEBUG_KAPPA_SHEAR = True'])
+  call test_fixture_init(fx, "ks_driver_debug", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
+                                                 'DEBUG_KAPPA_SHEAR = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   call check(error, CS%debug, .true., more="debugging is on")
   call run_tracer_driver(fx, CS, tv, hk, uk, vk, Tk, Sk, k_dbg, t_dbg, kv_dbg)
@@ -855,8 +855,8 @@ subroutine test_vertex_vs_kernel(error)
 
   flag = [character(len=60) :: 'KAPPA_SHEAR_ALL_LAYER_TKE_BUG = False', 'KAPPA_SHEAR_ALL_LAYER_TKE_BUG = True']
   do n=1,2
-    call test_fixture_init(fx, "ks_vertex_kernel_"//to_string(n), [character(len=60) :: eos_lines, &
-                           'USE_JACKSON_PARAM = True', 'VERTEX_SHEAR = True', flag(n)])
+    call test_fixture_init(fx, "ks_vertex_kernel_"//to_string(n), ([character(len=60) :: eos_lines, &
+                           'USE_JACKSON_PARAM = True', 'VERTEX_SHEAR = True', flag(n)]))
     call set_up_state(fx, CS, EOS, tv, T3, S3)
     call check(error, CS%KS_at_vertex, .true., more="vertex shear is on")
     nz = fx%GV%ke
@@ -904,8 +904,8 @@ subroutine test_vertex_massless(error)
   integer :: m_set(2) ! The index of the massless layer
   integer :: nz, I0, J0, n, m
 
-  call test_fixture_init(fx, "ks_vertex_massless", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
-                                                    'VERTEX_SHEAR = True'])
+  call test_fixture_init(fx, "ks_vertex_massless", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
+                                                    'VERTEX_SHEAR = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   nz = fx%GV%ke
   allocate(hk(nz), uk(nz), vk(nz), Tk(nz), Sk(nz), kexp(nz+1), texp(nz+1), keep(nz))
@@ -942,9 +942,9 @@ subroutine test_vertex_geomean_massless(error)
   real :: kexp ! The expected mean diffusivity [m2 s-1]
   integer :: nz, i, j, K
 
-  call test_fixture_init(fx, "ks_vertex_geomean_massless", [character(len=60) :: eos_lines, &
+  call test_fixture_init(fx, "ks_vertex_geomean_massless", ([character(len=60) :: eos_lines, &
         'USE_JACKSON_PARAM = True', 'VERTEX_SHEAR = True', 'VERTEX_SHEAR_THICKNESS_MEAN = True', &
-        'VERTEX_SHEAR_GEOMETRIC_MEAN = True', 'VERTEX_SHEAR_GEOMETRIC_MEAN_KDMIN = 1.0e-6'])
+        'VERTEX_SHEAR_GEOMETRIC_MEAN = True', 'VERTEX_SHEAR_GEOMETRIC_MEAN_KDMIN = 1.0e-6']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   nz = fx%GV%ke
   allocate(hk(nz), uk(nz), vk(nz), Tk(nz), Sk(nz))
@@ -988,9 +988,9 @@ subroutine test_vertex_averaging(error)
                                     'VERTEX_SHEAR_GEOMETRIC_MEAN = True', 'VERTEX_SHEAR_GEOMETRIC_MEAN = True']
   names = [character(len=20) :: 'arithmetic', 'thickness weighted', 'geometric', 'thickness geometric']
   do n=1,4
-    call test_fixture_init(fx, "ks_vertex_avg_"//to_string(n), [character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "ks_vertex_avg_"//to_string(n), ([character(len=60) :: eos_lines, &
         'USE_JACKSON_PARAM = True', 'VERTEX_SHEAR = True', opts(n,1), opts(n,2), &
-        'VERTEX_SHEAR_GEOMETRIC_MEAN_KDMIN = 1.0e-6'])
+        'VERTEX_SHEAR_GEOMETRIC_MEAN_KDMIN = 1.0e-6']))
     call set_up_state(fx, CS, EOS, tv, T3, S3)
     geometric = CS%VS_GeometricMean
     nz = fx%GV%ke
@@ -1031,15 +1031,15 @@ subroutine test_vertex_vs_tracer(error)
   real, allocatable :: hk(:), uk(:), vk(:), Tk(:), Sk(:) ! The profiles
   integer :: nz, i, j
 
-  call test_fixture_init(fx, "ks_vertex_vs_tracer_t", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True'])
+  call test_fixture_init(fx, "ks_vertex_vs_tracer_t", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   nz = fx%GV%ke
   allocate(hk(nz), uk(nz), vk(nz), Tk(nz), Sk(nz))
   call set_profile(fx, 10.0, 0.02, 0.05 * 0.02**2, hk, uk, vk, Tk, Sk)
   call run_tracer_driver(fx, CS, tv, hk, uk, vk, Tk, Sk, kappa, tke, kv)
   deallocate(CS) ; call test_fixture_end(fx)
-  call test_fixture_init(fx, "ks_vertex_vs_tracer_v", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
-                                                       'VERTEX_SHEAR = True'])
+  call test_fixture_init(fx, "ks_vertex_vs_tracer_v", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
+                                                       'VERTEX_SHEAR = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   call run_vertex_driver(fx, CS, tv, hk, uk, vk, Tk, Sk, kap_v, tke_v, kv_v)
   do j=fx%G%jsc+1,fx%G%jec-1 ; do i=fx%G%isc+1,fx%G%iec-1
@@ -1089,8 +1089,8 @@ subroutine test_vertex_coast(error)
   real, allocatable :: mT(:,:), mCu(:,:), mCv(:,:), mBu(:,:) ! The saved masks [nondim]
   integer :: nz, is, js
 
-  call test_fixture_init(fx, "ks_vertex_coast", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
-                                                 'VERTEX_SHEAR = True'])
+  call test_fixture_init(fx, "ks_vertex_coast", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
+                                                 'VERTEX_SHEAR = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   is = fx%G%isc ; js = fx%G%jsc
   nz = fx%GV%ke
@@ -1101,8 +1101,8 @@ subroutine test_vertex_coast(error)
   call run_vertex_driver(fx, CS, tv, hk, uk, vk, Tk, Sk, kappa, tke, kv)
   deallocate(CS) ; call test_fixture_end(fx)
 
-  call test_fixture_init(fx, "ks_vertex_coast_bug", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
-                                                     'VERTEX_SHEAR = True', 'VERTEX_SHEAR_VISCOSITY_BUG = True'])
+  call test_fixture_init(fx, "ks_vertex_coast_bug", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
+                                                     'VERTEX_SHEAR = True', 'VERTEX_SHEAR_VISCOSITY_BUG = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   call run_vertex_driver(fx, CS, tv, hk, uk, vk, Tk, Sk, k_bug, tke_bug, kv_bug)
   deallocate(CS)
@@ -1151,8 +1151,8 @@ subroutine test_vertex_options(error)
   real, allocatable :: hk(:), uk(:), vk(:), Tk(:), Sk(:) ! The profiles
   integer :: nz, i, j
 
-  call test_fixture_init(fx, "ks_vertex_opt_ref", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
-                                                   'VERTEX_SHEAR = True'])
+  call test_fixture_init(fx, "ks_vertex_opt_ref", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
+                                                   'VERTEX_SHEAR = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   nz = fx%GV%ke
   allocate(hk(nz), uk(nz), vk(nz), Tk(nz), Sk(nz))
@@ -1165,8 +1165,8 @@ subroutine test_vertex_options(error)
   enddo ; enddo
   deallocate(CS) ; call test_fixture_end(fx)
 
-  call test_fixture_init(fx, "ks_vertex_opt_noelim", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
-                                                      'VERTEX_SHEAR = True', 'KAPPA_SHEAR_ELIM_MASSLESS = False'])
+  call test_fixture_init(fx, "ks_vertex_opt_noelim", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
+                                                      'VERTEX_SHEAR = True', 'KAPPA_SHEAR_ELIM_MASSLESS = False']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   call run_vertex_driver(fx, CS, tv, hk, uk, vk, Tk, Sk, k_alt, tke_alt, kv_alt)
   do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
@@ -1175,9 +1175,9 @@ subroutine test_vertex_options(error)
   enddo ; enddo
   deallocate(CS) ; call test_fixture_end(fx)
 
-  call test_fixture_init(fx, "ks_vertex_opt_alt", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
+  call test_fixture_init(fx, "ks_vertex_opt_alt", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
                                                    'VERTEX_SHEAR = True', 'VERTEX_SHEAR_OBC_BUG = False', &
-                                                   'KAPPA_SHEAR_VERTEX_PSURF_BUG = True', 'DEBUG_KAPPA_SHEAR = True'])
+                                                   'KAPPA_SHEAR_VERTEX_PSURF_BUG = True', 'DEBUG_KAPPA_SHEAR = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   call check(error, CS%vertex_shear_OBC_bug, .false., more="the extra masking is on")
   call run_vertex_driver(fx, CS, tv, hk, uk, vk, Tk, Sk, k_alt, tke_alt, kv_alt, psurf=1.0e5*fx%US%Pa_to_RL2_T2)
@@ -1209,8 +1209,8 @@ subroutine test_no_temperature(error)
   integer :: nz, n, i, j, I0, J0, mrg
   logical :: keep(5)
 
-  call test_fixture_init(fx, "ks_no_temperature", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
-                                                   'VERTEX_SHEAR = True'])
+  call test_fixture_init(fx, "ks_no_temperature", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
+                                                   'VERTEX_SHEAR = True']))
   nullify(CS)
   call check(error, kappa_shear_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS), .true., more="init")
   call EOS_init(fx%PF, EOS, fx%US)

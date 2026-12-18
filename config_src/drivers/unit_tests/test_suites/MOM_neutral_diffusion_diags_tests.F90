@@ -70,8 +70,8 @@ subroutine run_diags(error, vstruct)
   integer :: kb ! The layer of the anomaly
 
   kb = 2
-  call case_init(nc, "ndiff_diags", 1, [character(len=60) :: merge('KHTR_USE_EBT_STRUCT = True ', &
-                 'KHTR_USE_EBT_STRUCT = False', vstruct)], ok)
+  call case_init(nc, "ndiff_diags", 1, ([character(len=60) :: merge('KHTR_USE_EBT_STRUCT = True ', &
+                 'KHTR_USE_EBT_STRUCT = False', vstruct)]), ok)
   call check(error, allocated(nc%CS%Coef_h), vstruct, more="the diffusivity has the vertical structure that is asked")
   call check(error, ok, .true., more="neutral diffusion is used")
   nc%Reg%Tr(1)%registry_diags = .true.

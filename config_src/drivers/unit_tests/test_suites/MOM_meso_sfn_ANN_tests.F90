@@ -121,8 +121,8 @@ subroutine setup(fx, st, name, n, tilt, eos, lines)
 
   call remove_file(ann_file)
   call write_ann(n)
-  call test_fixture_init(fx, name, [ character(len=80) :: 'MESO_SFN_ANN_FILE = "'//ann_file//'"', &
-                         'MESO_SFN_ANN_WINDOW = '//to_string(n), lines ])
+  call test_fixture_init(fx, name, ([ character(len=80) :: 'MESO_SFN_ANN_FILE = "'//ann_file//'"', &
+                         'MESO_SFN_ANN_WINDOW = '//to_string(n), lines ]))
   if (eos) then
     allocate(st%EOS)
     call EOS_init(fx%PF, st%EOS, fx%US)
@@ -290,8 +290,8 @@ subroutine test_clamp(error)
   integer :: m
 
   do m=1,3
-    call setup(fx, st, "meso_clamp", 1, .true., .false., [ character(len=80) :: &
-               'MESO_SFN_ANN_COEFF = '//trim(coeff_str(coeffs(m))) ])
+    call setup(fx, st, "meso_clamp", 1, .true., .false., ([ character(len=80) :: &
+               'MESO_SFN_ANN_COEFF = '//trim(coeff_str(coeffs(m))) ]))
     call run(fx, st)
     want = expected_sfn_u(fx, 1, coeffs(m), 15.0)
     call interior_error(fx, st, 3, want, err_u, err_other)
@@ -319,8 +319,8 @@ subroutine test_floors(error)
   integer :: m
 
   do m=1,2
-    call setup(fx, st, "meso_floors", 1, .true., .false., [ character(len=80) :: &
-               merge('MESO_SFN_MIN_DIST_BOUNDARY = 250.0', 'MESO_SFN_MAG_GRAD_FLOOR = 1.0     ', m == 1) ])
+    call setup(fx, st, "meso_floors", 1, .true., .false., ([ character(len=80) :: &
+               merge('MESO_SFN_MIN_DIST_BOUNDARY = 250.0', 'MESO_SFN_MAG_GRAD_FLOOR = 1.0     ', m == 1) ]))
     call run(fx, st)
     call check_real(error, maxval(abs(st%sfn_u)) + maxval(abs(st%sfn_v)), 0.0, thr=0.0, &
                     more=merge("interfaces near the surface have none", &
@@ -338,8 +338,8 @@ subroutine test_answer_date(error)
   integer :: m
 
   do m=1,2
-    call setup(fx, st, "meso_date", 3, .true., .false., [ character(len=80) :: &
-               'MESO_SFN_ANN_ANSWER_DATE = '//merge('20260831', '20261231', m == 1) ])
+    call setup(fx, st, "meso_date", 3, .true., .false., ([ character(len=80) :: &
+               'MESO_SFN_ANN_ANSWER_DATE = '//merge('20260831', '20261231', m == 1) ]))
     call run(fx, st)
     if (m == 1) then
       ref_u = st%sfn_u ; ref_v = st%sfn_v
@@ -361,9 +361,9 @@ subroutine test_eos(error)
   integer :: m, i, j, k
 
   do m=1,3
-    call setup(fx, st, "meso_eos", 1, .true., .true., [ character(len=80) :: 'EQN_OF_STATE = "LINEAR"', &
+    call setup(fx, st, "meso_eos", 1, .true., .true., ([ character(len=80) :: 'EQN_OF_STATE = "LINEAR"', &
                'DRHO_DT = -0.2', 'DRHO_DS = 0.8', 'RHO_T0_S0 = 1030.0', 'T_REF = 10.0', 'S_REF = 35.0', &
-               'MESO_SFN_ANN_COEFF = '//merge('1.0', '2.0', m /= 2) ])
+               'MESO_SFN_ANN_COEFF = '//merge('1.0', '2.0', m /= 2) ]))
     if (m == 3) then
       ! Reverse the salinity gradient
       do k=1,fx%GV%ke ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied

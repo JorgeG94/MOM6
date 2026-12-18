@@ -340,7 +340,7 @@ subroutine test_irregular(error)
   integer :: nkml_s, nkmb_s ! The saved numbers of layers
   integer :: i
 
-  call test_fixture_init(fx, "reg_irregular", [character(len=60) :: base_lines, 'DEBUG = True'])
+  call test_fixture_init(fx, "reg_irregular", ([character(len=60) :: base_lines, 'DEBUG = True']))
   call set_bulk(fx, 2, 3, nkml_s, nkmb_s)
   call init_reg(fx, CS)
   call set_up_state(fx, st, 0.0)
@@ -373,7 +373,7 @@ subroutine test_detrain(error)
   integer :: nkml_s, nkmb_s ! The saved numbers of layers
   integer :: n ! A case index
 
-  call test_fixture_init(fx, "reg_detrain", [character(len=60) :: base_lines, 'DEBUG = True'])
+  call test_fixture_init(fx, "reg_detrain", ([character(len=60) :: base_lines, 'DEBUG = True']))
   call set_bulk(fx, 2, 3, nkml_s, nkmb_s)
   call init_reg(fx, CS)
   call set_up_state(fx, st, 0.0)
@@ -409,7 +409,7 @@ subroutine test_scenarios(error)
   integer :: n, m ! Scenario and density indices
   character(len=40) :: label ! A description of the case
 
-  call test_fixture_init(fx, "reg_scenarios", [character(len=60) :: base_lines, 'DEBUG = True'])
+  call test_fixture_init(fx, "reg_scenarios", ([character(len=60) :: base_lines, 'DEBUG = True']))
   call set_bulk(fx, 2, 3, nkml_s, nkmb_s)
   call init_reg(fx, CS)
   call set_up_state(fx, st, 0.0)
@@ -475,7 +475,7 @@ subroutine test_old_answers(error)
   real :: spread0, spread1 ! The spread of the thickness of the mixed and buffer layers before and after
   integer :: nkml_s, nkmb_s ! The saved numbers of layers
 
-  call test_fixture_init(fx, "reg_old", [character(len=60) :: base_lines, 'REGULARIZE_LAYERS_ANSWER_DATE = 20180101'])
+  call test_fixture_init(fx, "reg_old", ([character(len=60) :: base_lines, 'REGULARIZE_LAYERS_ANSWER_DATE = 20180101']))
   call set_bulk(fx, 2, 3, nkml_s, nkmb_s)
   call init_reg(fx, CS)
   call set_up_state(fx, st, 0.0)
@@ -503,7 +503,7 @@ subroutine test_two_layers(error)
   integer :: nkml_s, nkmb_s ! The saved numbers of layers
   integer :: n ! A case index
 
-  call test_fixture_init(fx, "reg_two", [character(len=60) :: base_lines, 'DEBUG = True'])
+  call test_fixture_init(fx, "reg_two", ([character(len=60) :: base_lines, 'DEBUG = True']))
   call set_bulk(fx, 2, 2, nkml_s, nkmb_s)
   call init_reg(fx, CS)
   call set_up_state(fx, st, 0.0)

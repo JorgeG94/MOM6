@@ -12,16 +12,19 @@
 !! The test fields are analytic functions of the global indices, so that the expected global checksums
 !! and statistics can be computed independently of the domain decomposition.
 !!
-!! The tests share a distributed domain, which is set up (along with FMS and MPI) by
-!! checksums_tests_init() and torn down by checksums_tests_end(), both of which must be
-!! called by the driver program, before and after the tests are run respectively.
+!! The tests share two distributed domains, one with symmetric memory and one without, which are set
+!! up (along with FMS and MPI) by checksums_tests_init() and torn down by checksums_tests_end(), both of
+!! which must be called by the driver program, before and after the tests are run respectively.
+!!
+!! A few checks assert the correct behavior of MOM_checksums where it is known to be wrong, so they fail
+!! until the code is fixed.  Each is in a test of its own, whose name cites the issue that describes it.
 module MOM_checksums_tests
 
 use MOM_array_transform, only : rotate_array, rotate_vector, rotate_array_pair
 use MOM_checksums, only : chksum0, zchksum, chksum, hchksum, Bchksum, uchksum, vchksum, qchksum
 use MOM_checksums, only : hchksum_pair, Bchksum_pair, uvchksum, is_NaN, field_checksum
 use MOM_checksums, only : MOM_checksums_init, chksum_error, chk_sum_msg
-use MOM_coms, only : PE_here, root_PE, num_PEs, sum_across_PEs
+use MOM_coms, only : PE_here, root_PE, num_PEs, sum_across_PEs, sync_PEs
 use MOM_domains, only : MOM_domain_type, create_MOM_domain, MOM_infra_init, MOM_infra_end
 use MOM_domains, only : MOM_define_layout
 use MOM_error_handler, only : MOM_set_verbosity, is_root_pe, WARNING
@@ -46,6 +49,9 @@ real, parameter :: stat_tol = 1.0e-12 !< Tolerance for the reported means [A].  
 
 type(MOM_domain_type), pointer :: Domain => NULL() !< Ocean model domain shared by the tests
 type(hor_index_type) :: HI !< A hor_index_type for array extents, shared by the tests
+type(MOM_domain_type), pointer :: Domain_ns => NULL() !< A domain without symmetric memory, with the same
+                                                      !! global size, halos and layout as Domain
+type(hor_index_type) :: HIn !< The hor_index_type of Domain_ns, for which IsdB = isd and JsdB = jsd
 logical :: made_input_nml = .false. !< True if checksums_tests_init created input.nml, which is then removed
 character(len=*), parameter :: param_name = "checksums_tests_input" !< The parameter file written by a test
 
@@ -90,30 +96,43 @@ subroutine collect_tests(tests)
     new_unittest("checksum module initialization and messages", test_init_and_messages), &
     new_unittest("pair checksums of rotated arrays", test_rotated_pairs), &
     new_unittest("u and v checksums of arrays rotated by odd turns", test_rotated_uv), &
-    new_unittest("2-d staggered halo shifts without corners", test_staggered_2d_nocorners) ]
+    new_unittest("2-d staggered halo shifts without corners", test_staggered_2d_nocorners), &
+    new_unittest("staggered checksums without symmetric memory", test_nonsymmetric), &
+    new_unittest("B-point 3-d corner shifts without symmetric (#26)", test_B_3d_corners_nonsym), &
+    new_unittest("B-point 2-d symmetric shifts without corners (#26)", test_B_2d_nocorners_sym) ]
 end subroutine collect_tests
 
 !> Initialize FMS and MPI and create the domain used by the tests.
 subroutine checksums_tests_init()
   integer :: io_unit ! i/o unit for creating input.nml (sigh)
   integer :: layout(2) ! PE count in i-, j- directions
+  integer :: n_made ! The number of PEs that created input.nml
 
   ! FMS requires the file "input.nml" to exist, but an empty input.nml is sufficient.  An existing file is
-  ! left alone, and is not removed at the end.
+  ! left alone, and is not removed at the end.  MPI is not running yet, so every PE does this, and several
+  ! PEs may find that the file is missing; status="replace" lets all of them write the same empty file.
   inquire(file="input.nml", exist=made_input_nml)
   made_input_nml = .not.made_input_nml
   if (made_input_nml) then
-    open(newunit=io_unit, file="input.nml", status="new", action="write")
+    open(newunit=io_unit, file="input.nml", status="replace", action="write")
     close(io_unit)
   endif
 
   call MOM_infra_init()
   call MOM_set_verbosity(2)
+  ! The root PE removes input.nml at the end if any PE created it.
+  n_made = 0 ; if (made_input_nml) n_made = 1
+  call sum_across_PEs(n_made)
+  made_input_nml = (n_made > 0)
 
-  ! Setup distributed domain with symmetric memory
+  ! Setup distributed domains with and without symmetric memory.  The memory macros are not used by these
+  ! tests, whose arrays are all declared with the bounds in HI or HIn, so the non-symmetric domain works
+  ! even though the unit tests are compiled with the dynamic_symmetric memory macros.
   call MOM_define_layout(n_global, num_PEs(), layout)
   call create_MOM_domain(Domain, n_global, (/2,2/), (/.false.,.false./), .false., layout, symmetric=.true.)
   call hor_index_init(Domain, HI)
+  call create_MOM_domain(Domain_ns, n_global, (/2,2/), (/.false.,.false./), .false., layout, symmetric=.false.)
+  call hor_index_init(Domain_ns, HIn)
 end subroutine checksums_tests_init
 
 !> Remove the "input.nml" file created to boot FMS and shut down the infrastructure.
@@ -131,8 +150,8 @@ end subroutine checksums_tests_end
 ! Helpers for the test fields and for reading back the output
 ! ------------------------------------------------------------------------------------------------
 
-!> The test field at global indices (i,j) in layer k.  Every value is a multiple of 1/8 (so sums are exact)
-!! and the values take a variety of signs and bit patterns.
+!> The test field at global indices (i,j) in layer k [A].  Every value is a multiple of 1/8 (so sums are
+!! exact) and the values take a variety of signs and bit patterns.
 real function fval(i, j, k)
   integer, intent(in) :: i !< Global i-index [nondim]
   integer, intent(in) :: j !< Global j-index [nondim]
@@ -148,7 +167,7 @@ integer function bits(x)
   bits = popcnt(transfer(abs(x), 1_int64))
 end function bits
 
-!> A quiet NaN, created without arithmetic.
+!> A quiet NaN, created without arithmetic [A].
 real function nan_value()
   nan_value = transfer(9221120237041090560_int64, 1.0)
 end function nan_value
@@ -169,7 +188,7 @@ subroutine expected(ilo, ihi, jlo, jhi, s, bc, mean, vmin, vmax, klo, khi)
   integer, optional, intent(in) :: klo !< First layer (default 0) [nondim]
   integer, optional, intent(in) :: khi !< Last layer (default 0) [nondim]
   integer :: i, j, k, k1, k2, n
-  real :: v, tot
+  real :: v, tot ! A value of the field and the sum of the values [A]
 
   k1 = 0 ; if (present(klo)) k1 = klo
   k2 = 0 ; if (present(khi)) k2 = khi
@@ -193,7 +212,7 @@ integer function ebc(ilo, ihi, jlo, jhi, s, klo, khi)
   real,    intent(in) :: s   !< Scale factor applied to the field [nondim]
   integer, optional, intent(in) :: klo !< First layer (default 0) [nondim]
   integer, optional, intent(in) :: khi !< Last layer (default 0) [nondim]
-  real :: mean, vmin, vmax
+  real :: mean, vmin, vmax ! The expected mean, minimum and maximum [A]
   call expected(ilo, ihi, jlo, jhi, s, ebc, mean, vmin, vmax, klo, khi)
 end function ebc
 
@@ -245,7 +264,7 @@ integer function get_int(lines, n, key)
   call sum_across_PEs(get_int)
 end function get_int
 
-!> Parse the real following the key in a line (root PE only) and broadcast it to all PEs.
+!> Parse the real following the key in a line (root PE only) and broadcast it to all PEs [A].
 real function get_real(lines, n, key)
   character(len=line_len), intent(in) :: lines(max_lines) !< The lines of output
   integer, intent(in) :: n !< The line to parse [nondim]
@@ -290,15 +309,18 @@ subroutine check_stats(error, lines, n, mean, vmin, vmax, label)
 end subroutine check_stats
 
 !> Fill a q-, u-, v- or h-point array over its whole data domain with the test field, using global indices.
-subroutine fill2(a, k, di, dj)
+subroutine fill2(a, k, di, dj, HIx)
   real, intent(out) :: a(:,:) !< The array to fill, with lower bounds given by di and dj [A]
   integer, intent(in) :: k !< The layer index passed to the test field [nondim]
   integer, intent(in) :: di !< Local i-index of the first column of a [nondim]
   integer, intent(in) :: dj !< Local j-index of the first row of a [nondim]
-  integer :: i, j
+  type(hor_index_type), optional, intent(in) :: HIx !< The indices of the domain of a, by default HI
+  integer :: i, j, ioff, joff
 
+  ioff = HI%idg_offset ; joff = HI%jdg_offset
+  if (present(HIx)) then ; ioff = HIx%idg_offset ; joff = HIx%jdg_offset ; endif
   do j=1,size(a,2) ; do i=1,size(a,1)
-    a(i,j) = fval(i-1+di+HI%idg_offset, j-1+dj+HI%jdg_offset, k)
+    a(i,j) = fval(i-1+di+ioff, j-1+dj+joff, k)
   enddo ; enddo
 end subroutine fill2
 
@@ -400,7 +422,7 @@ subroutine test_h_global(error)
   real :: a(HI%isd:HI%ied, HI%jsd:HI%jed) ! The test field [A]
   character(len=line_len) :: lines(max_lines)
   integer :: u, nl, bc
-  real :: mean, vmin, vmax
+  real :: mean, vmin, vmax ! The expected mean, minimum and maximum [A]
 
   call fill2(a, 0, HI%isd, HI%jsd)
   u = open_log()
@@ -439,7 +461,7 @@ subroutine test_h_interior_change(error)
   real :: a(HI%isd:HI%ied, HI%jsd:HI%jed) ! The test field [A]
   character(len=line_len) :: lines(max_lines)
   integer :: u, nl, bc, bc0, i, j, ig, jg
-  real :: mean, vmin, vmax, old
+  real :: mean, vmin, vmax, old ! The expected statistics and the value that is replaced [A]
 
   call expected(1, n_global(1), 1, n_global(2), 1.0, bc0, mean, vmin, vmax)
   ! Change every global point in turn: the checksum must change whenever the bit count of the point does.
@@ -499,12 +521,30 @@ subroutine test_h_haloshift(error)
   call read_log(u, lines, nl)
   call check(error, get_int(lines, 2, "ne="), ebc(3, ni+2, 3, nj+2, 1.0), more="haloshift=-1 uses the full halo")
 
-  ! With a halo shift, a change in the halo is seen by the shifted checksum but not by the unshifted one
-  a(HI%isc-1, HI%jsc) = 555.0
+  ! With a halo shift, a change in the halo is seen by the shifted checksum but not by the unshifted one.
+  ! The point changed is the western halo point of the first row on the PE at the south-west corner of the
+  ! global domain, which is global point (0,1): it is in the domain shifted to the south-west (global i 0 to
+  ! ni-1, j 0 to nj-1) and to the west (i 0 to ni-1, j 1 to nj), but not in the domain shifted to the
+  ! north-west (j 2 to nj+1).  It is changed on that PE only, as on other PEs the same local point is in the
+  ! interior of a neighbor's domain.
+  if ((HI%isc + HI%idg_offset == 1) .and. (HI%jsc + HI%jdg_offset == 1)) a(HI%isc-1, HI%jsc) = 555.0
   u = open_log()
   call hchksum(a, "h", HI, logunit=u, haloshift=1)
   call read_log(u, lines2, nl)
   call check(error, get_int(lines2, 2, "c="), bc0, more="unshifted checksum after changing a halo point")
+  call check(error, get_int(lines2, 2, "sw="), ebc(0, ni-1, 0, nj-1, 1.0) - bits(fval(0, 1, 0)) + bits(555.0), &
+             more="SW shifted checksum sees the changed halo point")
+  call check(error, get_int(lines2, 2, "nw="), ebc(0, ni-1, 2, nj+1, 1.0), &
+             more="NW shifted checksum does not include the changed halo point")
+  call check(error, get_int(lines2, 2, "se="), ebc(2, ni+1, 0, nj-1, 1.0), &
+             more="SE shifted checksum does not include the changed halo point")
+  u = open_log()
+  call hchksum(a, "h", HI, logunit=u, haloshift=1, omit_corners=.true.)
+  call read_log(u, lines2, nl)
+  call check(error, get_int(lines2, 2, "W="), ebc(0, ni-1, 1, nj, 1.0) - bits(fval(0, 1, 0)) + bits(555.0), &
+             more="W shifted checksum sees the changed halo point")
+  call check(error, get_int(lines2, 2, "S="), ebc(1, ni, 0, nj-1, 1.0), &
+             more="S shifted checksum does not include the changed halo point")
 end subroutine test_h_haloshift
 
 !> A permutation of the values (here a rotation by 180 degrees of the global array) leaves the bitcount,
@@ -535,7 +575,7 @@ subroutine test_h_scale(error)
   real :: a(HI%isd:HI%ied, HI%jsd:HI%jed) ! The test field [A]
   character(len=line_len) :: lines(max_lines), lines2(max_lines)
   integer :: u, nl, bc
-  real :: mean, vmin, vmax
+  real :: mean, vmin, vmax ! The expected mean, minimum and maximum [A]
   real, parameter :: s = 3.0 ! A scale factor, for which scaling of multiples of 1/8 is exact [nondim]
 
   call fill2(a, 0, HI%isd, HI%jsd)
@@ -570,7 +610,7 @@ subroutine test_h_3d(error)
   real :: a2(HI%isd:HI%ied, HI%jsd:HI%jed) ! A single layer of the test field [A]
   character(len=line_len) :: lines(max_lines), lines2(max_lines)
   integer :: u, nl, k, bc
-  real :: mean, vmin, vmax
+  real :: mean, vmin, vmax ! The expected mean, minimum and maximum [A]
 
   do k=1,nk
     call fill2(a(:,:,k), k, HI%isd, HI%jsd)
@@ -609,7 +649,7 @@ subroutine test_B_symmetric(error)
   real :: a(HI%IsdB:HI%IedB, HI%JsdB:HI%JedB) ! The test field at q-points [A]
   character(len=line_len) :: lines(max_lines), lines0(max_lines)
   integer :: u, nl, ni, nj, bc
-  real :: mean, vmin, vmax, vmin1, vmax1, m1
+  real :: mean, vmin, vmax, vmin1, vmax1, m1 ! Expected statistics, also over the symmetric domain [A]
 
   ni = n_global(1) ; nj = n_global(2)
   call fill2(a, 0, HI%IsdB, HI%JsdB)
@@ -650,19 +690,25 @@ subroutine test_B_symmetric(error)
 end subroutine test_B_symmetric
 
 !> Set the value at a global index of a staggered array, on the PE that holds it.
-subroutine set_global(a, ig, jg, v, ilb, jlb)
+subroutine set_global(a, ig, jg, v, ilb, jlb, HIx)
   real, intent(inout) :: a(:,:) !< The array to modify [A]
   integer, intent(in) :: ig !< Global i-index [nondim]
   integer, intent(in) :: jg !< Global j-index [nondim]
   real, intent(in) :: v !< The new value [A]
   integer, intent(in) :: ilb !< Local i-index of the first column of a [nondim]
   integer, intent(in) :: jlb !< Local j-index of the first row of a [nondim]
-  integer :: i, j
+  type(hor_index_type), optional, intent(in) :: HIx !< The indices of the domain of a, by default HI
+  integer :: i, j, is, ie, js, je
 
+  is = HI%isc ; ie = HI%iec ; js = HI%jsc ; je = HI%jec
+  i = ig - HI%idg_offset ; j = jg - HI%jdg_offset
+  if (present(HIx)) then
+    is = HIx%isc ; ie = HIx%iec ; js = HIx%jsc ; je = HIx%jec
+    i = ig - HIx%idg_offset ; j = jg - HIx%jdg_offset
+  endif
   ! Set the point on every PE for which it is in the symmetric computational domain.  A vertex shared by
   ! two PEs is set on both, which is consistent.
-  i = ig - HI%idg_offset ; j = jg - HI%jdg_offset
-  if ((i >= HI%isc-1) .and. (i <= HI%iec) .and. (j >= HI%jsc-1) .and. (j <= HI%jec)) a(i-ilb+1, j-jlb+1) = v
+  if ((i >= is-1) .and. (i <= ie) .and. (j >= js-1) .and. (j <= je)) a(i-ilb+1, j-jlb+1) = v
 end subroutine set_global
 
 !> U-point arrays.
@@ -671,7 +717,7 @@ subroutine test_u_symmetric(error)
   real :: a(HI%IsdB:HI%IedB, HI%jsd:HI%jed) ! The test field at u-points [A]
   character(len=line_len) :: lines(max_lines)
   integer :: u, nl, ni, nj, bc
-  real :: mean, vmin, vmax
+  real :: mean, vmin, vmax ! The expected mean, minimum and maximum [A]
 
   ni = n_global(1) ; nj = n_global(2)
   call fill2(a, 0, HI%IsdB, HI%jsd)
@@ -700,7 +746,7 @@ subroutine test_v_symmetric(error)
   real :: a(HI%isd:HI%ied, HI%JsdB:HI%JedB) ! The test field at v-points [A]
   character(len=line_len) :: lines(max_lines)
   integer :: u, nl, ni, nj, bc
-  real :: mean, vmin, vmax
+  real :: mean, vmin, vmax ! The expected mean, minimum and maximum [A]
 
   ni = n_global(1) ; nj = n_global(2)
   call fill2(a, 0, HI%isd, HI%JsdB)
@@ -858,7 +904,7 @@ subroutine test_legacy_chksum(error)
   real :: a2(3,2), a3(3,2,2), a1(3) ! Local arrays of ones, a 3 element column [A]
   character(len=line_len) :: lines(max_lines)
   integer :: u, nl, npe
-  real :: tot
+  real :: tot ! A sum or bitcount read from the output [A]
 
   npe = num_PEs()
   a2(:,:) = 1.0 ; a3(:,:,:) = 1.0
@@ -906,25 +952,59 @@ subroutine test_legacy_chksum(error)
   call check_real(error, tot, 5.0*real(npe), more="chksum1d with start_i=2, end_i=3", thr=1.0e-12)
 end subroutine test_legacy_chksum
 
-!> chksum1d reports when the arrays differ across PEs.
+!> chksum1d reports when the arrays differ across PEs.  The root PE has 1.0 (10 bits set) and the others have
+!! 2.0 (1 bit set), so with n PEs the bitcounts summed over the PEs are 10 + (n-1), while n times the root
+!! bitcount is 10*n, and each of the other PEs has a sum that differs from the root sum by 1.
 subroutine test_chksum1d_compare(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   real :: a1(1) ! A single element that differs between PEs [A]
+  real :: vals(3) ! The sums of a PE and of the root PE and their difference as reported [A]
+  real :: tot ! The sum reported on the last line [A]
   character(len=line_len) :: lines(max_lines)
-  integer :: u, nl, bad, nexpect
+  character(len=64) :: key ! The text that precedes the numbers on a line
+  integer :: u, nl, bad, nexpect, npe, m, p, ios
+  integer :: bcs(2) ! The reported bitcounts, summed over PEs and n times that of the root PE [nondim]
 
+  npe = num_PEs()
   a1(1) = 1.0 ; if (.not.is_root_pe()) a1(1) = 2.0
   u = open_log() ; call chksum(a1, "pe", logunit=u) ; call read_log(u, lines, nl)
   ! With n PEs the root writes one line for the bitcounts, one for each of the n-1 differing sums, and the result.
   nexpect = 1
-  if (num_PEs() > 1) nexpect = 2 + (num_PEs() - 1)
+  if (npe > 1) nexpect = 2 + (npe - 1)
   call check(error, total_lines(nl), nexpect, more="number of lines written by chksum1d when PEs differ")
   bad = 0
-  if (is_root_pe() .and. (num_PEs() > 1)) then
-    if (index(lines(1), "bitcounts do not match across PEs") == 0) bad = 1
+  if (is_root_pe() .and. (npe > 1)) then
+    key = "bitcounts do not match across PEs:"
+    p = index(lines(1), trim(key))
+    if (p == 0) then
+      bad = bad + 1
+    else
+      bcs(:) = -1
+      read(lines(1)(p+len_trim(key):), *, iostat=ios) bcs
+      if ((ios /= 0) .or. (bcs(1) /= 10 + (npe - 1)) .or. (bcs(2) /= 10 * npe)) bad = bad + 1
+    endif
+    ! Each non-root PE (numbered from 1 for the root) has its own line, with its sum, the root sum and the difference.
+    do m=2,npe
+      write(key, '(" PE ",i0," sum mismatches root_PE:")') m
+      p = index(lines(m), trim(key))
+      if (p == 0) then
+        bad = bad + 1
+      else
+        vals(:) = -1.0
+        read(lines(m)(p+len_trim(key):), *, iostat=ios) vals
+        if ((ios /= 0) .or. (vals(1) /= 2.0) .or. (vals(2) /= 1.0) .or. (vals(3) /= 1.0)) bad = bad + 1
+      endif
+    enddo
   endif
   call sum_across_PEs(bad)
-  call check(error, bad, 0, more="first line reports the bitcount mismatch")
+  call check(error, bad, 0, more="chksum1d reports the bitcount mismatch and each PE whose sum differs")
+  ! The last line has the sum and bitcount of the root PE.
+  tot = 0.0 ; if (is_root_pe()) read(lines(nexpect)(52:76), '(es25.16)') tot
+  call sum_across_PEs(tot)
+  call check_real(error, tot, 1.0, more="chksum1d reports the root sum when PEs differ", thr=0.0)
+  tot = 0.0 ; if (is_root_pe()) read(lines(nexpect)(78:89), '(f12.0)') tot
+  call sum_across_PEs(tot)
+  call check_real(error, tot, 10.0, more="chksum1d reports the root bitcount when PEs differ", thr=0.0)
 end subroutine test_chksum1d_compare
 
 !> is_NaN detects NaNs in scalars and arrays, including on other PEs.
@@ -951,6 +1031,15 @@ subroutine test_is_NaN(error)
   call check(error, is_NaN(x2), .true., more="2-d array with NaN on the root PE")
   call check(error, is_NaN(x3), .true., more="3-d array with NaN on the root PE")
   call check(error, is_NaN(x1, skip_mpp=.true.), is_root_pe(), more="skip_mpp only checks the local PE")
+
+  ! A NaN on the last PE only (the root PE if there is only one) is also found on every PE
+  x1(:) = 1.0 ; x2(:,:) = 1.0 ; x3(:,:,:) = 1.0
+  if (PE_here() == root_PE() + num_PEs() - 1) then ; x1(5) = nanv ; x2(3,4) = nanv ; x3(1,1,1) = nanv ; endif
+  call check(error, is_NaN(x1), .true., more="1-d array with NaN on the last PE")
+  call check(error, is_NaN(x2), .true., more="2-d array with NaN on the last PE")
+  call check(error, is_NaN(x3), .true., more="3-d array with NaN on the last PE")
+  call check(error, is_NaN(x1, skip_mpp=.true.), (PE_here() == root_PE() + num_PEs() - 1), &
+             more="skip_mpp only finds the NaN on the last PE")
 end subroutine test_is_NaN
 
 !> A NaN in a halo is not an error when only the computational domain is checksummed.
@@ -977,6 +1066,20 @@ function bit_pattern_sum(x) result(sm)
   do n=1,size(x) ; sm = sm + transfer(x(n), 0_int64) ; enddo
 end function bit_pattern_sum
 
+!> The field checksum of an array that is the same on every PE, which is the bit pattern sum of the array
+!! summed over all of the PEs (as FMS mpp_chksum sums the local checksums over the PE list), with
+!! wrap-around on overflow.
+function all_PE_sum(x) result(sm)
+  real, intent(in) :: x(:) !< The values to sum the bit patterns of [A]
+  integer(kind=int64) :: sm !< The sum over the PEs of the sum of the bit patterns
+  integer(kind=int64) :: local ! The sum of the bit patterns on one PE
+  integer :: n
+
+  local = bit_pattern_sum(x)
+  sm = 0_int64
+  do n=1,num_PEs() ; sm = sm + local ; enddo
+end function all_PE_sum
+
 !> The field checksum used to verify files: deterministic, sensitive to values, unscaling and rotation.
 subroutine test_field_checksum(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
@@ -992,9 +1095,12 @@ subroutine test_field_checksum(error)
   a3(:,:,1) = a ; a3(:,:,2) = 2.0 * a
   a1 = (/ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0 /)
 
+  ! The field checksum is summed over the PEs, and a here is the same on every PE.
   ck = field_checksum(a)
-  call check(error, ck == bit_pattern_sum(reshape(a, [size(a)])), .true., &
-             more="field checksum is the sum of the integer bit patterns of the values")
+  call check(error, ck == all_PE_sum(reshape(a, [size(a)])), .true., &
+             more="field checksum is the sum over PEs of the integer bit patterns of the values")
+  call check(error, field_checksum(a, pelist=[PE_here()]) == bit_pattern_sum(reshape(a, [size(a)])), .true., &
+             more="field checksum over a list of this PE alone is the sum of the local bit patterns")
 
   b = a ; b(2,3) = b(2,3) + 1.0
   call check(error, field_checksum(b) /= ck, .true., more="changing one value changes the field checksum")
@@ -1013,11 +1119,15 @@ subroutine test_field_checksum(error)
   deallocate(r)
 
   ! Dimensions: 3-d, 1-d and 0-d forms agree with themselves
-  call check(error, field_checksum(a3) == bit_pattern_sum(reshape(a3, [size(a3)])), .true., &
-             more="3-d field checksum is the sum of the integer bit patterns of the values")
+  call check(error, field_checksum(a3) == all_PE_sum(reshape(a3, [size(a3)])), .true., &
+             more="3-d field checksum is the sum over PEs of the integer bit patterns of the values")
   call check(error, field_checksum(a1) /= field_checksum(a1 + 1.0), .true., more="1-d checksum depends on the values")
-  call check(error, field_checksum(a1(3)) == bit_pattern_sum([a1(3)]), .true., &
-             more="0-d field checksum is the integer bit pattern of the value")
+  call check(error, field_checksum(a1) == all_PE_sum(a1), .true., &
+             more="1-d field checksum is the sum over PEs of the integer bit patterns of the values")
+  call check(error, field_checksum(a1(3)) == all_PE_sum([a1(3)]), .true., &
+             more="0-d field checksum is the sum over PEs of the integer bit pattern of the value")
+  call check(error, field_checksum(a1(3), pelist=[PE_here()]) == transfer(a1(3), 0_int64), .true., &
+             more="0-d field checksum on this PE alone is the integer bit pattern of the value")
   s = 0.0
   call check(error, field_checksum(s) /= ck, .true., more="zero array has a different checksum")
 end subroutine test_field_checksum
@@ -1035,13 +1145,14 @@ integer function sbc(si, sj, s)
 end function sbc
 
 !> Fill a 3-d q-, u-, v- or h-point array over its whole data domain with the test field in layers 1 to nk.
-subroutine fill3(a, di, dj)
+subroutine fill3(a, di, dj, HIx)
   real, intent(out) :: a(:,:,:) !< The array to fill, with lower bounds given by di and dj [A]
   integer, intent(in) :: di !< Local i-index of the first column of a [nondim]
   integer, intent(in) :: dj !< Local j-index of the first row of a [nondim]
+  type(hor_index_type), optional, intent(in) :: HIx !< The indices of the domain of a, by default HI
   integer :: k
 
-  do k=1,size(a,3) ; call fill2(a(:,:,k), k, di, dj) ; enddo
+  do k=1,size(a,3) ; call fill2(a(:,:,k), k, di, dj, HIx) ; enddo
 end subroutine fill3
 
 !> Check the unshifted bitcount, the bitcount in the one-point-shifted domain that the symmetric option
@@ -1064,7 +1175,7 @@ subroutine check_staggered_3d(error, kind, a, di, dj, ig, jg, shifted_key, si, s
   integer, intent(in) :: sj !< The j-shift of that bitcount [nondim]
   character(len=line_len) :: lines(max_lines), lines0(max_lines)
   integer :: u, nl, bc
-  real :: mean, vmin, vmax, mean1, vmin1, vmax1
+  real :: mean, vmin, vmax, mean1, vmin1, vmax1 ! Expected statistics, also over the symmetric domain [A]
 
   call fill3(a, di, dj)
   call set_global(a(:,:,2), ig, jg, 1000.0, di, dj)
@@ -1160,9 +1271,8 @@ subroutine test_staggered_3d_shifts(error)
     u = open_log() ; call Bchksum(q, "B3", HI, logunit=u, haloshift=h, symmetric=sym) ; call read_log(u, lines, nl)
     call check(error, get_int(lines, 2, "c="), sbc(0, 0), more="B 3-d unshifted")
     call check(error, get_int(lines, 2, "ne="), sbc(h, h), more="B 3-d ne, corners")
-    ! The shifts to the south and west of the 3-d B-point routine are one point larger than those of the 2-d
-    ! routine even without the symmetric option, so only the symmetric case is checked against the layout of
-    ! the 2-d routine.
+    ! Without the symmetric option the 3-d B-point routine wrongly shifts sw, se and nw one point further to
+    ! the south and west, as with it (#26).  The correct shifts are checked in test_B_3d_corners_nonsym.
     if (sym) then
       call check(error, get_int(lines, 2, "sw="), sbc(-h-1, -h-1), more="B 3-d sw, corners")
       call check(error, get_int(lines, 2, "se="), sbc(h, -h-1), more="B 3-d se, corners")
@@ -1228,7 +1338,7 @@ subroutine test_staggered_3d_scale(error)
   real :: av(HI%isd:HI%ied, HI%JsdB:HI%JedB, nk) ! The test field at v-points [A]
   character(len=line_len) :: lines(max_lines), lines2(max_lines), lines3(max_lines)
   integer :: u, nl, bc, kind
-  real :: mean, vmin, vmax
+  real :: mean, vmin, vmax ! The expected mean, minimum and maximum [A]
   real, parameter :: s = 3.0 ! A scale factor, for which scaling multiples of 1/8 is exact [nondim]
 
   call fill3(q, HI%IsdB, HI%JsdB) ; call fill3(au, HI%IsdB, HI%jsd) ; call fill3(av, HI%isd, HI%JsdB)
@@ -1400,8 +1510,10 @@ subroutine test_field_checksum_4d(error)
   enddo ; enddo ; enddo ; enddo
 
   ck = field_checksum(a)
-  call check(error, ck == bit_pattern_sum(reshape(a, [size(a)])), .true., &
-             more="4-d field checksum is the sum of the integer bit patterns of the values")
+  call check(error, ck == all_PE_sum(reshape(a, [size(a)])), .true., &
+             more="4-d field checksum is the sum over PEs of the integer bit patterns of the values")
+  call check(error, field_checksum(a, pelist=[PE_here()]) == bit_pattern_sum(reshape(a, [size(a)])), .true., &
+             more="4-d field checksum over this PE alone is the sum of the local bit patterns")
   b = a ; b(2,3,1,2) = b(2,3,1,2) + 1.0
   call check(error, field_checksum(b) /= ck, .true., more="changing one value changes the 4-d field checksum")
   c = 3.0 * a
@@ -1422,7 +1534,8 @@ end subroutine test_field_checksum_4d
 !> MOM_checksums_init only logs the module version, which is not observable when the model log unit is not
 !! open as in these tests, so it is a check that it runs and leaves the parameter file usable.  chksum_error
 !! passes a message on to the error handler (here at the non-fatal WARNING level), and the two-value message
-!! writes the bitcount of the array and of the south-west shifted array.
+!! writes the bitcount of the array and of the south-west shifted array.  Each form of chk_sum_msg writes its
+!! values in a single line, on the root PE only, even when it is called on every PE.
 subroutine test_init_and_messages(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(param_file_type) :: PF ! A parameter file
@@ -1430,11 +1543,15 @@ subroutine test_init_and_messages(error)
   integer :: u, nl, io
   real :: x ! A parameter read back from the file [nondim]
 
-  call remove_file(param_name)
-  open(newunit=io, file=param_name, status="replace", action="write")
-  write(io, '(a)') 'DOCUMENT_FILE = ""'
-  write(io, '(a)') 'CHKSUM_TEST_PARAM = 2.5'
-  close(io)
+  ! The root PE writes the file and the others wait for it, so that no PE removes or rewrites a file that
+  ! another is reading.
+  if (is_root_pe()) then
+    open(newunit=io, file=param_name, status="replace", action="write")
+    write(io, '(a)') 'DOCUMENT_FILE = ""'
+    write(io, '(a)') 'CHKSUM_TEST_PARAM = 2.5'
+    close(io)
+  endif
+  call sync_PEs()
   call open_param_file(param_name, PF)
   call MOM_checksums_init(PF)
   call get_param(PF, "MOM_checksums_tests", "CHKSUM_TEST_PARAM", x, units="nondim", default=0.0, do_not_log=.true.)
@@ -1451,6 +1568,29 @@ subroutine test_init_and_messages(error)
   call check(error, total_lines(nl), 1, more="one line is written in total")
   call check(error, get_int(lines, 1, "c="), 12345, more="bitcount of the array")
   call check(error, get_int(lines, 1, "s/w="), 678, more="bitcount of the shifted array")
+
+  ! The other forms of the message, called on every PE, also write one line on the root PE only
+  u = open_log()
+  call chk_sum_msg("x-point:", 4321, "msg1", u)
+  call read_log(u, lines, nl)
+  call check(error, total_lines(nl), 1, more="one-value message: one line is written in total")
+  call check(error, get_int(lines, 1, "c="), 4321, more="one-value message: bitcount of the array")
+
+  u = open_log()
+  call chk_sum_msg("x-point:", 11, 22, 33, 44, 55, "msg5", u)
+  call read_log(u, lines, nl)
+  call check(error, total_lines(nl), 1, more="five-value message: one line is written in total")
+  call check(error, get_int(lines, 1, "c="), 11, more="five-value message: c")
+  call check(error, get_int(lines, 1, "sw="), 22, more="five-value message: sw")
+  call check(error, get_int(lines, 1, "se="), 33, more="five-value message: se")
+  call check(error, get_int(lines, 1, "nw="), 44, more="five-value message: nw")
+  call check(error, get_int(lines, 1, "ne="), 55, more="five-value message: ne")
+
+  u = open_log()
+  call chk_sum_msg("x-point:", 1.5, -2.25, 3.0, "msg3", u)
+  call read_log(u, lines, nl)
+  call check(error, total_lines(nl), 1, more="statistics message: one line is written in total")
+  call check_stats(error, lines, 1, 1.5, -2.25, 3.0, "statistics message")
 end subroutine test_init_and_messages
 
 !> The pair checksums of arrays that are rotated by quarter turns (with HI%turns set), as vectors or as scalar
@@ -1665,8 +1805,8 @@ subroutine test_staggered_2d_nocorners(error)
     call check(error, get_int(lines, 2, "c="), bc2(0, 0), more="B 2-d unshifted, no corners")
     call check(error, get_int(lines, 2, "N="), bc2(0, h), more="B 2-d N, no corners")
     call check(error, get_int(lines, 2, "E="), bc2(h, 0), more="B 2-d E, no corners")
-    ! The 2-d routine does not add the point of the symmetric domain to the south and west in this case, so these
-    ! are only checked without the symmetric option.
+    ! The 2-d routine wrongly ignores the symmetric option for S and W without corners (#26), so the
+    ! symmetric case is checked separately in test_B_2d_nocorners_sym.
     if (.not.sym) then
       call check(error, get_int(lines, 2, "S="), bc2(0, -h), more="B 2-d S, no corners")
       call check(error, get_int(lines, 2, "W="), bc2(-h, 0), more="B 2-d W, no corners")
@@ -1701,5 +1841,163 @@ subroutine test_staggered_2d_nocorners(error)
   call check(error, same_lines(lines, lines2, 2), more="2-d v-point checksum of an array rotated by a half turn")
   deallocate(ur, vr)
 end subroutine test_staggered_2d_nocorners
+
+!> The checksums of staggered arrays on a domain without symmetric memory, for which the q-, u- and v-point
+!! arrays have the same extents as the h-point arrays.  Without the symmetric option, every shifted domain is
+!! the h-point domain moved by the halo shift in each direction, for B-, u- and v-points, in 2-d and 3-d.  The
+!! corner shifts of the 3-d B-point routine are checked in test_B_3d_corners_nonsym, because they are wrong.
+subroutine test_nonsymmetric(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  real :: q(HIn%IsdB:HIn%IedB, HIn%JsdB:HIn%JedB) ! The test field at q-points [A]
+  real :: au(HIn%IsdB:HIn%IedB, HIn%jsd:HIn%jed) ! The test field at u-points [A]
+  real :: av(HIn%isd:HIn%ied, HIn%JsdB:HIn%JedB) ! The test field at v-points [A]
+  real :: q3(HIn%IsdB:HIn%IedB, HIn%JsdB:HIn%JedB, nk) ! The 3-d test field at q-points [A]
+  real :: au3(HIn%IsdB:HIn%IedB, HIn%jsd:HIn%jed, nk) ! The 3-d test field at u-points [A]
+  real :: av3(HIn%isd:HIn%ied, HIn%JsdB:HIn%JedB, nk) ! The 3-d test field at v-points [A]
+  character(len=line_len) :: lines(max_lines)
+  character(len=5), parameter :: lbl2(3) = [character(len=5) :: "B 2-d", "u 2-d", "v 2-d"] ! Message labels
+  character(len=5), parameter :: lbl3(3) = [character(len=5) :: "B 3-d", "u 3-d", "v 3-d"] ! Message labels
+  character(len=5) :: lbl ! The label for the failure messages
+  integer :: u, nl, h, kind, bc
+  real :: mean, vmin, vmax ! The expected mean, minimum and maximum [A]
+
+  call check(error, HIn%symmetric, .false., more="the second domain does not use symmetric memory")
+  call check(error, (HIn%IsdB == HIn%isd) .and. (HIn%JsdB == HIn%jsd) .and. (HIn%IscB == HIn%isc), .true., &
+             more="without symmetric memory the staggered arrays start at the h-point indices")
+
+  call fill2(q, 0, HIn%IsdB, HIn%JsdB, HIn) ; call fill2(au, 0, HIn%IsdB, HIn%jsd, HIn)
+  call fill2(av, 0, HIn%isd, HIn%JsdB, HIn)
+  call fill3(q3, HIn%IsdB, HIn%JsdB, HIn) ; call fill3(au3, HIn%IsdB, HIn%jsd, HIn)
+  call fill3(av3, HIn%isd, HIn%JsdB, HIn)
+
+  ! Without a halo shift there is a single checksum, and the statistics are over the h-point domain.
+  call expected(1, n_global(1), 1, n_global(2), 1.0, bc, mean, vmin, vmax)
+  do kind=1,3
+    lbl = lbl2(kind)
+    u = open_log()
+    if (kind == 1) call Bchksum(q, "n", HIn, logunit=u)
+    if (kind == 2) call uchksum(au, "n", HIn, logunit=u)
+    if (kind == 3) call vchksum(av, "n", HIn, logunit=u)
+    call read_log(u, lines, nl)
+    call check(error, total_lines(nl), 2, more=trim(lbl)//" nonsymmetric: two lines in total")
+    call check(error, get_int(lines, 2, "c="), bc, more=trim(lbl)//" nonsymmetric: unshifted bitcount")
+    call check_stats(error, lines, 1, mean, vmin, vmax, trim(lbl)//" nonsymmetric statistics")
+  enddo
+
+  do h=1,2
+    ! 2-d B, u and v points, with corners and without
+    do kind=1,3
+      lbl = lbl2(kind)
+      u = open_log()
+      if (kind == 1) call Bchksum(q, "n", HIn, logunit=u, haloshift=h)
+      if (kind == 2) call uchksum(au, "n", HIn, logunit=u, haloshift=h)
+      if (kind == 3) call vchksum(av, "n", HIn, logunit=u, haloshift=h)
+      call read_log(u, lines, nl)
+      call check(error, get_int(lines, 2, "c="), bc2(0, 0), more=trim(lbl)//" nonsymmetric c")
+      call check(error, get_int(lines, 2, "sw="), bc2(-h, -h), more=trim(lbl)//" nonsymmetric sw")
+      call check(error, get_int(lines, 2, "se="), bc2(h, -h), more=trim(lbl)//" nonsymmetric se")
+      call check(error, get_int(lines, 2, "nw="), bc2(-h, h), more=trim(lbl)//" nonsymmetric nw")
+      call check(error, get_int(lines, 2, "ne="), bc2(h, h), more=trim(lbl)//" nonsymmetric ne")
+      u = open_log()
+      if (kind == 1) call Bchksum(q, "n", HIn, logunit=u, haloshift=h, omit_corners=.true.)
+      if (kind == 2) call uchksum(au, "n", HIn, logunit=u, haloshift=h, omit_corners=.true.)
+      if (kind == 3) call vchksum(av, "n", HIn, logunit=u, haloshift=h, omit_corners=.true.)
+      call read_log(u, lines, nl)
+      call check(error, get_int(lines, 2, "N="), bc2(0, h), more=trim(lbl)//" nonsymmetric N")
+      call check(error, get_int(lines, 2, "S="), bc2(0, -h), more=trim(lbl)//" nonsymmetric S")
+      call check(error, get_int(lines, 2, "E="), bc2(h, 0), more=trim(lbl)//" nonsymmetric E")
+      call check(error, get_int(lines, 2, "W="), bc2(-h, 0), more=trim(lbl)//" nonsymmetric W")
+    enddo
+
+    ! 3-d u and v points, with corners and without
+    do kind=2,3
+      lbl = lbl3(kind)
+      u = open_log()
+      if (kind == 2) call uchksum(au3, "n", HIn, logunit=u, haloshift=h)
+      if (kind == 3) call vchksum(av3, "n", HIn, logunit=u, haloshift=h)
+      call read_log(u, lines, nl)
+      call check(error, get_int(lines, 2, "c="), sbc(0, 0), more=trim(lbl)//" nonsymmetric c")
+      call check(error, get_int(lines, 2, "sw="), sbc(-h, -h), more=trim(lbl)//" nonsymmetric sw")
+      call check(error, get_int(lines, 2, "se="), sbc(h, -h), more=trim(lbl)//" nonsymmetric se")
+      call check(error, get_int(lines, 2, "nw="), sbc(-h, h), more=trim(lbl)//" nonsymmetric nw")
+      call check(error, get_int(lines, 2, "ne="), sbc(h, h), more=trim(lbl)//" nonsymmetric ne")
+      u = open_log()
+      if (kind == 2) call uchksum(au3, "n", HIn, logunit=u, haloshift=h, omit_corners=.true.)
+      if (kind == 3) call vchksum(av3, "n", HIn, logunit=u, haloshift=h, omit_corners=.true.)
+      call read_log(u, lines, nl)
+      call check(error, get_int(lines, 2, "N="), sbc(0, h), more=trim(lbl)//" nonsymmetric N")
+      call check(error, get_int(lines, 2, "S="), sbc(0, -h), more=trim(lbl)//" nonsymmetric S")
+      call check(error, get_int(lines, 2, "E="), sbc(h, 0), more=trim(lbl)//" nonsymmetric E")
+      call check(error, get_int(lines, 2, "W="), sbc(-h, 0), more=trim(lbl)//" nonsymmetric W")
+    enddo
+  enddo
+
+  ! 3-d B points.  These are called with a halo shift of 1 only: with a halo shift as wide as the halo, the
+  ! wrong south and west corner shifts (#26) read outside of the array, as described in
+  ! test_B_3d_corners_nonsym.  Here are the parts of the output that are correct.
+  u = open_log() ; call Bchksum(q3, "n", HIn, logunit=u, haloshift=1) ; call read_log(u, lines, nl)
+  call check(error, get_int(lines, 2, "c="), sbc(0, 0), more="B 3-d nonsymmetric c")
+  call check(error, get_int(lines, 2, "ne="), sbc(1, 1), more="B 3-d nonsymmetric ne")
+  u = open_log() ; call Bchksum(q3, "n", HIn, logunit=u, haloshift=1, omit_corners=.true.)
+  call read_log(u, lines, nl)
+  call check(error, get_int(lines, 2, "N="), sbc(0, 1), more="B 3-d nonsymmetric N")
+  call check(error, get_int(lines, 2, "S="), sbc(0, -1), more="B 3-d nonsymmetric S")
+  call check(error, get_int(lines, 2, "E="), sbc(1, 0), more="B 3-d nonsymmetric E")
+  call check(error, get_int(lines, 2, "W="), sbc(-1, 0), more="B 3-d nonsymmetric W")
+end subroutine test_nonsymmetric
+
+!> #26, part 2: Without the symmetric option, the sw, se and nw checksums of a 3-d B-point array should be over
+!! the h-point domain shifted by the halo shift, as they are for a 2-d B-point array (chksum_B_2d) and for
+!! u-, v- and h-point arrays.  chksum_B_3d instead uses the shifts of the symmetric case (one point further to
+!! the south and west) whether or not symmetric is set, so the same call gives different regions for 2-d and
+!! 3-d arrays.  These checks fail until that is fixed.
+!!
+!! On a domain without symmetric memory (IsdB = isd), the same error makes Bchksum of a 3-d array with a halo
+!! shift equal to the halo width (or a negative halo shift) read q(isc-hshift-1,:,:) = q(IsdB-1,:,:), outside
+!! of the array, because the bounds check only tests isc-hshift >= isd.  That call is not made here.
+subroutine test_B_3d_corners_nonsym(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  real :: qn(HIn%IsdB:HIn%IedB, HIn%JsdB:HIn%JedB, nk) ! The 3-d test field at q-points, nonsymmetric [A]
+  real :: q(HI%IsdB:HI%IedB, HI%JsdB:HI%JedB, nk) ! The 3-d test field at q-points, symmetric memory [A]
+  character(len=line_len) :: lines(max_lines)
+  integer :: u, nl, h
+
+  ! A domain without symmetric memory, with a halo shift of 1
+  call fill3(qn, HIn%IsdB, HIn%JsdB, HIn)
+  u = open_log() ; call Bchksum(qn, "n", HIn, logunit=u, haloshift=1) ; call read_log(u, lines, nl)
+  call check(error, get_int(lines, 2, "sw="), sbc(-1, -1), more="B 3-d nonsymmetric memory, h=1: sw (#26)")
+  call check(error, get_int(lines, 2, "se="), sbc(1, -1), more="B 3-d nonsymmetric memory, h=1: se (#26)")
+  call check(error, get_int(lines, 2, "nw="), sbc(-1, 1), more="B 3-d nonsymmetric memory, h=1: nw (#26)")
+
+  ! Symmetric memory, without the symmetric option
+  call fill3(q, HI%IsdB, HI%JsdB)
+  do h=1,2
+    u = open_log() ; call Bchksum(q, "B3", HI, logunit=u, haloshift=h) ; call read_log(u, lines, nl)
+    call check(error, get_int(lines, 2, "sw="), sbc(-h, -h), more="B 3-d without symmetric: sw (#26)")
+    call check(error, get_int(lines, 2, "se="), sbc(h, -h), more="B 3-d without symmetric: se (#26)")
+    call check(error, get_int(lines, 2, "nw="), sbc(-h, h), more="B 3-d without symmetric: nw (#26)")
+  enddo
+end subroutine test_B_3d_corners_nonsym
+
+!> #26, part 1: With the symmetric option and without corners, the S and W checksums of a 2-d B-point array
+!! should include the extra row and column of points to the south and west, as they do for a 3-d B-point
+!! array (chksum_B_3d), for the corner checksums of a 2-d B-point array, for the W checksum of u-points and
+!! for the S checksum of v-points.  chksum_B_2d instead uses the halo shift alone for S and W, ignoring the
+!! symmetric option.  These checks fail until that is fixed.
+subroutine test_B_2d_nocorners_sym(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  real :: q(HI%IsdB:HI%IedB, HI%JsdB:HI%JedB) ! The test field at q-points [A]
+  character(len=line_len) :: lines(max_lines)
+  integer :: u, nl, h
+
+  call fill2(q, 0, HI%IsdB, HI%JsdB)
+  do h=1,2
+    u = open_log()
+    call Bchksum(q, "B2", HI, logunit=u, haloshift=h, symmetric=.true., omit_corners=.true.)
+    call read_log(u, lines, nl)
+    call check(error, get_int(lines, 2, "S="), bc2(0, -h-1), more="B 2-d symmetric S, no corners (#26)")
+    call check(error, get_int(lines, 2, "W="), bc2(-h-1, 0), more="B 2-d symmetric W, no corners (#26)")
+  enddo
+end subroutine test_B_2d_nocorners_sym
 
 end module MOM_checksums_tests

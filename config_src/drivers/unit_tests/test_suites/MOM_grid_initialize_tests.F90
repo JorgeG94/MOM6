@@ -398,9 +398,9 @@ subroutine test_mosaic(error)
   do n=1,2
     bug_line = 'USE_TRIPOLAR_GEOLONB_BUG = False'
     if (n == 2) bug_line = 'USE_TRIPOLAR_GEOLONB_BUG = True'
-    call test_fixture_init(fx, "mosaic", [character(len=60) :: 'GRID_CONFIG = "mosaic"', &
+    call test_fixture_init(fx, "mosaic", ([character(len=60) :: 'GRID_CONFIG = "mosaic"', &
                            'GRID_FILE = "'//supergrid_file//'"', 'AXIS_UNITS = "degrees"', 'RAD_EARTH = 6.0e6', &
-                           'ROTATION = "2omegasinlat"', bug_line])
+                           'ROTATION = "2omegasinlat"', bug_line]))
     call build_dyn_grid(fx, dG)
     call check_sphere_metrics(error, dG, fx%US, 10.0, -30.0, 10.0, 20.0, 6.0e6, .true., "mosaic")
     area_sum = 0.0

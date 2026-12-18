@@ -188,9 +188,9 @@ subroutine sv_setup(fx, st, name, lines, eos, OBC)
   nullify(st%tv%eqn_of_state, st%tv%p_surf)
   allocate(all_lines(0))
   if (.not.present(OBC)) then
-    if (.not.sets_param(lines, 'HBBL')) all_lines = [ all_lines, [ character(len=100) :: 'HBBL = 150.0' ] ]
-    if (.not.sets_param(lines, 'KV')) all_lines = [ all_lines, [ character(len=100) :: 'KV = 1.0e-4' ] ]
-    all_lines = [ all_lines, [ character(len=100) :: 'EQN_OF_STATE = "LINEAR"', lines ] ]
+    if (.not.sets_param(lines, 'HBBL')) all_lines = [ character(len=100) :: all_lines, 'HBBL = 150.0' ]
+    if (.not.sets_param(lines, 'KV')) all_lines = [ character(len=100) :: all_lines, 'KV = 1.0e-4' ]
+    all_lines = [ character(len=100) :: all_lines, 'EQN_OF_STATE = "LINEAR"', lines ]
     call test_fixture_init(fx, name, all_lines)
   endif
   call EOS_init(fx%PF, st%EOS, fx%US)
@@ -618,8 +618,8 @@ subroutine test_hbbl_profile(error)
   uprof = [0.1, 0.1, 0.1, 0.2, 0.4] ; hb = [50.0, 150.0, 1000.0]
   mag(:) = sqrt(uprof(:)**2 + ubg**2)
   do n=1,3
-    call sv_setup(fx, st, "sv_hbbl"//to_str(n), [character(len=60) :: 'DRAG_BG_VEL = 0.05', &
-                  'HBBL = '//to_str(int(hb(n)))//'.0'])
+    call sv_setup(fx, st, "sv_hbbl"//to_str(n), ([character(len=60) :: 'DRAG_BG_VEL = 0.05', &
+                  'HBBL = '//to_str(int(hb(n)))//'.0']))
     do k=1,fx%GV%ke
       st%u(:,:,k) = uprof(k) * fx%US%m_s_to_L_T
     enddo
@@ -695,8 +695,8 @@ subroutine test_bbl_thick_min(error)
 
   ubg = [0.0, 0.01] ; bmin = [100.0, 1.0]
   do n=1,2 ; do m=1,2
-    call sv_setup(fx, st, "sv_bblmin"//to_str(n)//to_str(m), [character(len=60) :: &
-                  'DRAG_BG_VEL = '//merge('0.0 ', '0.01', n==1), 'BBL_THICK_MIN = '//merge('100.0', '1.0  ', m==1)])
+    call sv_setup(fx, st, "sv_bblmin"//to_str(n)//to_str(m), ([character(len=60) :: &
+                  'DRAG_BG_VEL = '//merge('0.0 ', '0.01', n==1), 'BBL_THICK_MIN = '//merge('100.0', '1.0  ', m==1)]))
     call set_flow(fx, st, 0.3, 0.0)
     call run_bbl(fx, st)
     ustar = sqrt(cdrag * (0.3**2 + ubg(n)**2))
@@ -1237,10 +1237,10 @@ subroutine test_channel_slope(error)
   volb = [500.0, 400.0, 300.0, 200.0, 100.0, 0.0]
   L = [1.0, 1.0, 1.0, 1.0, sqrt(2.0 * 100.0 / 400.0), 0.0]
   do n=1,3
-    call sv_setup(fx, st, "sv_chan_slope"//to_str(n), [character(len=100) :: 'CHANNEL_DRAG = True', &
+    call sv_setup(fx, st, "sv_chan_slope"//to_str(n), ([character(len=100) :: 'CHANNEL_DRAG = True', &
         'DRAG_BG_VEL = 0.02', &
                   'CHANNEL_DRAG_SHELFBREAK_DEPTH = 20000.0', merge('CHANNEL_DRAG_MAX_BBL_THICK = 150.0', &
-                  'CHANNEL_DRAG_MAX_BBL_THICK = -1.0 ', n==3)])
+                  'CHANNEL_DRAG_MAX_BBL_THICK = -1.0 ', n==3)]))
     do j=fx%G%jsd,fx%G%jed
       prof(j) = 2000.0 + 400.0 * real(j - fx%G%jsc)
     enddo
@@ -1307,8 +1307,8 @@ subroutine test_channel_curved(error)
     lines(1) = 'CHANNEL_DRAG = True' ; lines(2) = 'DRAG_BG_VEL = 0.02'
     lines(3) = 'CHANNEL_DRAG_SHELFBREAK_DEPTH = 20000.0'
     lines(4) = merge('TRIG_CHANNEL_DRAG_WIDTHS = False', 'TRIG_CHANNEL_DRAG_WIDTHS = True ', (n == 2) .or. (n == 4))
-    call sv_setup(fx, st, "sv_chan_curved"//to_str(n), [character(len=60) :: lines, merge('DEBUG = True ', &
-        'DEBUG = False', n == 4)])
+    call sv_setup(fx, st, "sv_chan_curved"//to_str(n), ([character(len=60) :: lines, merge('DEBUG = True ', &
+        'DEBUG = False', n == 4)]))
     do j=fx%G%jsd,fx%G%jed
       prof(j) = 3000.0 + 0.5 * curv(n) * real(j - 7)**2
     enddo
@@ -1684,9 +1684,9 @@ subroutine test_ml_decay(error)
 
   omf = [0.0, 0.5, 1.0]
   do n=1,3
-    call sv_setup(fx, st, "sv_ml_decay"//to_str(n), [character(len=60) :: 'DYNAMIC_VISCOUS_ML = True', &
+    call sv_setup(fx, st, "sv_ml_decay"//to_str(n), ([character(len=60) :: 'DYNAMIC_VISCOUS_ML = True', &
                   'BULK_RI_ML_VISC = 1.0', 'TKE_DECAY_VISC = 1.0', 'ML_OMEGA_FRAC = '//merge('0.0', merge('0.5', &
-                      '1.0', n==2), n==1)])
+                      '1.0', n==2), n==1)]))
     tau = sqrt(1.0e3) * rho0_mks(fx) / 3600.0
     uh2 = (3600.0 * tau / rho0_mks(fx))**2
     call set_strat(fx, st, dR / 0.2)
@@ -1831,8 +1831,8 @@ subroutine test_register_restarts(error)
   lines(1,13) = 'USE_CVMix_CONVECTION = True' ; expect(13) = 'DV'
   shelf(:) = .false. ; shelf(1) = .true. ; expect(1) = 'X'
   do n=1,13
-    call test_fixture_init(fx, "sv_register"//to_str(n), [character(len=60) :: 'HBBL = 100.0', 'KV = 1.0e-4', &
-                           lines(1:nl(n),n)])
+    call test_fixture_init(fx, "sv_register"//to_str(n), ([character(len=60) :: 'HBBL = 100.0', 'KV = 1.0e-4', &
+                           lines(1:nl(n),n)]))
     call restart_init(fx%PF, restart_CS)
     call set_visc_register_restarts(fx%G%HI, fx%G, fx%GV, fx%US, fx%PF, visc, restart_CS, shelf(n))
     call check(error, registered(visc), trim(expect(n)), more="restart fields registered for case "//to_str(n)//": "// &
@@ -1966,9 +1966,9 @@ subroutine test_tidal_bg(error)
   call write_field_file(fx, "sv_tideamp.nc", "tideamp", 0.02, 0.005, 0.002)
   call test_fixture_end(fx)
   do n=1,2
-    call sv_setup(fx, st, "sv_tideamp"//to_str(n), [character(len=60) :: 'BBL_USE_TIDAL_BG = True', &
+    call sv_setup(fx, st, "sv_tideamp"//to_str(n), ([character(len=60) :: 'BBL_USE_TIDAL_BG = True', &
                   'TIDEAMP_FILE = "sv_tideamp.nc"', 'TIDEAMP_VARNAME = "tideamp"', &
-                  merge('TIDEAMP_FACTOR = -1.0', 'TIDEAMP_FACTOR = 0.5 ', n==1)])
+                  merge('TIDEAMP_FACTOR = -1.0', 'TIDEAMP_FACTOR = 0.5 ', n==1)]))
     call set_flow(fx, st, ubar, vbar)
     call run_bbl(fx, st)
     do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
@@ -2113,8 +2113,8 @@ subroutine begin_obc(fx, st, oc, name, lines, segments)
   character(len=*),        intent(in)    :: segments(:) !< Lines of MOM_input text for the open boundaries
   type(ocean_OBC_type), pointer :: OBC ! The open boundaries
 
-  call begin_case(fx, name, [character(len=100) :: 'HBBL = 150.0', 'KV = 1.0e-4', 'EQN_OF_STATE = "LINEAR"', &
-                             lines, segments], oc)
+  call begin_case(fx, name, ([character(len=100) :: 'HBBL = 150.0', 'KV = 1.0e-4', 'EQN_OF_STATE = "LINEAR"', &
+                             lines, segments]), oc)
   OBC => oc%OBC
   call sv_setup(fx, st, name, [character(len=60) ::], OBC=OBC)
 end subroutine begin_obc

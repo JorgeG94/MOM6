@@ -680,8 +680,8 @@ subroutine copy_case(error, turn)
   integer :: nk, rh(4), ru(4), rv(4), i, j, k, nbad
 
   block
-    call test_fixture_init(fx, "rst_copy", [character(len=60) :: 'RESTARTFILE = rst_copy', &
-                           'ROTATE_INDEX = '//merge('True ', 'False', turn == 2), 'INDEX_TURNS = 2'])
+    call test_fixture_init(fx, "rst_copy", ([character(len=60) :: 'RESTARTFILE = rst_copy', &
+                           'ROTATE_INDEX = '//merge('True ', 'False', turn == 2), 'INDEX_TURNS = 2']))
     G => fx%G ; nk = fx%GV%ke
     rh = crange(G, CENTER) ; ru = crange(G, EAST_FACE) ; rv = crange(G, NORTH_FACE)
     call alloc_fields(F, G, nk) ; call fill_fields(F, fx, 0.0)
@@ -978,7 +978,7 @@ subroutine test_pair_4d(error)
   integer :: ru(4), rv(4), i, j, k, m, nbad
 
   call test_fixture_init(fx, "rst_pair4", [character(len=60) :: 'RESTARTFILE = rst_pair4'])
-  call remove_files([character(len=40) :: fn])
+  call remove_files(([character(len=40) :: fn]))
   G => fx%G ; ru = crange(G, EAST_FACE) ; rv = crange(G, NORTH_FACE)
   allocate(u4(G%IsdB:G%IedB, G%jsd:G%jed, 2, 3), source=0.0)
   allocate(v4(G%isd:G%ied, G%JsdB:G%JedB, 2, 3), source=0.0)
@@ -1020,7 +1020,7 @@ subroutine test_pair_4d(error)
              more="both of the 4-d pair are initialized")
   call delete_axis_info(ex)
   call restart_end(CS1) ; call restart_end(CS2)
-  call remove_files([character(len=40) :: fn])
+  call remove_files(([character(len=40) :: fn]))
   call test_fixture_end(fx)
 end subroutine test_pair_4d
 

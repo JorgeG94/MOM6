@@ -7,7 +7,9 @@
 !!
 !! The tests run on the shared grid of the test fixture, which a driver sets to an 8 x 6 x 5 Cartesian grid with
 !! 100 km cells, 4 halo points, a flat bottom 1000 m below the mean sea level, and layers with the target densities
-!! Rlay = 1035, 1035.5, ..., 1037 kg m-3, and with Rho0 = 1035 kg m-3.  Every test fills all of the halos of the
+!! Rlay = 1035, 1035.5, ..., 1037 kg m-3, and with Rho0 = 1035 kg m-3.  The 5 layers of 100 m (or 1e5 kg m-2) hold
+!! about 500 m of water over the 1000 m flat bottom, so the flat sea surface is near e(1) = -500 m, where the pressure
+!! anomaly of the finite volume form is pa(1) ~ -5e6 Pa.  Every test fills all of the halos of the
 !! state itself, with functions of the zonal index only, so the zonal pressure gradient on every interior face is
 !! the same and the meridional pressure gradient vanishes.  A driver runs the tests with the Boussinesq equations,
 !! in which the thicknesses are in m, and with the non-Boussinesq equations, in which they are in kg m-2.  The
@@ -68,7 +70,11 @@ integer, parameter :: n_opt = 7       !< The number of variants of the finite vo
 character(len=60), parameter :: opt_lines(n_opt) = [ character(len=60) :: 'DEBUG = False', &
     'MASS_WEIGHT_IN_PRESSURE_GRADIENT = True', 'CORRECTION_INTXPA = True', 'RESET_INTXPA_INTEGRAL = True', &
     'RESET_INTXPA_INTEGRAL_FLATTEST = True', 'USE_INACCURATE_PGF_RHO_ANOM = True', 'RHO_PGF_REF = 1030.0' ] !< The
-    !! parameters that select the variants, which do not change the answers for a state with flat interfaces
+    !! parameters that select the variants, which do not change the answers for a state with flat interfaces.
+    !! USE_INACCURATE_PGF_RHO_ANOM (variant 6) is only used by int_density_dz_generic_plm, which is only called with
+    !! a PLM reconstruction for the pressure (use_ALE in MOM_PressureForce_FV.F90), so here it only checks that the
+    !! flag does nothing without a reconstruction; test_ale tests the flag itself, as option set 8 of
+    !! MOM_PressureForce_ext_tests.F90 does with a PLM reconstruction.
 
 !> The model state and control structure that a test uses
 type :: pf_state
@@ -318,6 +324,16 @@ function pgf_lines(analytic) result(lines)
   endif
 end function pgf_lines
 
+!> The parameter line of a variant of the finite volume integrals, for failure messages, with a note on variants
+!! that cannot act in the tests of this module
+function opt_label(n) result(label)
+  integer, intent(in) :: n !< The number of the variant
+  character(len=:), allocatable :: label !< The description of the variant
+
+  label = trim(opt_lines(n))
+  if (n == 6) label = label//" (which only acts with a PLM reconstruction, so this is the default code)"
+end function opt_label
+
 !> With a flat sea surface and flat interfaces there is no acceleration with or without an equation of state, in
 !! the finite volume and Montgomery forms.
 subroutine test_rest(error)
@@ -329,7 +345,7 @@ subroutine test_rest(error)
 
   do n=1,2 ; do m=0,1
     label = merge("finite volume", "Montgomery   ", n==1)
-    call init_pf(fx, st, "pf_rest", [ character(len=60) :: pgf_lines(n==1), eos_lines ])
+    call init_pf(fx, st, "pf_rest", ([ character(len=60) :: pgf_lines(n==1), eos_lines ]))
     if (m == 1) call set_eos_state(fx, st, 0.0, 0.0)
     call run_pf(fx, st)
     call check_real(error, err_u(fx, st, uniform_expect(fx, [0.0, 0.0, 0.0, 0.0, 0.0]), 1.0e-4), 0.0, thr=1.0e-10, &
@@ -351,7 +367,7 @@ subroutine test_tilt(error)
   integer :: n, m, i, k
 
   do n=1,2 ; do m=0,1
-    call init_pf(fx, st, "pf_tilt", [ character(len=60) :: pgf_lines(n==1), eos_lines ])
+    call init_pf(fx, st, "pf_tilt", ([ character(len=60) :: pgf_lines(n==1), eos_lines ]))
     if (m == 1) call set_eos_state(fx, st, 0.0, 0.0)
     do i=fx%G%isd,fx%G%ied
       st%h(i,:,1) = st%h(i,:,1) * (1.0 + dh_frac*real(i - fx%G%isc))
@@ -382,20 +398,18 @@ subroutine test_p_atm(error)
   type(pf_state), target :: st ! The state
   real :: a(5) ! The expected accelerations [m s-2]
   real :: rho(5) ! The densities of the layers [kg m-3]
+  character(len=200) :: note ! A note on a known bug that is added to the failure message
   integer :: n, m, i, k
 
   do n=1,2 ; do m=0,1
-    call init_pf(fx, st, "pf_patm", [ character(len=60) :: pgf_lines(n==1), eos_lines ])
-    ! The Montgomery potential form of the Boussinesq equations reads RHO_0 with the scale factor
-    ! US%R_to_kg_m3 where US%kg_m3_to_R is needed (MOM_PressureForce_Montgomery.F90, in
-    ! PressureForce_Mont_init), so its atmospheric pressure term is wrong with dimensional rescaling of density.
-    ! This case is skipped when the density is rescaled, until that is fixed.
-    if ((n == 2) .and. fx%GV%Boussinesq .and. (fx%US%R_to_kg_m3 /= 1.0)) then
-      print '(a)', "test_p_atm: skipping the Montgomery potential form, which has a production bug with a "// &
-                   "rescaled density (MOM_PressureForce_Montgomery.F90, PressureForce_Mont_init)"
-      call finish_pf(fx, st)
-      cycle
-    endif
+    call init_pf(fx, st, "pf_patm", ([ character(len=60) :: pgf_lines(n==1), eos_lines ]))
+    ! The Montgomery potential form of the Boussinesq equations divides the atmospheric pressure by CS%Rho0, which
+    ! PressureForce_Mont_init reads as RHO_0 with scale=US%R_to_kg_m3 where scale=US%kg_m3_to_R is needed
+    ! (src/core/MOM_PressureForce_Montgomery.F90, L888-L893).  This bug, GitHub issue #80, makes the Montgomery
+    ! cases fail in the driver with dimensional rescaling of density, which demonstrates it; they pass otherwise.
+    note = ""
+    if (n == 2) note = "; with a rescaled density this fails because of the RHO_0 scale bug of "// &
+                       "PressureForce_Mont_init (MOM_PressureForce_Montgomery.F90 L888-L893, issue #80)"
     if (m == 1) call set_eos_state(fx, st, 0.0, 0.0)
     allocate(st%p_atm(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed))
     do i=fx%G%isd,fx%G%ied ; st%p_atm(i,:) = dp_cell*real(i - fx%G%isc)*fx%US%Pa_to_RL2_T2 ; enddo
@@ -410,7 +424,8 @@ subroutine test_p_atm(error)
     call run_pf(fx, st)
     call check_real(error, err_u(fx, st, uniform_expect(fx, a), abs(a(1))), 0.0, thr=1.0e-8, &
                     more="zonal acceleration with an atmospheric pressure gradient, "// &
-                         merge("finite volume", "Montgomery   ", n==1)//", with EOS "//merge("1", "0", m==1))
+                         merge("finite volume", "Montgomery   ", n==1)//", with EOS "//merge("1", "0", m==1)// &
+                         trim(note))
     call check_real(error, err_v(fx, st, abs(a(1))), 0.0, thr=1.0e-8, &
                     more="meridional acceleration with a zonal atmospheric pressure gradient")
     call finish_pf(fx, st)
@@ -451,16 +466,17 @@ subroutine test_density_gradient(error)
   integer :: n
 
   do n=1,2
-    call init_pf(fx, st, "pf_density", [ character(len=60) :: pgf_lines(n==1), eos_lines ])
+    call init_pf(fx, st, "pf_density", ([ character(len=60) :: pgf_lines(n==1), eos_lines ]))
     call set_eos_state(fx, st, dS_dcell, 0.0)
     expect = density_expect(fx)
     call run_pf(fx, st)
-    call check_real(error, err_u(fx, st, expect, maxval(abs(expect))), 0.0, thr=1.0e-6, &
+    call check_real(error, err_u(fx, st, expect, maxval(abs(expect))), 0.0, thr=1.0e-9, &
                     more="zonal acceleration with a density gradient, "//merge("finite volume", "Montgomery   ", n==1))
     call check_real(error, err_v(fx, st, maxval(abs(expect))), 0.0, thr=1.0e-8, &
                     more="meridional acceleration with a zonal density gradient")
     call check(error, (abs(expect(1,5)) > 1.2*abs(expect(1,1))) .eqv. fx%GV%Boussinesq, &
-               more="the expected acceleration varies as expected with depth")
+               more="density_expect itself: its bottom layer acceleration exceeds its top layer one only with "// &
+                    "the Boussinesq equations")
     call finish_pf(fx, st)
   enddo
 end subroutine test_density_gradient
@@ -474,19 +490,23 @@ subroutine test_options(error)
   integer :: n
 
   do n=1,n_opt
-    call init_pf(fx, st, "pf_options", [ character(len=60) :: opt_lines(n), eos_lines ])
+    call init_pf(fx, st, "pf_options", ([ character(len=60) :: opt_lines(n), eos_lines ]))
     call set_eos_state(fx, st, dS_dcell, 0.0)
     expect = density_expect(fx)
     call run_pf(fx, st)
-    call check_real(error, err_u(fx, st, expect, maxval(abs(expect))), 0.0, thr=1.0e-6, &
-                    more="zonal acceleration with a density gradient and "//trim(opt_lines(n)))
+    call check_real(error, err_u(fx, st, expect, maxval(abs(expect))), 0.0, thr=1.0e-9, &
+                    more="zonal acceleration with a density gradient and "//opt_label(n))
     call finish_pf(fx, st)
   enddo
 end subroutine test_options
 
 !> The options of the finite volume integrals do not change the accelerations of a linear equation of state, even
 !! when the sea surface and the atmospheric pressure vary, which is when the corrections that they select act.  The
-!! accelerations are compared with those of the default calculation.
+!! accelerations are compared with those of the default calculation.  The exception is the surface pressure
+!! integral correction of CORRECTION_INTXPA (also applied by RESET_INTXPA_INTEGRAL), which adds the curvature of the
+!! pressure along a sloping surface with a density gradient that the default trapezoidal rule integral misses, so it
+!! changes the top layer acceleration by about 2e-6 of the largest acceleration.  That change is compared with its
+!! prediction, which shows that the correction acts.
 subroutine test_options_tilt(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
@@ -494,20 +514,23 @@ subroutine test_options_tilt(error)
   real, allocatable :: PF_ref(:,:,:) ! The accelerations of the default calculation [L T-2 ~> m s-2]
   real :: scale ! The largest acceleration [L T-2 ~> m s-2]
   real :: dp ! The change in atmospheric pressure from one cell to the next to the east [Pa]
-  integer :: n, i
+  real :: cor(5) ! The predicted change in the top layer acceleration of the first faces [m s-2]
+  real :: max_diff(5) ! The largest change in the acceleration of each layer from the default [L T-2 ~> m s-2]
+  real :: h_w, h_e ! The top layer thicknesses to the west and east of a face [m or kg m-2]
+  real :: rho_w, rho_e ! The top layer densities to the west and east of a face [kg m-3]
+  integer :: n, i, k, i_w
 
   do n=1,n_opt
-    call init_pf(fx, st, "pf_options_tilt", [ character(len=60) :: opt_lines(n), eos_lines ])
+    call init_pf(fx, st, "pf_options_tilt", ([ character(len=60) :: opt_lines(n), eos_lines ]))
     call set_eos_state(fx, st, dS_dcell, 0.0)
     allocate(st%p_atm(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed))
-    ! The atmospheric pressure is chosen to be like that of a floating ice shelf, for which the corrections act.
-    ! With the Boussinesq equations it cancels the pressure of the tilted surface, so the pressure at the top of the
-    ! ocean is uniform.  Otherwise it must be larger than the pressure that would be implied by the geopotential.
+    ! The atmospheric pressure is chosen to be like that of a floating ice shelf, for which the corrections act:
+    ! it is higher where the surface is lower, and it cancels the pressure of the extra mass of the top layer, so
+    ! the pressure below the top layer is uniform.
     if (fx%GV%Boussinesq) then
       dp = -(fx%GV%Rho0*fx%US%R_to_kg_m3) * g_mks(fx) * (dh_frac*layer_mks(fx))
     else
-      dp = 2.0 * (fx%GV%Rho0*fx%US%R_to_kg_m3) * g_mks(fx) * (dh_frac*layer_mks(fx)) / &
-           (fx%GV%Rlay(1)*fx%US%R_to_kg_m3)
+      dp = -g_mks(fx) * (dh_frac*layer_mks(fx))
     endif
     do i=fx%G%isd,fx%G%ied
       st%h(i,:,1) = st%h(i,:,1) * (1.0 + dh_frac*real(i - fx%G%isc))
@@ -517,8 +540,44 @@ subroutine test_options_tilt(error)
     if (n == 1) then
       PF_ref = st%PFu ; scale = maxval(abs(PF_ref))
     else
-      call check_real(error, maxval(abs(st%PFu - PF_ref)) / scale, 0.0, thr=1.0e-5, &
-                      more="accelerations with a tilted surface and "//trim(opt_lines(n))//" match the default")
+      do k=1,5
+        max_diff(k) = maxval(abs(st%PFu(fx%G%IscB:fx%G%IecB,fx%G%jsc:fx%G%jec,k) - &
+                                 PF_ref(fx%G%IscB:fx%G%IecB,fx%G%jsc:fx%G%jec,k)))
+      enddo
+      ! CORRECTION_INTXPA adds the Boole's rule correction (1/12)*drho*g*de (or (1/12)*dalpha*dp without the
+      ! Boussinesq approximation) to the integral of the pressure along the surface, with drho, dalpha, de and dp the
+      ! changes in the top layer density, specific volume, surface height and atmospheric pressure across a face.
+      ! This shifts the integrals along every interface equally, which only changes the top layer acceleration,
+      ! through its thickness change dh, by the correction times 2*dh/(dx*(h_w + h_e)) (divided by Rho0 with
+      ! Boussinesq).  This is about 6e-12 m s-2, or 2e-6 of the largest acceleration.
+      do i=1,5
+        i_w = i - 1 + fx%G%IscB - fx%G%isc
+        h_w = layer_mks(fx) * (1.0 + dh_frac*real(i_w)) ; h_e = layer_mks(fx) * (1.0 + dh_frac*real(i_w + 1))
+        rho_w = rho_eos(S_ref_ppt + dS_dcell*real(i_w)) ; rho_e = rho_eos(S_ref_ppt + dS_dcell*real(i_w + 1))
+        if (fx%GV%Boussinesq) then
+          cor(i) = ((rho_e - rho_w) * g_mks(fx) * (h_e - h_w) / 12.0) * &
+                   (2.0*(h_e - h_w) / ((h_w + h_e) * dx_mks(fx) * (fx%GV%Rho0*fx%US%R_to_kg_m3)))
+        else
+          cor(i) = ((1.0/rho_e - 1.0/rho_w) * dp / 12.0) * (2.0*(h_e - h_w) / ((h_w + h_e) * dx_mks(fx)))
+        endif
+      enddo
+      ! Only CORRECTION_INTXPA and RESET_INTXPA_INTEGRAL, which includes the same correction, change the answer.
+      if ((n == 3) .or. (n == 4)) then
+        do i=1,5
+          call check_real(error, (st%PFu(fx%G%IscB+i-1,fx%G%jsc,1) - PF_ref(fx%G%IscB+i-1,fx%G%jsc,1)) * &
+                          fx%US%L_T2_to_m_s2, cor(i), thr=1.0e-6, rel=.true., &
+                          more="change in the top layer acceleration with a tilted surface and "//opt_label(n)// &
+                               " is the predicted surface pressure integral correction")
+        enddo
+      else
+        call check_real(error, max_diff(1) / scale, 0.0, thr=1.0e-9, &
+                        more="top layer acceleration with a tilted surface and "//opt_label(n)//" matches the default")
+      endif
+      do k=2,5
+        call check_real(error, max_diff(k) / scale, 0.0, thr=1.0e-9, &
+                        more="acceleration of layer "//to_string(k)//" with a tilted surface and "//opt_label(n)// &
+                             " matches the default")
+      enddo
     endif
     call finish_pf(fx, st)
   enddo
@@ -538,10 +597,10 @@ subroutine test_rho_ref(error)
   ! reference density, and the third recovers the bug.  The state has a tilted top layer and a density gradient.
   do n=1,3
     select case (n)
-      case (1) ; call init_pf(fx, st, "pf_rhoref", [ character(len=60) :: eos_lines ])
-      case (2) ; call init_pf(fx, st, "pf_rhoref_1000", [ character(len=60) :: eos_lines, 'RHO_PGF_REF = 1000.0' ])
-      case (3) ; call init_pf(fx, st, "pf_rhoref_bug", [ character(len=60) :: eos_lines, 'RHO_PGF_REF = 1000.0', &
-                                                         'RHO_PGF_REF_BUG = True' ])
+      case (1) ; call init_pf(fx, st, "pf_rhoref", ([ character(len=60) :: eos_lines ]))
+      case (2) ; call init_pf(fx, st, "pf_rhoref_1000", ([ character(len=60) :: eos_lines, 'RHO_PGF_REF = 1000.0' ]))
+      case (3) ; call init_pf(fx, st, "pf_rhoref_bug", ([ character(len=60) :: eos_lines, 'RHO_PGF_REF = 1000.0', &
+                                                         'RHO_PGF_REF_BUG = True' ]))
     end select
     call set_eos_state(fx, st, dS_dcell, 0.0)
     do i=fx%G%isd,fx%G%ied
@@ -553,12 +612,12 @@ subroutine test_rho_ref(error)
     else
       diff = maxval(abs(st%PFu - PF_ref))
       if (n == 2) then
-        call check_real(error, diff / scale, 0.0, thr=1.0e-6, &
+        call check_real(error, diff / scale, 0.0, thr=1.0e-10, &
                         more="accelerations with a reference density of 1000 kg m-3 match the default")
       elseif (fx%GV%Boussinesq) then
         call check(error, diff > 1.0e-2*scale, more="the interchanged reference density bug changes the acceleration")
       else
-        call check_real(error, diff / scale, 0.0, thr=1.0e-6, &
+        call check_real(error, diff / scale, 0.0, thr=1.0e-10, &
                         more="the bug flag does not change non-Boussinesq results")
       endif
     endif
@@ -577,7 +636,7 @@ subroutine test_reduced_gravity(error)
 
   gfs = 0.5
   do n=1,2
-    call init_pf(fx, st, "pf_gfs", [ character(len=60) :: 'DEBUG = False', pgf_lines(n==1) ], gfs=gfs)
+    call init_pf(fx, st, "pf_gfs", ([ character(len=60) :: 'DEBUG = False', pgf_lines(n==1) ]), gfs=gfs)
     do i=fx%G%isd,fx%G%ied
       st%h(i,:,1) = st%h(i,:,1) * (1.0 + dh_frac*real(i - fx%G%isc))
     enddo
@@ -615,7 +674,7 @@ subroutine test_pbce_eta(error)
   logical :: ok
 
   do n=1,2 ; do m=0,1
-    call init_pf(fx, st, "pf_pbce", [ character(len=60) :: pgf_lines(n==1), eos_lines ])
+    call init_pf(fx, st, "pf_pbce", ([ character(len=60) :: pgf_lines(n==1), eos_lines ]))
     dsal = 0.1
     if (m == 1) call set_eos_state(fx, st, 0.0, dsal)
     call run_pf(fx, st)
@@ -659,15 +718,16 @@ subroutine test_pbce_eta(error)
     enddo
     call check(error, ok, more="pbce follows its definition, "//merge("finite volume", "Montgomery   ", n==1)// &
                                ", with EOS "//merge("1", "0", m==1))
-    if (n == 1) then
-      if (fx%GV%Boussinesq) then
-        call check_real(error, st%eta(fx%G%isc,fx%G%jsc), &
-                        (5.0*layer_mks(fx)*fx%GV%m_to_H - fx%G%bathyT(fx%G%isc,fx%G%jsc)*fx%GV%Z_to_H), &
-                        thr=1.0e-12*5.0*layer_mks(fx)*fx%GV%m_to_H, more="eta is the surface height")
-      else
-        call check_real(error, st%eta(fx%G%isc,fx%G%jsc), 5.0*layer_mks(fx)/fx%GV%H_to_kg_m2, &
-                        thr=1.0e-12*5.0*layer_mks(fx)/fx%GV%H_to_kg_m2, more="eta is the bottom mass")
-      endif
+    ! Both forms return eta.
+    if (fx%GV%Boussinesq) then
+      call check_real(error, st%eta(fx%G%isc,fx%G%jsc), &
+                      (5.0*layer_mks(fx)*fx%GV%m_to_H - fx%G%bathyT(fx%G%isc,fx%G%jsc)*fx%GV%Z_to_H), &
+                      thr=1.0e-12*5.0*layer_mks(fx)*fx%GV%m_to_H, more="eta is the surface height, "// &
+                      merge("finite volume", "Montgomery   ", n==1)//", with EOS "//merge("1", "0", m==1))
+    else
+      call check_real(error, st%eta(fx%G%isc,fx%G%jsc), 5.0*layer_mks(fx)/fx%GV%H_to_kg_m2, &
+                      thr=1.0e-12*5.0*layer_mks(fx)/fx%GV%H_to_kg_m2, more="eta is the bottom mass, "// &
+                      merge("finite volume", "Montgomery   ", n==1)//", with EOS "//merge("1", "0", m==1))
     endif
     call finish_pf(fx, st)
   enddo ; enddo
@@ -689,13 +749,17 @@ subroutine test_sal(error)
   real :: a(5), dm, sal_scalar, de_sal ! The expected accelerations [m s-2], the change in top layer thickness
                                      ! [m or kg m-2], the SAL scalar [nondim] and the change in e_sal [m]
   real :: rho(5) ! The densities of the layers [kg m-3]
+  character(len=60) :: label(3) ! Descriptions of the cases
   integer :: n, i, k
 
+  label(1) = "finite volume form, BOUSSINESQ_SAL_TIDES = True"
+  label(2) = "finite volume form, BOUSSINESQ_SAL_TIDES = False"
+  label(3) = "Montgomery potential form"
   sal_scalar = 0.1
   do n=1,3
-    call init_pf(fx, st, "pf_sal", [ character(len=60) :: 'CALCULATE_SAL = True', 'SAL_SCALAR_APPROX = True', &
+    call init_pf(fx, st, "pf_sal", ([ character(len=60) :: 'CALCULATE_SAL = True', 'SAL_SCALAR_APPROX = True', &
                  'SAL_SCALAR_VALUE = 0.1', pgf_lines(n<3), merge('BOUSSINESQ_SAL_TIDES = True ', &
-                 'BOUSSINESQ_SAL_TIDES = False', n==1) ], use_sal=.true.)
+                 'BOUSSINESQ_SAL_TIDES = False', n==1) ]), use_sal=.true.)
     if ((n == 2) .and. (.not.fx%GV%Boussinesq)) then
       call finish_pf(fx, st)
       cycle
@@ -719,7 +783,7 @@ subroutine test_sal(error)
     endif
     call run_pf(fx, st)
     call check_real(error, err_u(fx, st, uniform_expect(fx, a), abs(a(1))), 0.0, thr=1.0e-8, &
-                    more="zonal acceleration with self-attraction and loading, form "//merge("1", "2", n==1))
+                    more="zonal acceleration with self-attraction and loading, "//trim(label(n)))
     call finish_pf(fx, st)
   enddo
 end subroutine test_sal
@@ -740,8 +804,8 @@ subroutine test_sal_eos(error)
   integer :: n, i, k
 
   do n=1,2
-    call init_pf(fx, st, "pf_sal_eos", [ character(len=60) :: 'CALCULATE_SAL = '//merge('True ', 'False', n == 2), &
-                 'SAL_SCALAR_APPROX = True', 'SAL_SCALAR_VALUE = 0.1', pgf_lines(.false.), eos_lines ], &
+    call init_pf(fx, st, "pf_sal_eos", ([ character(len=60) :: 'CALCULATE_SAL = '//merge('True ', 'False', n == 2), &
+                 'SAL_SCALAR_APPROX = True', 'SAL_SCALAR_VALUE = 0.1', pgf_lines(.false.), eos_lines ]), &
                  use_sal=(n == 2))
     call set_eos_state(fx, st, dS_dcell, 0.0)
     call run_pf(fx, st)
@@ -757,7 +821,7 @@ subroutine test_sal_eos(error)
         expect = g_mks(fx) * sal_scalar * (ssh_ip - ssh_i) / dx_mks(fx)
         do k=1,5
           call check_real(error, (st%PFu(fx%G%isc+i,fx%G%jsc,k) - pf_plain(fx%G%isc+i,fx%G%jsc,k)) * &
-                          fx%US%L_T2_to_m_s2 / abs(expect), expect / abs(expect), thr=1.0e-6, &
+                          fx%US%L_T2_to_m_s2 / abs(expect), expect / abs(expect), thr=1.0e-9, &
                           more="self-attraction and loading with an equation of state in the Montgomery form")
         enddo
       enddo
@@ -780,8 +844,8 @@ subroutine test_tides_mont(error)
                                    ! ratio of the layer density to the reference density [nondim]
   integer :: s, k
 
-  call init_pf(fx, st, "pf_mont_tides", [ character(len=60) :: 'TIDES = True', 'TIDE_M2 = True', 'TIDE_K1 = True', &
-               'CALCULATE_SAL = False', pgf_lines(.false.) ], use_tides=.true.)
+  call init_pf(fx, st, "pf_mont_tides", ([ character(len=60) :: 'TIDES = True', 'TIDE_M2 = True', 'TIDE_K1 = True', &
+               'CALCULATE_SAL = False', pgf_lines(.false.) ]), use_tides=.true.)
   allocate(e_eq(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), e_sal(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed))
   call calc_tidal_forcing(fx%Time, e_eq, e_sal, fx%G, fx%US, st%tides)
   do k=1,5 ; do s=0,4
@@ -802,25 +866,37 @@ end subroutine test_tides_mont
 
 !> Vertical reconstructions of the temperature and salinity do not change the accelerations of a state in which
 !! the density varies linearly in x and the other variations are the same everywhere in x, or the acceleration of a
-!! state with no horizontal variation.
+!! state with no horizontal variation.  Variant 5 is the PLM reconstruction of variant 1 with the less accurate form
+!! of the density anomaly, USE_INACCURATE_PGF_RHO_ANOM, which only acts in int_density_dz_generic_plm, and so only
+!! with a PLM reconstruction (PRESSURE_RECONSTRUCTION_SCHEME = 1 or 3) of the Boussinesq equations.  With a linear
+!! equation of state it gives the same answer as the default form to within round-off, although not bitwise.
 subroutine test_ale(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
   type(pf_state), target :: st ! The state
   real, allocatable :: expect(:,:) ! The expected accelerations [m s-2]
   real :: ds_dk ! The change in salinity with depth [ppt]
-  integer, parameter :: scheme(4) = [1, 2, 3, 1] ! The reconstruction schemes: PLM, PPM, PLM with least squares
-                                               ! slopes, and PLM with no extrapolation in boundary cells [nondim]
+  integer, parameter :: n_var = 5 ! The number of variants
+  integer, parameter :: scheme(n_var) = [1, 2, 3, 1, 1] ! The reconstruction schemes: PLM, PPM, PLM with least
+                                               ! squares slopes, PLM with no extrapolation in boundary cells, PLM with
+                                               ! the inaccurate form of the density anomaly [nondim]
+  character(len=60) :: extra_lines(2) ! The parameters that differ between the variants
   integer :: n, m
 
-  do n=1,4 ; do m=1,2
-    call init_pf(fx, st, "pf_ale", [ character(len=60) :: eos_lines, 'RECONSTRUCT_FOR_PRESSURE = True', &
+  do n=1,n_var ; do m=1,2
+    if (n == 5) then
+      extra_lines(1) = 'USE_INACCURATE_PGF_RHO_ANOM = True' ; extra_lines(2) = 'RHO_PGF_REF = 1030.0'
+    else
+      extra_lines(1) = 'USE_INACCURATE_PGF_RHO_ANOM = False' ; extra_lines(2) = 'DEBUG = False'
+    endif
+    call init_pf(fx, st, "pf_ale", ([ character(len=60) :: eos_lines, 'RECONSTRUCT_FOR_PRESSURE = True', &
                  'PRESSURE_RECONSTRUCTION_SCHEME = '//char(ichar('0') + scheme(n)), &
                  merge('BOUNDARY_EXTRAPOLATION_PRESSURE = False', 'BOUNDARY_EXTRAPOLATION_PRESSURE = True ', &
                        n==4), &
-                 'REGRIDDING_COORDINATE_MODE = "ZSTAR"', 'ALE_COORDINATE_CONFIG = "UNIFORM"' ])
-    ! PPM reconstruction is not available without the Boussinesq approximation, where it is a fatal error.
-    if ((scheme(n) == 2) .and. (.not.fx%GV%Boussinesq)) then
+                 'REGRIDDING_COORDINATE_MODE = "ZSTAR"', 'ALE_COORDINATE_CONFIG = "UNIFORM"', extra_lines ]))
+    ! PPM reconstruction is not available without the Boussinesq approximation, where it is a fatal error, and the
+    ! inaccurate form of the density anomaly is only used with the Boussinesq approximation.
+    if (((scheme(n) == 2) .or. (n >= 5)) .and. (.not.fx%GV%Boussinesq)) then
       call finish_pf(fx, st)
       cycle
     endif
@@ -836,34 +912,113 @@ subroutine test_ale(error)
       expect(:,:) = 0.0
     endif
     call run_pf(fx, st)
-    call check_real(error, err_u(fx, st, expect, maxval(abs(density_expect(fx)))), 0.0, thr=1.0e-5, &
-                    more="zonal acceleration with a reconstruction, variant "//to_string(scheme(n))// &
+    call check_real(error, err_u(fx, st, expect, maxval(abs(density_expect(fx)))), 0.0, thr=1.0e-9, &
+                    more="zonal acceleration with a reconstruction, variant "//to_string(n)// &
                          ", horizontal gradient "//merge("1", "0", m==1))
     call finish_pf(fx, st)
   enddo ; enddo
 end subroutine test_ale
 
-!> With a bulk mixed layer the layers that are lighter than the buffer layer take its temperature and salinity,
-!! which does not change the answer for a state whose layers all have the same temperature and salinity.
+!> The expected accelerations of a state with flat interfaces in which the salinity of layer k is s_ppt(k) +
+!! ds_di(k) for each cell to the east of the first computational cell, with the linear equation of state of the
+!! tests.  With the Boussinesq equations the pressure gradient at a depth is the integral of g*drho/dx down from the
+!! flat surface, so layer k has the acceleration -(g/(Rho0*dx))*h*(sum(drho(1:k-1)) + drho(k)/2), with drho the
+!! change in density from one cell to the next.  Otherwise the geopotential is the integral of the specific volume
+!! up from the flat bottom, so layer k has the acceleration -(g*m/dx)*(sum(da(k+1:5)) + da(k)/2), with da the change
+!! in specific volume from one cell to the next.
+function profile_expect(fx, s_ppt, ds_di) result(expect)
+  type(test_fixture_type), intent(in) :: fx !< The test fixture
+  real, intent(in) :: s_ppt(5) !< The salinity of each layer in the first computational cell [ppt]
+  real, intent(in) :: ds_di(5) !< The change in the salinity of each layer from one cell to the next [ppt]
+  real :: expect(fx%G%IecB-fx%G%IscB+1,5) !< The expected accelerations of each face and layer [m s-2]
+  ! Local variables
+  real :: drho(5) ! The change in density of each layer across a face [kg m-3]
+  real :: da(5)   ! The change in specific volume of each layer across a face [m3 kg-1]
+  real :: rho_w, rho_e ! The densities to the west and east of a face [kg m-3]
+  real :: d_sum   ! The sum of the changes in the layers above or below a layer [kg m-3] or [m3 kg-1]
+  integer :: i, k, i_w ! The face and layer indices, and the offset of the cell to the west of the face
+
+  do i=1,size(expect, 1)
+    i_w = i - 1 + fx%G%IscB - fx%G%isc
+    do k=1,5
+      rho_w = rho_eos(s_ppt(k) + ds_di(k)*real(i_w))
+      rho_e = rho_eos(s_ppt(k) + ds_di(k)*real(i_w + 1))
+      drho(k) = rho_e - rho_w
+      da(k) = 1.0/rho_e - 1.0/rho_w
+    enddo
+    if (fx%GV%Boussinesq) then
+      d_sum = 0.0
+      do k=1,5
+        expect(i,k) = -(g_mks(fx) / (fx%GV%Rho0*fx%US%R_to_kg_m3)) * (layer_mks(fx) / dx_mks(fx)) * &
+                      (d_sum + 0.5*drho(k))
+        d_sum = d_sum + drho(k)
+      enddo
+    else
+      d_sum = 0.0
+      do k=5,1,-1
+        expect(i,k) = -(g_mks(fx) * layer_mks(fx) / dx_mks(fx)) * (d_sum + 0.5*da(k))
+        d_sum = d_sum + da(k)
+      enddo
+    endif
+  enddo
+end function profile_expect
+
+!> With a bulk mixed layer the layers below the buffer layer whose target density is lighter than the buffer layer
+!! take its temperature and salinity in the pressure force calculation.  Here the salinity rises by ds_dk from one
+!! layer to the next, and the zonal salinity gradient of layer k is k*dS_dcell per cell, so that this replacement
+!! changes the accelerations of the layers below the buffer layer with either form of the equations.  The cases are
+!!  - m = 0: no bulk mixed layer, which gives the accelerations of profile_expect for the state;
+!!  - m = 1: 2 mixed and buffer layers and the usual target densities, which are all heavier than the buffer layer,
+!!    so that nothing is replaced and the accelerations are those of the case without the mixed layer;
+!!  - m = 2: as for m = 1 but with the target densities of layers 3 to 5 lighter than the buffer layer, so that the
+!!    accelerations are those of profile_expect with the properties of layer 2 in layers 3 to 5.
 subroutine test_mixed_layer(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
   type(pf_state), target :: st ! The state
   real, allocatable :: expect(:,:) ! The expected accelerations [m s-2]
+  real, allocatable :: PF_plain(:,:,:) ! The accelerations without the mixed layer [L T-2 ~> m s-2]
+  real :: s_lay(5), ds_lay(5) ! The salinity of each layer in the first computational cell and its change from
+                              ! one cell to the next [ppt]
   real :: Rlay_save(5) ! The saved layer densities [R ~> kg m-3]
-  integer :: nkmb_save, m, n
+  real :: scale ! The largest expected acceleration without the mixed layer [m s-2]
+  real :: diff ! The largest change in the acceleration from that without the mixed layer [m s-2]
+  real, parameter :: ds_dk = 0.1 ! The change in salinity from one layer to the next [ppt]
+  character(len=40) :: label ! A description of the case
+  integer :: nkmb_save, m, n, i, k
 
-  do n=1,2 ; do m=0,1
-    call init_pf(fx, st, "pf_nkmb", [ character(len=60) :: pgf_lines(n==1), eos_lines ])
+  do n=1,2 ; do m=0,2
+    label = merge("finite volume", "Montgomery   ", n==1)//", case "//to_string(m)
+    call init_pf(fx, st, "pf_nkmb", ([ character(len=60) :: pgf_lines(n==1), eos_lines ]))
     nkmb_save = fx%GV%nk_rho_varies ; Rlay_save(:) = fx%GV%Rlay(1:5)
-    fx%GV%nk_rho_varies = 2
-    if (m == 1) fx%GV%Rlay(3:5) = 1000.0 * fx%US%kg_m3_to_R
-    call set_eos_state(fx, st, dS_dcell, 0.0)
-    expect = density_expect(fx)
+    if (m >= 1) fx%GV%nk_rho_varies = 2
+    if (m == 2) fx%GV%Rlay(3:5) = 1000.0 * fx%US%kg_m3_to_R
+    call set_eos_state(fx, st, dS_dcell, ds_dk)
+    do k=1,5
+      s_lay(k) = S_ref_ppt + ds_dk*real(k-1) ; ds_lay(k) = dS_dcell*real(k)
+      do i=fx%G%isd,fx%G%ied
+        st%tv%S(i,:,k) = (s_lay(k) + ds_lay(k)*real(i - fx%G%isc)) * fx%US%ppt_to_S
+      enddo
+    enddo
+    if (m == 2) then
+      s_lay(3:5) = s_lay(2) ; ds_lay(3:5) = ds_lay(2)
+    endif
+    expect = profile_expect(fx, s_lay, ds_lay)
     call run_pf(fx, st)
-    call check_real(error, err_u(fx, st, expect, maxval(abs(expect))), 0.0, thr=1.0e-6, &
-                    more="zonal acceleration with a mixed layer, "//merge("finite volume", "Montgomery   ", n==1)// &
-                         ", light layers "//merge("1", "0", m==1))
+    if (m == 0) then
+      scale = maxval(abs(expect))
+      PF_plain = st%PFu
+    endif
+    call check_real(error, err_u(fx, st, expect, scale), 0.0, thr=1.0e-9, &
+                    more="zonal acceleration with a mixed layer, "//trim(label))
+    diff = maxval(abs(st%PFu - PF_plain)) * fx%US%L_T2_to_m_s2
+    if (m == 1) then
+      call check_real(error, diff / scale, 0.0, thr=1.0e-12, &
+                      more="a mixed layer with no light layers does not change the accelerations, "//trim(label))
+    elseif (m == 2) then
+      call check(error, diff > 0.1*scale, &
+                 more="replacing the properties of the light layers changes the accelerations, "//trim(label))
+    endif
     fx%GV%nk_rho_varies = nkmb_save ; fx%GV%Rlay(1:5) = Rlay_save(:)
     call finish_pf(fx, st)
   enddo ; enddo

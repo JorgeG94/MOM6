@@ -125,8 +125,9 @@ subroutine test_scalar_prev(error)
   integer :: i, j, n
 
   do n=1,2
-    call test_fixture_init(fx, "sal_scalar_prev", [character(len=40) :: 'CALCULATE_SAL = True', &
-        'USE_PREVIOUS_TIDES = True', 'SAL_SCALAR_APPROX = '//merge('True ', 'False', n == 1), 'SAL_SCALAR_VALUE = 0.1'])
+    call test_fixture_init(fx, "sal_scalar_prev", ([character(len=40) :: 'CALCULATE_SAL = True', &
+        'USE_PREVIOUS_TIDES = True', 'SAL_SCALAR_APPROX = '//merge('True ', 'False', n == 1), &
+        'SAL_SCALAR_VALUE = 0.1']))
     allocate(h(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), eta(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed))
     allocate(eta_sal(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed))
     h(:,:,:) = 10.0 * fx%GV%m_to_H
@@ -181,7 +182,7 @@ subroutine write_pbot(fx, p)
   real, allocatable :: b(:,:) ! A copy of the pressure [Pa]
 
   vars(1) = var_desc("pbot", units="Pa", longname="Reference bottom pressure", hor_grid='h', z_grid='1', t_grid='1')
-  call remove_files([character(len=40) :: pbot_file])
+  call remove_files(([character(len=40) :: pbot_file]))
   call create_MOM_file(io, pbot_file, vars, 1, fields, G=fx%G)
   b = p ; call MOM_write_field(io, fields(1), fx%G%Domain, b)
   call io%close()
@@ -200,10 +201,10 @@ subroutine test_scalar_bpa(error)
   real :: g_mks ! The gravitational acceleration [m s-2]
   integer :: i, j
 
-  call remove_files([character(len=40) :: pbot_file])
-  call test_fixture_init(fx, "sal_scalar_bpa", [character(len=40) :: 'CALCULATE_SAL = True', 'SAL_USE_BPA = True', &
+  call remove_files(([character(len=40) :: pbot_file]))
+  call test_fixture_init(fx, "sal_scalar_bpa", ([character(len=40) :: 'CALCULATE_SAL = True', 'SAL_USE_BPA = True', &
       'SAL_SCALAR_APPROX = True', 'SAL_SCALAR_VALUE = 0.1', 'REF_PBOT_FILE = "'//pbot_file//'"', &
-      'RHO_OCEAN_SAL = 1030.0'])
+      'RHO_OCEAN_SAL = 1030.0']))
   allocate(h(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), p_ref(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed))
   allocate(p_anom(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), eta(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed))
   allocate(eta_sal(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed))
@@ -222,7 +223,7 @@ subroutine test_scalar_bpa(error)
   enddo ; enddo
   call SAL_end(CS)
   call test_fixture_end(fx)
-  call remove_files([character(len=40) :: pbot_file])
+  call remove_files(([character(len=40) :: pbot_file]))
 end subroutine test_scalar_bpa
 
 !> The spherical harmonic method scales each harmonic of the sea surface height by the factors from the Love numbers.
@@ -271,10 +272,10 @@ subroutine test_sht_bpa(error)
   real :: g_mks ! The gravitational acceleration [m s-2]
   integer :: i, j
 
-  call remove_files([character(len=40) :: pbot_file])
-  call test_fixture_init(fx, "sal_sht_bpa", [character(len=40) :: 'CALCULATE_SAL = True', 'SAL_HARMONICS = True', &
+  call remove_files(([character(len=40) :: pbot_file]))
+  call test_fixture_init(fx, "sal_sht_bpa", ([character(len=40) :: 'CALCULATE_SAL = True', 'SAL_HARMONICS = True', &
       'SAL_USE_BPA = True', 'REF_PBOT_FILE = "'//pbot_file//'"', &
-      'SAL_HARMONICS_DEGREE = 4', 'RHO_SOLID_EARTH = 5500.0'])
+      'SAL_HARMONICS_DEGREE = 4', 'RHO_SOLID_EARTH = 5500.0']))
   allocate(h(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), p_ref(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed))
   allocate(p_anom(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), eta(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed))
   allocate(eta_sal(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), expect(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed))
@@ -298,7 +299,7 @@ subroutine test_sht_bpa(error)
   enddo ; enddo
   call SAL_end(CS)
   call test_fixture_end(fx)
-  call remove_files([character(len=40) :: pbot_file])
+  call remove_files(([character(len=40) :: pbot_file]))
 end subroutine test_sht_bpa
 
 end module MOM_self_attr_load_tests

@@ -54,6 +54,9 @@ real, parameter :: res_m(5) = [100., 150., 250., 300., 200.]
 !> The fractions of the column of the layers of a state whose top and bottom layers are thicker than those of
 !! the z* target, so that the boundary cells are only partly covered by the target cells [nondim]
 real, parameter :: frac_partial(5) = [0.2, 0.2, 0.2, 0.1, 0.3]
+!> The fractions of the column of the layers of a state whose second layer has vanished, on which the answer dates
+!! of the edge values can be told apart [nondim]
+real, parameter :: frac_vanished(5) = [0.3, 0.0, 0.3, 0.2, 0.2]
 !> The parameters that every test starts from, unless it sets them again
 character(len=60), parameter :: base_params(4) = [character(len=60) :: &
     'REGRIDDING_COORDINATE_MODE = "ZSTAR"', 'ALE_COORDINATE_CONFIG = "PARAM"', &
@@ -132,9 +135,9 @@ function ale_params(extra) result(lines)
   do n = 1, size(base_params)
     overridden = .false.
     do m = 1, size(extra) ; if (param_name(extra(m)) == param_name(base_params(n))) overridden = .true. ; enddo
-    if (.not.overridden) lines = [ lines, [ character(len=100) :: base_params(n) ] ]
+    if (.not.overridden) lines = [ character(len=100) :: lines, base_params(n) ]
   enddo
-  do m = 1, size(extra) ; lines = [ lines, [ character(len=100) :: extra(m) ] ] ; enddo
+  do m = 1, size(extra) ; lines = [ character(len=100) :: lines, extra(m) ] ; enddo
 end function ale_params
 
 !> Open the parameters of a test and initialize the ALE module from them
@@ -157,13 +160,23 @@ subroutine stop_ale(fx, CS)
   call test_fixture_end(fx)
 end subroutine stop_ale
 
-!> The total thickness of the model column at a point, which differs between columns [m]
+!> The zonal offset of a column, or of the u point on its eastern face, from the first column of the global
+!! domain.  The shared grid is zonally reentrant, so the offset is periodic, and the state in the halo columns is
+!! the same as in their periodic images, as it would be after a halo update.
+integer function i_offset(G, i)
+  type(ocean_grid_type), intent(in) :: G !< The ocean grid
+  integer,               intent(in) :: i !< The i-index of the column or u point
+
+  i_offset = modulo(i + G%idg_offset - G%isg, G%ieg - G%isg + 1)
+end function i_offset
+
+!> The total thickness of the model column at a point, which differs between columns and is periodic in x [m]
 real function column_total_m(G, i, j)
   type(ocean_grid_type), intent(in) :: G !< The ocean grid
   integer,               intent(in) :: i !< The i-index of the column
   integer,               intent(in) :: j !< The j-index of the column
 
-  column_total_m = depth_m + 30.0*real(i - G%isc) - 20.0*real(j - G%jsc)
+  column_total_m = depth_m + 30.0*real(i_offset(G, i)) - 20.0*real(j - G%jsc)
 end function column_total_m
 
 !> The depths of the layer centers and the interfaces below the top of a column [m]
@@ -213,10 +226,10 @@ subroutine set_state(fx, st, frac)
       enddo
     enddo ; enddo
     do k = 1, GV%ke ; do j = G%jsd, G%jed ; do i = G%IsdB, G%IedB
-      st%u(i,j,k) = (0.05*real(k) + 0.01*real(i - G%isc) + 0.02*real(j - G%jsc)) * US%m_s_to_L_T
+      st%u(i,j,k) = (0.05*real(k) + 0.01*real(i_offset(G, i)) + 0.02*real(j - G%jsc)) * US%m_s_to_L_T
     enddo ; enddo ; enddo
     do k = 1, GV%ke ; do j = G%JsdB, G%JedB ; do i = G%isd, G%ied
-      st%v(i,j,k) = (-0.04*real(k) + 0.01*real(i - G%isc) + 0.03*real(j - G%jsc)) * US%m_s_to_L_T
+      st%v(i,j,k) = (-0.04*real(k) + 0.01*real(i_offset(G, i)) + 0.03*real(j - G%jsc)) * US%m_s_to_L_T
     enddo ; enddo ; enddo
     call tracer_registry_init(fx%PF, st%Reg)
     call register_tracer(st%tv%T, st%Reg, fx%PF, G%HI, GV, name="T")
@@ -375,11 +388,16 @@ subroutine test_cycle_conservation(error)
   do n = 1, size(schemes)
     ! The checks of the reconstruction and remapping are not used with the PQM schemes, as the check of the
     ! remapping does not allow round-off differences from the bounds of the reconstruction, or with the hybgen
-    ! PLM scheme, whose reconstruction does not satisfy the check of the reconstruction (unverified why).
+    ! PLM scheme, because of round-off in its edge values.  For a linear profile hybgen_plm_coefs gives the exact
+    ! slope analytically, so the right edge of one interior layer and the left edge of the next are both the value
+    ! at their interface, but in floating point they cross by one ulp at 9 of the 144 interfaces of T, S and P in
+    ! these 12 columns, by 4.4e-16 to 3.6e-15 in their units, as measured in a build without FMA.  The check of
+    ! the reconstruction, check_reconstructions_1d, flags any crossing as non-monotonic edges, as its test is a
+    ! strict "< 0.", and with the check on it stops first at T at the third interface of the column at (isc+3,jsc).
     checks = merge("False", "True ", (schemes(n)(1:3) == "PQM") .or. (schemes(n) == "PLM_HYBGEN"))
-    call start_ale(fx, "ale_cycle_"//trim(schemes(n)), [character(len=60) :: 'REMAPPING_SCHEME = "'// &
+    call start_ale(fx, "ale_cycle_"//trim(schemes(n)), ([character(len=60) :: 'REMAPPING_SCHEME = "'// &
                    trim(schemes(n))//'"', 'FATAL_CHECK_RECONSTRUCTIONS = '//checks, &
-                   'FATAL_CHECK_REMAPPING = '//checks], CS)
+                   'FATAL_CHECK_REMAPPING = '//checks]), CS)
     call set_state(fx, st)
     T0 = st%tv%T ; S0 = st%tv%S ; P0 = st%P
     call regrid_only(fx, CS, st, h_new, dz)
@@ -420,8 +438,8 @@ subroutine test_linear_exact(error)
 
   schemes = [character(len=12) :: "PLM", "PPM_H4", "PPM_IH4", "PQM_IH4IH3"]
   do n = 1, size(schemes)
-    call start_ale(fx, "ale_linear_"//trim(schemes(n)), [character(len=60) :: 'REMAPPING_SCHEME = "'// &
-                   trim(schemes(n))//'"', 'REMAP_BOUNDARY_EXTRAP = True'], CS)
+    call start_ale(fx, "ale_linear_"//trim(schemes(n)), ([character(len=60) :: 'REMAPPING_SCHEME = "'// &
+                   trim(schemes(n))//'"', 'REMAP_BOUNDARY_EXTRAP = True']), CS)
     call set_state(fx, st, frac_partial)
     call regrid_only(fx, CS, st, h_new, dz)
     call ALE_remap_tracers(CS, fx%G, fx%GV, st%h, h_new, st%Reg)
@@ -617,8 +635,8 @@ subroutine test_velocity_conservation(error)
 
   schemes = [character(len=12) :: "PCM", "PLM", "PPM_H4"]
   do n = 1, 3
-    call start_ale(fx, "ale_vel_"//trim(schemes(n)), [character(len=60) :: 'REMAPPING_SCHEME = "PLM"', &
-                   'VELOCITY_REMAPPING_SCHEME = "'//trim(schemes(n))//'"'], CS)
+    call start_ale(fx, "ale_vel_"//trim(schemes(n)), ([character(len=60) :: 'REMAPPING_SCHEME = "PLM"', &
+                   'VELOCITY_REMAPPING_SCHEME = "'//trim(schemes(n))//'"']), CS)
     call set_state(fx, st)
     u0 = st%u ; v0 = st%v
     call regrid_only(fx, CS, st, h_new, dz)
@@ -711,7 +729,11 @@ subroutine test_velocity_obc(error)
   associate(G => fx%G)
     allocate(OBC_target%segnum_u(G%IsdB:G%IedB, G%jsd:G%jed), source=0)
     allocate(OBC_target%segnum_v(G%isd:G%ied, G%JsdB:G%JedB), source=0)
-    ! An eastern boundary on the last u point, a western boundary on the first, and the same for v
+    ! An eastern boundary on the last u point, a western boundary on the first, and the same for v.  This assumes
+    ! symmetric memory, as in the unit test build: the western and southern checks below expect h_new(isc) at IscB
+    ! and h_new(jsc) at JscB, the faces to the west and south of the first cells, but in a non-symmetric build
+    ! IscB = isc and JscB = jsc are the faces to their east and north, where the thickness would be that of the
+    ! next cells.
     OBC_target%segnum_u(G%iecB, G%jsc:G%jec) = 1 ; OBC_target%segnum_u(G%iscB, G%jsc:G%jec) = -2
     OBC_target%segnum_v(G%isc:G%iec, G%jecB) = 3 ; OBC_target%segnum_v(G%isc:G%iec, G%jscB) = -4
     OBC_target%u_E_OBCs_on_PE = .true. ; OBC_target%u_W_OBCs_on_PE = .true.
@@ -799,8 +821,7 @@ subroutine test_velocity_masks_ke(error)
   call stop_ale(fx, CS)
 
   ! The kinetic energy correction scales the part of the velocity that departs from the layer mean.  The correction
-  ! of the meridional velocity is not tested, because it does not conserve kinetic energy when the diagnostics of
-  ! the kinetic energy are off: ALE_remap_velocities does not reset h2_tot in the meridional loop in that case.
+  ! of the meridional velocity is only checked in the last case below, where the check fails until bug #84 is fixed.
   call start_ale(fx, "ale_vel_ke", [character(len=60) :: 'REMAP_VEL_CONSERVE_KE = True', &
                  'REMAPPING_SCHEME = "PCM"'], CS)
   associate(G => fx%G, GV => fx%GV, US => fx%US)
@@ -844,6 +865,15 @@ subroutine test_velocity_masks_ke(error)
     call check_real_array(error, [(u(G%isc,G%jsc,k)*US%L_T_to_m_s, k=1,5)], &
                           [u_bt + 1.25*(u_mean - u_bt), (u_bt + 1.25*(u_five - u_bt), k=2,5)], thr=1.0e-12, &
                           more="the baroclinic part is amplified by no more than 1.25 [m s-1]")
+    ! Known bug #84: the meridional loop of ALE_remap_velocities only resets h2_tot when the diagnostic of the
+    ! change of the meridional kinetic energy is on.  Otherwise the sum of the thicknesses of the column carries
+    ! over from the last zonal column and grows from column to column, so that the barotropic velocity and the
+    ! corrected profile are wrong.  The meridional columns are the same as the zonal ones, so the correct profile
+    ! is the same, and this check fails until the bug is fixed.  h2_tot is also shared between the threads of both
+    ! OpenMP loops (#163), which this serial test cannot show.
+    call check_real_array(error, [(v(G%isc,G%jsc,k)*US%L_T_to_m_s, k=1,5)], &
+                          [u_bt + 1.25*(u_mean - u_bt), (u_bt + 1.25*(u_five - u_bt), k=2,5)], thr=1.0e-12, &
+                          more="the baroclinic part of v is amplified by no more than 1.25 (bug #84) [m s-1]")
   end associate
   deallocate(h_old_u, h_old_v, h_new_u, h_new_v, u, v)
   call stop_ale(fx, CS)
@@ -1001,21 +1031,73 @@ subroutine check_linear_edges(error, label, fx, st, S_t, S_b, T_t, T_b, k1, k2, 
   enddo ; enddo
 end subroutine check_linear_edges
 
+!> The PLM and PPM edge values, with extrapolation at the boundaries, of a state with a vanished layer, with a
+!! given answer date for the remapping and with or without the Boussinesq approximation, in the compute domain
+subroutine vanished_layer_edges(name, date_line, bous, S_plm, T_plm, S_ppm, T_ppm)
+  character(len=*),  intent(in)  :: name !< A name for the parameters of this case
+  character(len=*),  intent(in)  :: date_line !< The line of parameter text that sets REMAPPING_ANSWER_DATE
+  logical,           intent(in)  :: bous !< If false, the Boussinesq approximation is turned off
+  real, allocatable, intent(out) :: S_plm(:,:,:) !< Salinity at the tops of the layers with PLM [ppt]
+  real, allocatable, intent(out) :: T_plm(:,:,:) !< Temperature at the bottoms of the layers with PLM [degC]
+  real, allocatable, intent(out) :: S_ppm(:,:,:) !< Salinity at the tops of the layers with PPM [ppt]
+  real, allocatable, intent(out) :: T_ppm(:,:,:) !< Temperature at the bottoms of the layers with PPM [degC]
+  type(test_fixture_type) :: fx ! The test fixture
+  type(ALE_CS), pointer :: CS => NULL() ! The ALE control structure
+  type(ale_state), target :: st ! The model state
+  type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
+  real, allocatable :: S_t(:,:,:), S_b(:,:,:) ! Salinity at the tops and bottoms of the layers [S ~> ppt]
+  real, allocatable :: T_t(:,:,:), T_b(:,:,:) ! Temperature at the tops and bottoms of the layers [C ~> degC]
+
+  call test_fixture_init(fx, name, ale_params(([character(len=60) :: date_line, 'REMAPPING_SCHEME = "PPM_H4"'])))
+  call save_shared_grid(fx, gcopy)
+  if (.not.bous) then
+    fx%GV%Boussinesq = .false. ; fx%GV%semi_Boussinesq = .false.
+  endif
+  call ALE_init(fx%PF, fx%G, fx%GV, fx%US, fx%G%max_depth, CS)
+  call set_state(fx, st, frac_vanished)
+  associate(G => fx%G, US => fx%US)
+    call allocate_edges(fx, S_t, S_b, T_t, T_b)
+    call TS_PLM_edge_values(CS, S_t, S_b, T_t, T_b, G, fx%GV, st%tv, st%h, .true.)
+    S_plm = S_t(G%isc:G%iec,G%jsc:G%jec,:) * US%S_to_ppt ; T_plm = T_b(G%isc:G%iec,G%jsc:G%jec,:) * US%C_to_degC
+    call TS_PPM_edge_values(CS, S_t, S_b, T_t, T_b, G, fx%GV, st%tv, st%h, .true.)
+    S_ppm = S_t(G%isc:G%iec,G%jsc:G%jec,:) * US%S_to_ppt ; T_ppm = T_b(G%isc:G%iec,G%jsc:G%jec,:) * US%C_to_degC
+  end associate
+  deallocate(S_t, S_b, T_t, T_b)
+  call end_state(st)
+  call restore_shared_grid(fx, gcopy)
+  call stop_ale(fx, CS)
+end subroutine vanished_layer_edges
+
 !> The PLM edge values of a linear profile are its values at the interfaces, with piecewise constant boundary
-!! cells unless the boundary is extrapolated
+!! cells unless the boundary is extrapolated, and they do not depend on the answer date
 subroutine test_plm_edge_values(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
   type(ALE_CS), pointer :: CS => NULL() ! The ALE control structure
   type(ale_state), target :: st ! The model state
   real, allocatable :: S_t(:,:,:), S_b(:,:,:), T_t(:,:,:), T_b(:,:,:), Q_t(:,:,:), Q_b(:,:,:) ! Edge values
+  real, allocatable :: S_v1(:,:,:), S_v2(:,:,:) ! PLM salinity at the tops of the layers with a vanished layer [ppt]
+  real, allocatable :: T_v1(:,:,:), T_v2(:,:,:) ! PLM temperature at the layer bottoms with a vanished layer [degC]
+  real, allocatable :: S_p(:,:,:), T_p(:,:,:) ! PPM edge values that this test does not use [ppt] and [degC]
   real :: zc(5), zi(6) ! The depths of the layer centers and interfaces [m]
   character(len=40) :: dates(2) ! The answer dates
   integer :: n, i, j ! Variant and grid indices
 
   dates = [character(len=40) :: 'REMAPPING_ANSWER_DATE = 20181231', 'REMAPPING_ANSWER_DATE = 20240101']
   do n = 1, 2
-    call start_ale(fx, "ale_plm_edges_"//to_string(n), [character(len=60) :: dates(n)], CS)
+    ! The answer date only selects the negligible thickness of the PLM slopes, which is 1e-30 m with the earlier
+    ! date and GV%H_subroundoff with the later one.  With the default ANGSTROM of 1e-10 m, H_subroundoff is also
+    ! 1e-30 m, so the two dates give the same edge values, even with a vanished layer, where the negligible
+    ! thickness matters most.  The differences were measured to be exactly 0, with and without rescaling.
+    if (n == 1) call vanished_layer_edges("ale_plm_vanished_1", dates(n), .true., S_v1, T_v1, S_p, T_p)
+    if (n == 2) then
+      call vanished_layer_edges("ale_plm_vanished_2", dates(n), .true., S_v2, T_v2, S_p, T_p)
+      call check_real_array(error, [S_v2], [S_v1], thr=0.0, &
+                            more="PLM salinity with a vanished layer does not depend on the answer date [ppt]")
+      call check_real_array(error, [T_v2], [T_v1], thr=0.0, &
+                            more="PLM temperature with a vanished layer does not depend on the answer date [degC]")
+    endif
+    call start_ale(fx, "ale_plm_edges_"//to_string(n), ([character(len=60) :: dates(n)]), CS)
     call set_state(fx, st)
     call allocate_edges(fx, S_t, S_b, T_t, T_b)
     call TS_PLM_edge_values(CS, S_t, S_b, T_t, T_b, fx%G, fx%GV, st%tv, st%h, .true.)
@@ -1044,22 +1126,41 @@ subroutine test_plm_edge_values(error)
     call end_state(st)
     call stop_ale(fx, CS)
   enddo
+  deallocate(S_v1, S_v2, T_v1, T_v2, S_p, T_p)
 end subroutine test_plm_edge_values
 
-!> The PPM and PLM-WLS edge values of a linear profile
+!> The PPM and PLM-WLS edge values of a linear profile, and the PPM edge values of a column with a vanished layer,
+!! which depend on the answer date
 subroutine test_ppm_wls_edge_values(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
   type(ALE_CS), pointer :: CS => NULL() ! The ALE control structure
   type(ale_state), target :: st ! The model state
   real, allocatable :: S_t(:,:,:), S_b(:,:,:), T_t(:,:,:), T_b(:,:,:) ! Edge values
+  real, allocatable :: S_v1(:,:,:), S_v2(:,:,:) ! PPM salinity at the tops of the layers with a vanished layer [ppt]
+  real, allocatable :: T_v1(:,:,:), T_v2(:,:,:) ! PPM temperature at the layer bottoms with a vanished layer [degC]
+  real, allocatable :: S_p(:,:,:), T_p(:,:,:) ! PLM edge values that this test does not use [ppt] and [degC]
   character(len=40) :: dates(2) ! The answer dates
   integer :: n ! A variant index
 
   dates = [character(len=40) :: 'REMAPPING_ANSWER_DATE = 20181231', 'REMAPPING_ANSWER_DATE = 20240101']
   do n = 1, 2
-    call start_ale(fx, "ale_ppm_edges_"//to_string(n), [character(len=60) :: dates(n), &
-                   'REMAPPING_SCHEME = "PPM_H4"'], CS)
+    ! Before 2019 the PPM edge values use the older expressions of edge_values_implicit_h4, which treat a vanished
+    ! layer differently, and negligible thicknesses of 1e-30 m and 1e-10 m in place of GV%H_subroundoff.  With the
+    ! second layer of the column vanished, the edge values of the two dates were measured to differ by up to
+    ! 4.087 ppt in salinity and 3.270 degC in temperature, with and without rescaling (the bottom edge of the
+    ! deepest layer is 7.0 degC with the earlier date and 10.0 degC, its linear value, with the later one), so the
+    ! checks ask for differences larger than 1/100 of those.
+    if (n == 1) call vanished_layer_edges("ale_ppm_vanished_1", dates(n), .true., S_p, T_p, S_v1, T_v1)
+    if (n == 2) then
+      call vanished_layer_edges("ale_ppm_vanished_2", dates(n), .true., S_p, T_p, S_v2, T_v2)
+      call check(error, maxval(abs(S_v2 - S_v1)) > 4.0e-2, .true., &
+                 more="PPM salinity with a vanished layer depends on the answer date")
+      call check(error, maxval(abs(T_v2 - T_v1)) > 3.0e-2, .true., &
+                 more="PPM temperature with a vanished layer depends on the answer date")
+    endif
+    call start_ale(fx, "ale_ppm_edges_"//to_string(n), ([character(len=60) :: dates(n), &
+                   'REMAPPING_SCHEME = "PPM_H4"']), CS)
     call set_state(fx, st)
     call allocate_edges(fx, S_t, S_b, T_t, T_b)
     call TS_PPM_edge_values(CS, S_t, S_b, T_t, T_b, fx%G, fx%GV, st%tv, st%h, .false.)
@@ -1075,14 +1176,14 @@ subroutine test_ppm_wls_edge_values(error)
   call allocate_edges(fx, S_t, S_b, T_t, T_b)
   call TS_PLM_WLS_edge_values(CS, S_t, S_b, T_t, T_b, fx%G, fx%GV, st%tv, st%h)
   call check_linear_edges(error, "PLM-WLS", fx, st, S_t, S_b, T_t, T_b, 1, 5, 1.0e-9)
-  deallocate(S_t, S_b, T_t, T_b)
+  deallocate(S_t, S_b, T_t, T_b, S_v1, S_v2, T_v1, T_v2, S_p, T_p)
   call end_state(st)
   call stop_ale(fx, CS)
 end subroutine test_ppm_wls_edge_values
 
 !> Without the Boussinesq approximation the answer date is raised to at least 2023-07-01, whatever is requested, so that
 !! the older expressions in units of mass can not be reached, and the edge values of a profile that is linear in depth
-!! are still those of the profile.
+!! are still those of the profile.  The PPM edge values of a column with a vanished layer show which date is used.
 subroutine test_edge_values_nonbous(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
@@ -1090,6 +1191,11 @@ subroutine test_edge_values_nonbous(error)
   type(ale_state), target :: st ! The model state
   type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
   real, allocatable :: S_t(:,:,:), S_b(:,:,:), T_t(:,:,:), T_b(:,:,:), Q_t(:,:,:), Q_b(:,:,:) ! Edge values
+  real, allocatable :: S_nb(:,:,:), S_b18(:,:,:), S_b24(:,:,:) ! PPM salinity at the tops of the layers with a
+                         ! vanished layer, without the Boussinesq approximation and with it at each date [ppt]
+  real, allocatable :: T_nb(:,:,:), T_b18(:,:,:), T_b24(:,:,:) ! PPM temperature at the bottoms of the layers with a
+                         ! vanished layer, without the Boussinesq approximation and with it at each date [degC]
+  real, allocatable :: S_p(:,:,:), T_p(:,:,:) ! PLM edge values that this test does not use [ppt] and [degC]
 
   call test_fixture_init(fx, "ale_edges_nonbous", ale_params([character(len=60) :: &
                          'REMAPPING_ANSWER_DATE = 20181231', 'REMAPPING_SCHEME = "PPM_H4"']))
@@ -1110,6 +1216,27 @@ subroutine test_edge_values_nonbous(error)
   call end_state(st)
   call restore_shared_grid(fx, gcopy)
   call stop_ale(fx, CS)
+
+  ! The PPM edge values of a column with a vanished layer differ between the dates by up to 4.087 ppt and 3.270 degC
+  ! (see test_ppm_wls_edge_values).  Without the Boussinesq approximation, the date of 20181231 gives the same edge
+  ! values as the Boussinesq approximation with 20240101 (the measured difference is exactly 0, as the expressions
+  ! and negligible thicknesses are the same), and not those with 20181231.  The PLM edge values can not tell the
+  ! dates apart, as they do not depend on them.
+  call vanished_layer_edges("ale_nonbous_vanished", 'REMAPPING_ANSWER_DATE = 20181231', .false., &
+                            S_p, T_p, S_nb, T_nb)
+  call vanished_layer_edges("ale_nonbous_vanished_18", 'REMAPPING_ANSWER_DATE = 20181231', .true., &
+                            S_p, T_p, S_b18, T_b18)
+  call vanished_layer_edges("ale_nonbous_vanished_24", 'REMAPPING_ANSWER_DATE = 20240101', .true., &
+                            S_p, T_p, S_b24, T_b24)
+  call check_real_array(error, [S_nb], [S_b24], thr=0.0, &
+                        more="non-Boussinesq PPM salinity is that of the Boussinesq 20240101 answers [ppt]")
+  call check_real_array(error, [T_nb], [T_b24], thr=0.0, &
+                        more="non-Boussinesq PPM temperature is that of the Boussinesq 20240101 answers [degC]")
+  call check(error, maxval(abs(S_nb - S_b18)) > 4.0e-2, .true., &
+             more="non-Boussinesq PPM salinity is not that of the Boussinesq 20181231 answers")
+  call check(error, maxval(abs(T_nb - T_b18)) > 3.0e-2, .true., &
+             more="non-Boussinesq PPM temperature is not that of the Boussinesq 20181231 answers")
+  deallocate(S_nb, S_b18, S_b24, T_nb, T_b18, T_b24, S_p, T_p)
 end subroutine test_edge_values_nonbous
 
 !> Values at interfaces and at vertices that are linear in depth are interpolated exactly to the new grid
@@ -1193,8 +1320,8 @@ subroutine test_regrid_accelerated(error)
   do n = 1, 3
     old_alg = (n == 3)
     ! The time scale is 100 s, as long as the time step, so the old grid has the weight 1/2 in every iteration
-    call start_ale(fx, "ale_accel_"//to_string(n), [character(len=60) :: 'REGRID_TIME_SCALE = 100.', &
-                   'REMAP_UV_USING_OLD_ALG = '//merge("True ", "False", old_alg)], CS)
+    call start_ale(fx, "ale_accel_"//to_string(n), ([character(len=60) :: 'REGRID_TIME_SCALE = 100.', &
+                   'REMAP_UV_USING_OLD_ALG = '//merge("True ", "False", old_alg)]), CS)
     n_itt = n ; if (n == 3) n_itt = 2
     w = 0.5
     call set_state(fx, st)
@@ -1203,6 +1330,8 @@ subroutine test_regrid_accelerated(error)
     allocate(h_old_v(fx%G%isd:fx%G%ied, fx%G%JsdB:fx%G%JedB, 5), h_new_v(fx%G%isd:fx%G%ied, fx%G%JsdB:fx%G%JedB, 5))
     allocate(dz(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 6), source=0.0)
     call ALE_remap_set_h_vel(CS, fx%G, fx%GV, h0, h_old_u, h_old_v, OBC)
+    ! dzRegrid is only requested with the old algorithm: without it, ALE_regrid_accelerated returns dzRegrid
+    ! from an array that it never sets (#164), so its values are undefined.
     if (old_alg) then
       call ALE_regrid_accelerated(CS, fx%G, fx%GV, fx%US, st%h, st%tv, n_itt, st%u, st%v, OBC, st%Reg, &
                                   dt=100.0*fx%US%s_to_T, dzRegrid=dz, initial=.true.)
@@ -1229,12 +1358,14 @@ subroutine test_regrid_accelerated(error)
         enddo
       endif
     enddo ; enddo
-    ! Only the faces between two cells of the domain are checked, as the halos of the shared grid are not ocean
-    do j = fx%G%jsc, fx%G%jec ; do i = fx%G%isc, fx%G%iec-1 ; if (fx%G%mask2dCu(i,j) > 0.0) then
+    ! ALE_regrid_accelerated updates the halos of the thicknesses before it regrids, so the transport through the
+    ! faces across the reentrant boundary is only conserved because set_state makes the halo columns the same as
+    ! their periodic images.  The meridional faces at the walls are masked out.
+    do j = fx%G%jsc, fx%G%jec ; do i = fx%G%IscB, fx%G%IecB ; if (fx%G%mask2dCu(i,j) > 0.0) then
       call check_column_content(error, "accelerated regridding: zonal transport is conserved", &
                                 h_old_u(i,j,:), u0(i,j,:), h_new_u(i,j,:), st%u(i,j,:))
     endif ; enddo ; enddo
-    do j = fx%G%jsc, fx%G%jec-1 ; do i = fx%G%isc, fx%G%iec ; if (fx%G%mask2dCv(i,j) > 0.0) then
+    do j = fx%G%JscB, fx%G%JecB ; do i = fx%G%isc, fx%G%iec ; if (fx%G%mask2dCv(i,j) > 0.0) then
       call check_column_content(error, "accelerated regridding: meridional transport is conserved", &
                                 h_old_v(i,j,:), v0(i,j,:), h_new_v(i,j,:), st%v(i,j,:))
     endif ; enddo ; enddo
@@ -1489,12 +1620,12 @@ subroutine test_hybgen_unmix_variants(error)
                                     'HYBGEN_N_SIGMA = 0', 'HYBGEN_N_SIGMA = 0', 'HYBGEN_N_SIGMA = 0', &
                                     'HYBGEN_N_SIGMA = 0']
   do n = 1, 7
-    call test_fixture_init(fx, "ale_hybgen_var"//to_string(n), ale_params([character(len=100) :: &
+    call test_fixture_init(fx, "ale_hybgen_var"//to_string(n), ale_params(([character(len=100) :: &
                            'REGRIDDING_COORDINATE_MODE = "HYBGEN"', 'ALE_COORDINATE_CONFIG = "UNIFORM"', &
                            'USE_HYBGEN_UNMIX = True', 'HYBGEN_DEEP_DZ_PR0FILE = 100., 150., 200., 250., 300.', &
                            'HYBGEN_SHALLOW_DZ_PR0FILE = 10., 20., 30., 40., 50.', 'HYBGEN_ISOPYCNAL_DZ_MIN = 20.', &
                            'HYBGEN_MIN_ISO_DEPTH = 30.', 'HYBGEN_RELAX_PERIOD = 4.', 'HYBGEN_BBL_THICKNESS = 5.', &
-                           sig_line(n)]))
+                           sig_line(n)])))
     Rlay_save(:) = fx%GV%Rlay(:)
     fx%GV%Rlay(:) = fx%US%kg_m3_to_R * [1012., 1016., 1020., 1024., 1028.]
     call ALE_init(fx%PF, fx%G, fx%GV, fx%US, fx%G%max_depth, CS)
@@ -1588,8 +1719,8 @@ subroutine test_coordinate_file(error)
                         more="coordinate interfaces are the cumulative sums of the resolution [m]")
   call ALE_writeCoordinateFile(CS, fx%GV, "./ale_test_")
   call stop_ale(fx, CS)
-  call start_ale(fx, "ale_coord_read", [character(len=100) :: 'ALE_COORDINATE_CONFIG = "FILE:./ale_test_'// &
-                 'Vertical_coordinate.nc,ds"'], CS2)
+  call start_ale(fx, "ale_coord_read", ([character(len=100) :: 'ALE_COORDINATE_CONFIG = "FILE:./ale_test_'// &
+                 'Vertical_coordinate.nc,ds"']), CS2)
   call check_real_array(error, ALE_getCoordinate(CS2), coord, more="coordinate read back from the written file [m]", &
                         thr=1.0e-9)
   call stop_ale(fx, CS2)
@@ -1652,8 +1783,8 @@ subroutine test_remap_options(error)
     if (n == 0) then
       call start_ale(fx, "ale_options_0", [character(len=60) :: 'REMAPPING_SCHEME = "PPM_IH4"'], CS)
     else
-      call start_ale(fx, "ale_options_"//to_string(n), [character(len=60) :: 'REMAPPING_SCHEME = "PPM_IH4"', &
-                     options(n), 'FATAL_CHECK_REMAPPING = True', 'FATAL_CHECK_RECONSTRUCTIONS = True'], CS)
+      call start_ale(fx, "ale_options_"//to_string(n), ([character(len=60) :: 'REMAPPING_SCHEME = "PPM_IH4"', &
+                     options(n), 'FATAL_CHECK_REMAPPING = True', 'FATAL_CHECK_RECONSTRUCTIONS = True']), CS)
     endif
     call set_state(fx, st)
     T0 = st%tv%T

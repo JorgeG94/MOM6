@@ -149,11 +149,11 @@ function it_lines(extra, nfreq, nangle, nmode, periods) result(lines)
             'INTERNAL_TIDE_ANGLES = '//to_string(na), 'INTERNAL_TIDE_MODES = '//to_string(nm), &
             'H2_FILE = "internal_tides_h2.nc"' ]
   if (present(periods)) then
-    lines = [ lines, [ character(len=80) :: 'TIDAL_PERIODS = "'//trim(periods)//'"' ] ]
+    lines = [ character(len=80) :: lines, 'TIDAL_PERIODS = "'//trim(periods)//'"' ]
   else
-    lines = [ lines, [ character(len=80) :: 'TIDAL_PERIODS = '//to_string(period_s) ] ]
+    lines = [ character(len=80) :: lines, 'TIDAL_PERIODS = '//to_string(period_s) ]
   endif
-  if (present(extra)) lines = [ lines, [ character(len=80) :: extra ] ]
+  if (present(extra)) lines = [ character(len=80) :: lines, extra ]
 end function it_lines
 
 !> Check that a value is within a relative tolerance of the expected value plus an absolute tolerance
@@ -1397,8 +1397,8 @@ subroutine test_force_positive(error)
   integer :: k, ic, jc
 
   do k=1,2
-    call setup_test(fx, st, "it_forcepos"//to_string(k), [ character(len=80) :: 'INTERNAL_TIDES_PROPAGATION = False', &
-        'INTERNAL_TIDES_REFRACTION = False', 'INTERNAL_TIDES_FORCE_POS_EN = '//merge('True ', 'False', k == 1) ])
+    call setup_test(fx, st, "it_forcepos"//to_string(k), ([ character(len=80) :: 'INTERNAL_TIDES_PROPAGATION = False', &
+        'INTERNAL_TIDES_REFRACTION = False', 'INTERNAL_TIDES_FORCE_POS_EN = '//merge('True ', 'False', k == 1) ]))
     ic = lidx(fx, 4) ; jc = ljdx(fx, 4)
     call set_uniform_En(fx, st, 10.0)
     call set_restart_En(fx, st, ic, jc, 3, 1, 1, -1.0e-3)
@@ -1428,8 +1428,8 @@ subroutine test_debug_sums(error)
   integer :: k, n
 
   do k=1,2
-    call setup_test(fx, st, "it_debug"//to_string(k), [ character(len=80) :: 'UNIFORM_TEST_CG = 3.0', &
-        'DEBUG = '//merge('True ', 'False', k == 2) ])
+    call setup_test(fx, st, "it_debug"//to_string(k), ([ character(len=80) :: 'UNIFORM_TEST_CG = 3.0', &
+        'DEBUG = '//merge('True ', 'False', k == 2) ]))
     st%CS%En_restart_mode1(:,:,:,:) = 0.0
     st%CS%En_restart_mode1(lidx(fx, 4),ljdx(fx, 4),7,1) = 100.0 / J_per_int(fx)
     st%CS%En_restart_mode1(lidx(fx, 4),ljdx(fx, 4),1,1) = 50.0 / J_per_int(fx)

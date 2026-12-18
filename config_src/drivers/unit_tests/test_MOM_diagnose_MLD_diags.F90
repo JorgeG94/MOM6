@@ -2,7 +2,7 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
-!> Driver for the unit test of the diagnostics of the mixed layer depth diagnostics.
+!> Driver for the unit tests of the mixed layer depth diagnostics that do not read the posted values back.
 program test_MOM_diagnose_MLD_diags
 
 use MOM_diagnose_MLD_diags_tests, only : collect_tests

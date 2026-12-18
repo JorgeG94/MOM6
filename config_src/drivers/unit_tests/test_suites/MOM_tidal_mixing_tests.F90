@@ -146,11 +146,11 @@ subroutine begin(fx, c, name, params, no_h2, h2_scale, lee, amp, tide_E, pre_fil
   write_h2 = .true. ; if (present(no_h2)) write_h2 = .not.no_h2
   scale_h2 = 1.0 ; if (present(h2_scale)) scale_h2 = h2_scale
   if (write_h2) then
-    call test_fixture_init(fx, name, [character(len=60) :: 'EQN_OF_STATE = "LINEAR"', &
-                                      'H2_FILE = "'//name//'_h2.nc"', params])
+    call test_fixture_init(fx, name, ([character(len=60) :: 'EQN_OF_STATE = "LINEAR"', &
+                                      'H2_FILE = "'//name//'_h2.nc"', params]))
     call write_fields_file(fx, name//"_h2.nc", ["h2"], "m2", [scale_h2*h2_ref], [scale_h2*100.0], [scale_h2*400.0])
   else
-    call test_fixture_init(fx, name, [character(len=60) :: 'EQN_OF_STATE = "LINEAR"', params])
+    call test_fixture_init(fx, name, ([character(len=60) :: 'EQN_OF_STATE = "LINEAR"', params]))
   endif
   if (present(lee)) call write_fields_file(fx, name//"_lee.nc", ["TKE_input"], "W m-2", [lee(1)], [lee(2)], [lee(3)])
   if (present(amp)) call write_fields_file(fx, name//"_amp.nc", ["tideamp"], "m s-1", [amp(1)], [amp(2)], [amp(3)])

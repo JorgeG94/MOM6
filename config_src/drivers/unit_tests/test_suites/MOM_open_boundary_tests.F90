@@ -393,9 +393,9 @@ subroutine test_options(error)
   integer :: n
 
   do n=1,5
-    call begin_case(fx, "obc_vort_"//trim(names(n)), [character(len=100) :: 'OBC_NUMBER_OF_SEGMENTS = 1', &
+    call begin_case(fx, "obc_vort_"//trim(names(n)), ([character(len=100) :: 'OBC_NUMBER_OF_SEGMENTS = 1', &
                     'OBC_SEGMENT_001 = "I=N,J=0:N,GRADIENT"', 'OBC_VORTICITY_CONFIG = '//trim(names(n)), &
-                    'OBC_STRAIN_CONFIG = '//trim(names(6-n)), 'OBC_ZERO_BIHARMONIC = True'], cs)
+                    'OBC_STRAIN_CONFIG = '//trim(names(6-n)), 'OBC_ZERO_BIHARMONIC = True']), cs)
     call check(error, cs%OBC%vorticity_config, vort(n), more="vorticity configuration "//trim(names(n)))
     call check(error, cs%OBC%strain_config, strn(6-n), more="strain configuration "//trim(names(6-n)))
     call check(error, cs%OBC%zero_biharmonic, .true., more="OBC_ZERO_BIHARMONIC")
@@ -1106,7 +1106,7 @@ subroutine test_tracer_reservoirs(error)
       case (3) ; lines = [character(len=100) :: 'OBC_TRACER_RESERVOIR_LENGTH_SCALE_OUT = -1.0', &
                           'OBC_TRACER_RESERVOIR_LENGTH_SCALE_IN = -1.0']
     end select
-    call setup_obc_state(fx, st, "obc_res_"//trim(mode_name(mode)), [character(len=100) :: data_segments, lines])
+    call setup_obc_state(fx, st, "obc_res_"//trim(mode_name(mode)), ([character(len=100) :: data_segments, lines]))
     OBC => st%cs%OBC
     io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
     associate (G => fx%G, GV => fx%GV, US => fx%US)
@@ -1266,7 +1266,7 @@ subroutine test_copy_restarts(error)
   do i=1,size(data_segments)
     if (data_segments(i)(1:14) /= 'OBC_RAD_VEL_WT') then ; n = n + 1 ; lines(n) = data_segments(i) ; endif
   enddo
-  call setup_obc_state(fx, st, "obc_copy", [character(len=100) :: lines(1:n), 'OBC_RAD_VEL_WT = 0.5'])
+  call setup_obc_state(fx, st, "obc_copy", ([character(len=100) :: lines(1:n), 'OBC_RAD_VEL_WT = 0.5']))
   OBC => st%cs%OBC
   io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
   associate (G => fx%G, GV => fx%GV, US => fx%US)

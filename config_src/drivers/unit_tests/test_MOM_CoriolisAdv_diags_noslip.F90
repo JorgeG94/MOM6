@@ -3,7 +3,9 @@
 ! SPDX-License-Identifier: Apache-2.0
 
 !> Driver for the unit test of the diagnostics of the Coriolis and advection terms, with the no-slip
-!! boundary condition, which also sets the vorticity of the Stokes drift at the boundaries.
+!! boundary condition, which doubles the vorticity at the vorticity points on land boundaries.  The diagnostics of
+!! the Stokes drift part of the vortex force use that doubled vorticity of the Stokes drift with either boundary
+!! condition, so with this driver they match the vorticity of the momentum equations at land corners.
 program test_MOM_CoriolisAdv_diags_noslip
 
 use MOM_CoriolisAdv_diags_tests, only : collect_tests, diag_no_slip

@@ -3,7 +3,7 @@
 ! SPDX-License-Identifier: Apache-2.0
 
 !> Driver for the unit test of the diagnostics of the Coriolis and advection terms, with the Arakawa and Hsu
-!! scheme, whose vortex force diagnostics have another form.
+!! scheme, whose stencil the vortex force diagnostics use for every scheme but Sadourny's energy scheme.
 program test_MOM_CoriolisAdv_diags_hsu
 
 use MOM_CoriolisAdv_diags_tests, only : collect_tests, diag_scheme

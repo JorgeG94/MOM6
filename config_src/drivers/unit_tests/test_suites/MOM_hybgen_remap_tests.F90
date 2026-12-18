@@ -57,18 +57,21 @@ subroutine collect_tests(tests)
     new_unittest("PLM treats multiple fields independently", test_plm_fields), &
     new_unittest("PPM constant data have constant edges", test_ppm_constant), &
     new_unittest("PPM is exact for linear data on uniform and nonuniform grids", test_ppm_linear), &
+    new_unittest("PPM edge values are exact for a cubic on a nonuniform grid", test_ppm_cubic), &
+    new_unittest("PPM slope limiter hand-checked column", test_ppm_limiter), &
     new_unittest("PPM step and extremum data use PCM", test_ppm_step_extremum), &
     new_unittest("PPM parabolas are monotonic", test_ppm_monotone), &
     new_unittest("PPM PCM_lay and thin layers use PCM", test_ppm_pcm_thin), &
     new_unittest("PPM is symmetric under reversing the column", test_ppm_reversal), &
     new_unittest("WENO constant data have constant edges", test_weno_constant), &
     new_unittest("WENO is exact for linear data on uniform and nonuniform grids", test_weno_linear), &
+    new_unittest("WENO is exact for a quadratic and keeps its weights for a cubic", test_weno_quadratic_cubic), &
     new_unittest("WENO step and extremum data use PCM", test_weno_step_extremum), &
     new_unittest("WENO parabolas are monotonic", test_weno_monotone), &
     new_unittest("WENO PCM_lay and thin layers use PCM", test_weno_pcm_thin), &
     new_unittest("WENO is symmetric under reversing the column", test_weno_reversal), &
     new_unittest("PLM_hybgen reconstruction agrees with hybgen_plm_coefs", test_plm_vs_recon1d), &
-    new_unittest("PPM_hybgen_v1 reconstruction agrees with hybgen_ppm_coefs for linear data", test_ppm_vs_recon1d), &
+    new_unittest("PPM_reconstruction keeps the hybgen_ppm_coefs edges of linear data", test_ppm_vs_recon1d), &
     new_unittest("PPM consistency check flags damaged reconstructions", test_ppm_check), &
     new_unittest("PPM_CWK position of a value in a cell with equal edge values", test_ppm_cwk_flat_cell), &
     new_unittest("Remapping with the hybgen schemes conserves the column integral", test_remap_conservation) ]
@@ -87,6 +90,34 @@ subroutine cell_centers(dp, xc, xi)
     xc(k) = 0.5*(xi(k) + xi(k+1))
   enddo
 end subroutine cell_centers
+
+!> The cubic f(x) = 1 + 0.5x + 0.03x**2 + c3*x**3 [A], used with c3 = 0.002 and, as a quadratic, with c3 = 0
+real function poly3(x, c3)
+  real, intent(in) :: x  !< Position [H]
+  real, intent(in) :: c3 !< The cubic coefficient [A H-3]
+  poly3 = 1.0 + x*(0.5 + x*(0.03 + x*c3))
+end function poly3
+
+!> Return the cell averages of poly3 on the layers dp, from its antiderivative [A]
+subroutine poly3_column(dp, c3, s, xi)
+  real, intent(in)  :: dp(nk) !< Layer thicknesses [H]
+  real, intent(in)  :: c3 !< The cubic coefficient [A H-3]
+  real, intent(out) :: s(nk) !< The cell averages [A]
+  real, intent(out) :: xi(nk+1) !< Interface positions [H]
+  real :: xc(nk) ! Cell center positions [H]
+  integer :: k
+
+  call cell_centers(dp, xc, xi)
+  do k=1,nk
+    s(k) = (anti(xi(k+1)) - anti(xi(k))) / dp(k)
+  enddo
+contains
+  !> The antiderivative of poly3 [A H]
+  real function anti(x)
+    real, intent(in) :: x !< Position [H]
+    anti = x*(1.0 + x*(0.25 + x*(0.01 + x*0.25*c3)))
+  end function anti
+end subroutine poly3_column
 
 !> Return the column s(k) = a + g*xc(k), the cell averages of a linear function [A]
 subroutine linear_column(dp, a, g, s, xi)
@@ -250,6 +281,7 @@ subroutine test_plm_pcm_thin(error)
   real :: dp(nk) ! Layer thicknesses [H]
   logical :: pcm(nk) ! True for layers to be reconstructed with PCM
   real :: expected(nk) ! The expected slopes [A]
+  integer :: k
 
   s(:,1) = s_mono
   call hybgen_plm_coefs(s, dp_nu, slope_ref, nk, 1, thin)
@@ -266,6 +298,10 @@ subroutine test_plm_pcm_thin(error)
   call hybgen_plm_coefs(s, dp, slope, nk, 1, thin)
   call check_real(error, slope(4,1), 0.0, thr=0.0, more="massless layer")
   call check_real(error, slope(6,1), 0.0, thr=0.0, more="layer with dpi == thin")
+  ! The layers next to the massless and thin layers have finite slopes.
+  do k=3,7,2
+    call check(error, abs(slope(k,1)) < huge(1.0), .true., more="finite slope next to them, layer "//to_string(k))
+  enddo
   ! Layers 1, 2 and 8 do not neighbor the changed layers, so their slopes are those of the original column.
   call check_real_array(error, slope([1,2,8],1), slope_ref([1,2,8],1), thr=0.0, &
                         more="slopes away from the massless and thin layers")
@@ -324,7 +360,8 @@ end subroutine test_ppm_constant
 !> The explicit fourth-order edge value estimate and Colella's slope estimate are exact for cell averages
 !! of a linear function, even with nonuniform layers (as(k) = G*dp(k)), and the monotonicity limiter does
 !! nothing because a6 = 0.  The end layers and the outer sides of the next layers in are PCM-like, so the
-!! interior layers 3 to nk-2 are examined.  On a smooth parabola this is exact to higher order.
+!! interior layers 3 to nk-2 are examined.  For linear data the fourth-order correction term vanishes, so
+!! test_ppm_cubic tests it.
 subroutine test_ppm_linear(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   real :: s(nk,1), edges(nk,2,1) ! Cell averages and PPM edge values [A]
@@ -353,6 +390,46 @@ subroutine test_ppm_linear(error)
     enddo
   enddo
 end subroutine test_ppm_linear
+
+!> The PPM edge values are fourth-order accurate, so they are exact for cell averages of a cubic on a nonuniform
+!! grid, where the fourth-order correction term (which vanishes for linear data) and Colella's slope both matter.
+!! No limiter acts on this smooth, monotonic column in the interior layers 3 to nk-2.
+subroutine test_ppm_cubic(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  real :: s(nk,1), edges(nk,2,1) ! Cell averages and PPM edge values [A]
+  real :: xi(nk+1) ! Interface positions [H]
+  integer :: k
+
+  call poly3_column(dp_nu, 0.002, s(:,1), xi)
+  call hybgen_ppm_coefs(s, dp_nu, edges, nk, 1, thin)
+  do k=3,nk-2
+    call check_real(error, edges(k,1,1), poly3(xi(k), 0.002), thr=tol, more="cubic top edge, layer "//to_string(k))
+    call check_real(error, edges(k,2,1), poly3(xi(k+1), 0.002), thr=tol, &
+                    more="cubic bottom edge, layer "//to_string(k))
+  enddo
+end subroutine test_ppm_cubic
+
+!> In this column the slope limiter of hybgen_ppm_coefs is active: in layer 2, twice the one-sided slope (0.2) is
+!! smaller than Colella's slope (2.5).  The edge values of layers 3 to 7 were recorded with this version of the code
+!! (gfortran 13); they change by up to 0.77 if the limiter is removed (layer 3 then gives 4.100 and 5.450).
+subroutine test_ppm_limiter(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  real :: s(nk,1), edges(nk,2,1) ! Cell averages and PPM edge values [A]
+  real :: dp(nk) ! Layer thicknesses [H]
+  real, parameter :: e_top(3:7) = [4.8666666666666671, 5.0666666666666664, 5.1333333333333337, &
+                                   7.8999999999999986, 8.0500000000000007] ! Recorded top edge values [A]
+  real, parameter :: e_bot(3:7) = [5.0666666666666664, 5.1333333333333337, 5.3333333333333339, &
+                                   8.0500000000000007, 8.1999999999999957] ! Recorded bottom edge values [A]
+  integer :: k
+
+  dp(:) = 1.0
+  s(:,1) = [0.0, 0.1, 5.0, 5.1, 5.2, 8.0, 8.1, 9.0]
+  call hybgen_ppm_coefs(s, dp, edges, nk, 1, thin)
+  do k=3,7
+    call check_real(error, edges(k,1,1), e_top(k), thr=tol, more="limited top edge, layer "//to_string(k))
+    call check_real(error, edges(k,2,1), e_bot(k), thr=tol, more="limited bottom edge, layer "//to_string(k))
+  enddo
+end subroutine test_ppm_limiter
 
 !> A monotone step, and a column with a local extremum in every interior layer, have PCM edges, as
 !! the limiter flattens any layer for which (s(k+1)-s(k))*(s(k)-s(k-1)) <= 0.
@@ -479,6 +556,35 @@ subroutine test_weno_linear(error)
   enddo
 end subroutine test_weno_linear
 
+!> For linear data the WENO curvature vanishes and the choice of weights makes no difference, so this test uses a
+!! quadratic, for which the scheme is exact (this tests the curvature correction), and a cubic, for which it is not
+!! (errors of about 3.5e-3) and the weights matter.  The cubic edge values of layers 3 to 6 were recorded with this
+!! version of the code (gfortran 13); with the opposite weighting or equal weights they change by up to 8e-3.
+subroutine test_weno_quadratic_cubic(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  real :: s(nk,1), edges(nk,2,1) ! Cell averages and WENO edge values [A]
+  real :: xi(nk+1) ! Interface positions [H]
+  real, parameter :: e_top(3:6) = [2.8232697945512926, 3.2040249594459507, 4.5034720126327761, &
+                                   7.9435262140025644] ! Recorded top edge values for the cubic [A]
+  real, parameter :: e_bot(3:6) = [3.2040249594459507, 4.5034720126327761, 7.9435262140025644, &
+                                   9.3879884518600960] ! Recorded bottom edge values for the cubic [A]
+  integer :: k
+
+  call poly3_column(dp_nu, 0.0, s(:,1), xi)
+  call hybgen_weno_coefs(s, dp_nu, edges, nk, 1, thin)
+  do k=3,nk-2
+    call check_real(error, edges(k,1,1), poly3(xi(k), 0.0), thr=tol, more="quadratic top edge, layer "//to_string(k))
+    call check_real(error, edges(k,2,1), poly3(xi(k+1), 0.0), thr=tol, &
+                    more="quadratic bottom edge, layer "//to_string(k))
+  enddo
+  call poly3_column(dp_nu, 0.002, s(:,1), xi)
+  call hybgen_weno_coefs(s, dp_nu, edges, nk, 1, thin)
+  do k=3,nk-2
+    call check_real(error, edges(k,1,1), e_top(k), thr=tol, more="cubic top edge, layer "//to_string(k))
+    call check_real(error, edges(k,2,1), e_bot(k), thr=tol, more="cubic bottom edge, layer "//to_string(k))
+  enddo
+end subroutine test_weno_quadratic_cubic
+
 !> A sharp monotone step is preserved as PCM (the limited slopes at the edges next to a plateau vanish),
 !! and layers at a local extremum of the data are PCM.
 subroutine test_weno_step_extremum(error)
@@ -580,9 +686,10 @@ subroutine test_plm_vs_recon1d(error)
   enddo
 end subroutine test_plm_vs_recon1d
 
-!> The PPM_hybgen_v1 reconstruction, which reproduces the PPM_HYBGEN scheme, applies a second set of
-!! limiters after hybgen_ppm_coefs, so only cases where the original has no limiting, i.e. cell
-!! averages of linear data, are required to agree.
+!> PPM_hybgen_v1%reconstruct calls hybgen_ppm_coefs itself and then applies a second set of limiters in
+!! PPM_reconstruction, so both sides of this comparison get their edge values from the same function.  What this
+!! checks is that PPM_reconstruction leaves the edges of linear data unchanged; it is not an independent check of
+!! hybgen_ppm_coefs, which test_ppm_linear, test_ppm_cubic and test_ppm_limiter provide.
 subroutine test_ppm_vs_recon1d(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(PPM_hybgen_v1) :: r ! The reconstruction being compared
@@ -607,7 +714,7 @@ subroutine test_ppm_check(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(PPM_hybgen_v1) :: r ! The reconstruction being checked
   real :: u(5), h(5) ! Cell means [A] and widths [H]
-  real :: ul1, ur3 ! The saved edge values [A]
+  real :: ul1, ur1, ur3 ! The saved edge values [A]
 
   h(:) = 1.0 ; u = [1.0, 2.0, 3.0, 4.0, 5.0]
   call r%init(5, h_neglect=thin)
@@ -615,7 +722,7 @@ subroutine test_ppm_check(error)
   call check(error, .not. r%check_reconstruction(h, u), more="an intact reconstruction of monotonic data passes")
   call check(error, r%check_reconstruction(h, u + [0.0, 0.0, 1.0e-3, 0.0, 0.0]), &
              more="cell means that differ from the reconstructed ones are flagged")
-  ul1 = r%ul(1)
+  ul1 = r%ul(1) ; ur1 = r%ur(1)
   r%ul(1) = u(1) + 2.0 ! A left edge value above the mean while the right edge value is also above it
   r%ur(1) = u(1) + 0.5
   call check(error, r%check_reconstruction(h, u), more="an extremum inside the first cell is flagged")
@@ -623,7 +730,8 @@ subroutine test_ppm_check(error)
   call check(error, .not. r%check_reconstruction(h, u), more="an extremum inside the first cell is ignored when "// &
              "the end cells are not checked")
   r%check_end_cells = .true.
-  r%ul(1) = ul1
+  r%ul(1) = ul1 ; r%ur(1) = ur1
+  call check(error, .not. r%check_reconstruction(h, u), more="the restored reconstruction passes again")
   ur3 = r%ur(3)
   r%ur(3) = u(4) + 1.0 ! A right edge value beyond the mean of the next cell
   call check(error, r%check_reconstruction(h, u), more="an edge value beyond the next cell mean is flagged")

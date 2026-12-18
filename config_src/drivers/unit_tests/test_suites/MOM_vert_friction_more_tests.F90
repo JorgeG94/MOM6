@@ -476,8 +476,8 @@ subroutine check_shelf_obc(error, name, harmonic, label)
   integer :: i, j, k, ii, jj
   real, parameter :: tbl = 300.0
 
-  call vf_setup(fx, st, name, [ character(len=60) :: 'KV = 1.0e-3', 'HBBL = 150.0', merge('HARMONIC_VISC = True ', &
-                'HARMONIC_VISC = False', harmonic) ])
+  call vf_setup(fx, st, name, ([ character(len=60) :: 'KV = 1.0e-3', 'HBBL = 150.0', merge('HARMONIC_VISC = True ', &
+                'HARMONIC_VISC = False', harmonic) ]))
   allocate(st%forces%frac_shelf_u(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed), source=0.5)
   allocate(st%forces%frac_shelf_v(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB), source=0.5)
   allocate(st%visc%tbl_thick_shelf_u(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed), source=tbl*fx%US%m_to_Z)

@@ -59,7 +59,7 @@ subroutine test_tracer_diags(error)
   integer :: ids(6) ! The diagnostic ids of the control structure, to restore after the run without them
   integer :: i, j, nz
 
-  call test_fixture_init(fx, "ks_tracer_diags", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True'])
+  call test_fixture_init(fx, "ks_tracer_diags", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   call check(error, CS%id_Kd_shear > 0, more="Kd_shear is registered")
   call check(error, CS%id_TKE > 0, more="TKE_shear is registered")
@@ -112,8 +112,8 @@ subroutine test_vertex_diags(error)
   integer :: ids(7) ! The diagnostic ids of the control structure, to restore after the run without them
   integer :: nz, I0, J0
 
-  call test_fixture_init(fx, "ks_vertex_diags", [character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
-                                                 'VERTEX_SHEAR = True'])
+  call test_fixture_init(fx, "ks_vertex_diags", ([character(len=60) :: eos_lines, 'USE_JACKSON_PARAM = True', &
+                                                 'VERTEX_SHEAR = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3)
   call check(error, CS%KS_at_vertex, .true., more="vertex shear is on")
   call check(error, CS%id_Kd_shear > 0, more="Kd_shear is registered")

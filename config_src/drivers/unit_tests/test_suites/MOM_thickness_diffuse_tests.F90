@@ -296,7 +296,7 @@ subroutine setup(fx, st, name, lines, amp, ramp, mode, eos)
   integer,                 intent(in)    :: mode !< The pattern of the perturbations
   logical,                 intent(in)    :: eos  !< If true, the thermodynamics have an equation of state
 
-  call test_fixture_init(fx, name, [ character(len=60) :: eos_lines, lines ])
+  call test_fixture_init(fx, name, ([ character(len=60) :: eos_lines, lines ]))
   call set_state(fx, st, amp, ramp, mode, eos)
   call VarMix_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, st%VM)
   call thickness_diffuse_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, st%CDp, st%CS)
@@ -1239,11 +1239,11 @@ subroutine test_geometric(error)
   integer :: i, j, I1, J1, id
 
   do id=1,2
-    call setup(fx, st, "gm_geom"//int_str(id), std_lines(100.0, [character(len=60) :: 'USE_GME = True', &
+    call setup(fx, st, "gm_geom"//int_str(id), std_lines(100.0, ([character(len=60) :: 'USE_GME = True', &
                'USE_MEKE = True', 'USE_SIMPLER_EADY_GROWTH_RATE = True', 'USE_STORED_SLOPES = True', &
                'MEKE_GEOMETRIC = True', 'MEKE_GEOMETRIC_ALPHA = 0.1', &
                'MEKE_GEOMETRIC_EPSILON = 1.0e-6', 'USE_KH_IN_MEKE = True', &
-               merge('MEKE_GEOMETRIC_ANSWER_DATE = 20180101', 'MEKE_GEOMETRIC_ANSWER_DATE = 20250101', id == 1)]), &
+               merge('MEKE_GEOMETRIC_ANSWER_DATE = 20180101', 'MEKE_GEOMETRIC_ANSWER_DATE = 20250101', id == 1)])), &
                [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
     allocate(st%MEKE%Kh(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
     allocate(st%MEKE%Kh_diff(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
@@ -1546,8 +1546,8 @@ subroutine test_stanley(error)
   integer :: ic
 
   do ic=1,2
-    call setup(fx, st, "gm_stanley"//int_str(ic), std_lines(1.0e3, [character(len=60) :: &
-               flag('USE_STANLEY_GM', ic == 1), 'STOCH_EOS = True']), &
+    call setup(fx, st, "gm_stanley"//int_str(ic), std_lines(1.0e3, ([character(len=60) :: &
+               flag('USE_STANLEY_GM', ic == 1), 'STOCH_EOS = True'])), &
                [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
     allocate(varT(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.5)
     allocate(p_surf(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=1.0e5*fx%US%Pa_to_RL2_T2)
@@ -1575,11 +1575,11 @@ subroutine test_debug(error)
   integer :: ic
 
   do ic=1,4
-    call setup(fx, st, "gm_debug"//int_str(ic), std_lines(1.0e3, [character(len=60) :: &
+    call setup(fx, st, "gm_debug"//int_str(ic), std_lines(1.0e3, ([character(len=60) :: &
                flag('DEBUG', mod(ic,2) == 0), 'MEKE_GM_SRC_ALT = True', &
                merge('RESOLN_SCALED_KHTH = True ', 'RESOLN_SCALED_KHTH = False', ic > 2), &
                'USE_VARIABLE_MIXING = True', 'USE_STORED_SLOPES = True', 'USE_SIMPLER_EADY_GROWTH_RATE = True', &
-               'KHTH_SLOPE_CFF = 0.1']), [2.0, 2.0, 2.0, 2.0], 0.5, 1, .true.)
+               'KHTH_SLOPE_CFF = 0.1'])), [2.0, 2.0, 2.0, 2.0], 0.5, 1, .true.)
     allocate(st%MEKE%GM_src(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
     call run_varmix(fx, st)
     call run_gm(fx, st)

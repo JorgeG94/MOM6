@@ -104,8 +104,8 @@ subroutine test_thickness_file(error)
     stress_line = 'LEN_SIDE_STRESS = 0.0'
     if (pass == 2) stress_line = 'LEN_SIDE_STRESS = 140.0'
     call remove_files([character(len=40) :: "iinit_file_thick.nc"])
-    call test_fixture_init(fx, "iinit_file", [character(len=60) :: 'ICE_PROFILE_CONFIG = "FILE"', &
-        'ICE_THICKNESS_FILE = "iinit_file_thick.nc"', stress_line])
+    call test_fixture_init(fx, "iinit_file", ([character(len=60) :: 'ICE_PROFILE_CONFIG = "FILE"', &
+        'ICE_THICKNESS_FILE = "iinit_file_thick.nc"', stress_line]))
     allocate(h(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), a(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
     allocate(m(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), mm(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
     allocate(data(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,3), source=0.0)
@@ -114,7 +114,7 @@ subroutine test_thickness_file(error)
       data(fx%G%isc+n-1,:,2) = frac(n) * fx%G%areaT(fx%G%isc+n-1,fx%G%jsc) * fx%US%L_to_m**2
       data(fx%G%isc+n-1,:,3) = melt(n)
     enddo
-    call write_T_file(fx, "iinit_file_thick.nc", ["h_shelf      ", "area_shelf_h", "melt_mask   "], data)
+    call write_T_file(fx, "iinit_file_thick.nc", ["h_shelf     ", "area_shelf_h", "melt_mask   "], data)
     call initialize_ice_thickness(h, a, m, mm, fx%G, fx%G, fx%US, fx%PF)
     j = fx%G%jsc + 1
     if (pass == 1) then

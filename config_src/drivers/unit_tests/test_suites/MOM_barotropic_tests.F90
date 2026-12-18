@@ -315,7 +315,7 @@ end subroutine end_bt
 
 !> Advance the standing wave recurrence of the barotropic scheme, for a zonal sea surface height of a*cos(kx) and a
 !! zonal velocity of U*sin(kx), with the transports found from the old and new velocities as the solver does.
-subroutine wave_recurrence(n_tot, nstep, dtbt, K, D, g, be, project, a, U, a_pred, aPF0, aPF1, dyn)
+subroutine wave_recurrence(n_tot, nstep, dtbt, K, D, g, be, project, a, U, a_pred, aPF0, aPF1, dyn, rem)
   integer, intent(in)  :: n_tot   !< The number of barotropic time steps
   integer, intent(in)  :: nstep   !< The number of barotropic time steps in a baroclinic step
   real,    intent(in)  :: dtbt    !< The barotropic time step [T ~> s]
@@ -336,22 +336,26 @@ subroutine wave_recurrence(n_tot, nstep, dtbt, K, D, g, be, project, a, U, a_pre
   real,    intent(in)  :: aPF1    !< The amplitude of the height that the input pressure force used at the end
                                   !! of the baroclinic step [H ~> m or kg m-2]
   real,    intent(in)  :: dyn     !< The coefficient of the dynamic surface pressure [L2 T-2 H-1 ~> m s-2]
+  real, optional, intent(in) :: rem !< The fraction of the velocity that remains after the update of each step,
+                                  !! as a linear wave drag gives, which is 1 by default [nondim]
   ! Local variables
   real :: trans ! The amplitude of the velocity used for the transport [L T-1 ~> m s-1]
   real :: a_div ! The amplitude of the predicted height [H ~> m or kg m-2]
   real :: aPF ! The amplitude of the height that the input pressure force used [H ~> m or kg m-2]
+  real :: q   ! The fraction of the velocity that remains after each step [nondim]
   integer :: n
 
+  q = 1.0 ; if (present(rem)) q = rem
   do n=1,n_tot
     aPF = aPF0 + (aPF1 - aPF0) * (real(n) / real(nstep))
     a_div = a(n-1) - dtbt * (D * K * U(n-1))
     if (project) then
       a_pred(n) = a(n-1)
-      U(n) = U(n-1) + dtbt * (K * ((g * (a_pred(n) - aPF)) + (dyn * (a_div - a(n-1)))))
+      U(n) = q * (U(n-1) + dtbt * (K * ((g * (a_pred(n) - aPF)) + (dyn * (a_div - a(n-1))))))
       trans = (1.0+be) * U(n) - be * U(n-1)
     else
       a_pred(n) = a_div
-      U(n) = U(n-1) + dtbt * (K * ((g * (a_pred(n) - aPF)) + (dyn * (a_div - a(n-1)))))
+      U(n) = q * (U(n-1) + dtbt * (K * ((g * (a_pred(n) - aPF)) + (dyn * (a_div - a(n-1))))))
       trans = be * U(n) + (1.0-be) * U(n-1)
     endif
     a(n) = a(n-1) - dtbt * (D * K * trans)
@@ -477,17 +481,33 @@ subroutine test_split_off(error)
   ! Local variables
   type(test_fixture_type), target :: fx ! The model setup
   type(bt_state) :: st ! The barotropic solver and its state
+  real :: dtbt_sentinel ! A time step that the routines must leave alone [T ~> s]
 
   call init_bt(fx, st, "bt_split_off", [character(len=60) :: 'SPLIT = False'])
   call start_bt(fx, st)
-  call check(error, .not.st%calc_dtbt .or. st%calc_dtbt, "initialization returns", more="split off")
+  ! barotropic_init returns as soon as it has read SPLIT = False, before it sets its intent(out) argument calc_dtbt,
+  ! so st%calc_dtbt is formally undefined here (bug #206) and is not checked.  The early return also leaves the
+  ! arrays of the control structure unallocated, which the checks below use to show that the other routines return
+  ! early too.
+  call check(error, .not.allocated(st%CS%frhatu), "initialization allocates nothing", more="split off, frhatu")
+  call check(error, .not.allocated(st%CS%eta_cor), "initialization allocates nothing", more="split off, eta_cor")
   st%eta_out(:,:) = -1.0 ; st%acc_u(:,:,:) = -2.0
   call btcalc(st%h, fx%G, fx%GV, st%CS)
+  call check(error, .not.allocated(st%CS%frhatu), "btcalc sets no layer fractions", more="split off, btcalc")
   call bt_mass_source(st%h, st%eta, .true., fx%G, fx%GV, st%CS)
+  call check(error, .not.allocated(st%CS%eta_cor), "bt_mass_source sets no correction", more="split off, eta_cor")
+  dtbt_sentinel = 123.0 * fx%US%s_to_T
+  st%CS%dtbt = dtbt_sentinel ; st%CS%dtbt_max = dtbt_sentinel
   call set_dtbt(fx%G, fx%GV, fx%US, st%CS, pbce=st%pbce)
+  call check_real(error, st%CS%dtbt * fx%US%T_to_s, 123.0, more="set_dtbt leaves the time step alone")
+  call check_real(error, st%CS%dtbt_max * fx%US%T_to_s, 123.0, more="set_dtbt leaves the maximum time step alone")
   call step_bt(fx, st)
   call check_real(error, maxval(st%eta_out), -1.0, more="btstep leaves eta_out alone without split time stepping")
+  call check_real(error, minval(st%eta_out), -1.0, more="btstep leaves eta_out alone without split time stepping")
   call check_real(error, maxval(st%acc_u), -2.0, more="btstep leaves the accelerations alone without split stepping")
+  call check_real(error, maxval(abs(st%uhbtav)), 0.0, more="btstep sets no transports without split stepping")
+  ! barotropic_end would deallocate arrays that the early return of barotropic_init never allocated, so it must not
+  ! be called for this control structure.
   st%ready = .false.
   call end_bt(fx, st)
 end subroutine test_split_off
@@ -502,7 +522,7 @@ subroutine test_init(error)
   real :: gtot ! The estimate of the total reduced gravity [L2 H-1 T-2 ~> m s-2]
   real :: dtbt_max ! The expected maximum time step [T ~> s]
   real :: dx, dy, D ! The grid spacings and the depth [L], [L], [Z ~> m]
-  integer :: i, j, k, isd, ied, jsd, jed, IsdB, IedB, JsdB, JedB
+  integer :: k, isd, ied, jsd, jed, IsdB, IedB, JsdB, JedB
 
   call init_bt(fx, st, "bt_init", [character(len=60) :: 'USE_BT_CONT_TYPE = False', &
                'BT_THICK_SCHEME = ARITHMETIC'])
@@ -662,7 +682,10 @@ subroutine test_btcalc(error)
   real :: hb ! The thickness of a layer used to find the expected fraction [H ~> m or kg m-2]
   real :: frac(5), tot ! The expected fractions of the layers [nondim] and a total thickness [H ~> m or kg m-2]
   real :: wt ! The weight of the arithmetic mean in the hybrid thickness [nondim]
-  integer :: i, j, k, is, js, iw1
+  real :: h_mid(5) ! The expected thicknesses of the layers at a u point [m]
+  real :: h_harm ! The harmonic mean thickness of a layer at a u point [m]
+  real :: tot_m ! The total of the expected thicknesses at a u point [m]
+  integer :: i, j, k, is, js
 
   ! Arithmetic means: the layers are thicker to the east, and more so in the lower layers.
   call init_bt(fx, st, "bt_btcalc", [character(len=60) :: 'USE_BT_CONT_TYPE = False', &
@@ -749,8 +772,9 @@ subroutine test_btcalc(error)
     st%h(i,j,k) = hm(k) * fx%GV%m_to_H ; st%h(i+1,j,k) = 0.8 * hm(k) * fx%GV%m_to_H
   enddo
   call btcalc(st%h, fx%G, fx%GV, st%CS)
-  ! The interfaces at the u point are 0, -180, -360, -540, -720 and -900 m, and the shallower bottom is at -800 m.
-  wt = (720.0 - 800.0 + 800.0 - 720.0 + 80.0) / 180.0 ! The part of the fifth layer above -800 m, 80 m, over 180 m
+  ! The interfaces at the u point are 0, -180, -360, -540, -720 and -900 m, measured down from the mean of the two
+  ! bottom depths, and the shallower bottom is at -800 m.
+  wt = 80.0 / 180.0 ! The part of the fifth layer above -800 m, which is 80 m of its 180 m
   hb = wt * (180.0 * fx%GV%m_to_H) + (1.0 - wt) * (2.0 * 200.0 * 160.0 / 360.0 * fx%GV%m_to_H)
   tot = 4.0 * 180.0 * fx%GV%m_to_H + hb
   frac(1:4) = 180.0 * fx%GV%m_to_H / tot ; frac(5) = hb / tot
@@ -759,14 +783,36 @@ subroutine test_btcalc(error)
                     more="hybrid zonal fraction above, at and below the shallower bottom")
   enddo
   call check_real(error, sum(st%CS%frhatu(i,j,:)), 1.0, rel=.true., thr=1.0e-12, more="hybrid fractions sum to 1")
-  ! A column that is entirely below the shallower bottom of the pair has the harmonic mean thicknesses.
+  ! With the bottom of the eastern column at 100 m, the bottom of the u point is at -550 m and its interfaces are at
+  ! -550, -370, -190, -10, 170 and 350 m, while the shallower bottom is at -100 m.  Layers 1 and 2 are above the
+  ! shallower bottom and have the arithmetic mean thickness of 180 m, layers 4 and 5 are below it and have the
+  ! harmonic mean thickness of 2*200*160/360 = 177.78 m, and layer 3 straddles it with 90 m of its 180 m above it,
+  ! so its thickness is the mean of the two, and its fraction is exactly 1/5.
   fx%G%bathyT(i+1,j) = 100.0 * fx%US%m_to_Z
   call btcalc(st%h, fx%G, fx%GV, st%CS)
-  tot = 0.0
-  do k=1,5 ; tot = tot + 2.0 * st%h(i,j,k) * st%h(i+1,j,k) / (st%h(i,j,k) + st%h(i+1,j,k)) ; enddo
-  call check_real(error, st%CS%frhatu(i,j,3), (2.0 * st%h(i,j,3) * st%h(i+1,j,3) / &
-                  (st%h(i,j,3) + st%h(i+1,j,3))) / tot, rel=.true., thr=1.0e-10, &
-                  more="hybrid fraction is the harmonic mean for layers below the shallower bottom")
+  h_harm = 2.0 * 200.0 * 160.0 / 360.0
+  h_mid(1:2) = 180.0 ; h_mid(3) = 0.5 * (180.0 + h_harm) ; h_mid(4:5) = h_harm
+  tot_m = (2.0 * 180.0 + h_mid(3)) + 2.0 * h_harm
+  frac(:) = h_mid(:) / tot_m ! These are 0.20124, 0.20124, 0.2, 0.19876 and 0.19876.
+  do k=1,5
+    call check_real(error, st%CS%frhatu(i,j,k), frac(k), rel=.true., thr=1.0e-10, &
+                    more="hybrid zonal fractions with 2 layers above, 1 at and 2 below the shallower bottom")
+  enddo
+  ! A consistent column of 5 layers of 20 m over the bottom at 100 m: the interfaces at the u point are at -550,
+  ! -440, -330, -220, -110 and 0 m, so the lower 4 layers are entirely below the shallower bottom and have the
+  ! harmonic mean thickness of 2*200*20/220 = 36.36 m, and the top layer has 100 m of its 110 m above the shallower
+  ! bottom, so its weight on the arithmetic mean is 10/11.
+  do k=1,5 ; st%h(i+1,j,k) = 20.0 * fx%GV%m_to_H ; enddo
+  call btcalc(st%h, fx%G, fx%GV, st%CS)
+  h_harm = 2.0 * 200.0 * 20.0 / 220.0
+  wt = 100.0 / 110.0
+  h_mid(1) = wt * 110.0 + (1.0 - wt) * h_harm ; h_mid(2:5) = h_harm
+  tot_m = h_mid(1) + 4.0 * h_harm
+  frac(:) = h_mid(:) / tot_m ! These are 0.41528 and 4 times 0.14618.
+  do k=1,5
+    call check_real(error, st%CS%frhatu(i,j,k), frac(k), rel=.true., thr=1.0e-10, &
+                    more="hybrid zonal fractions are harmonic means below the shallower bottom")
+  enddo
   fx%G%bathyT(i+1,j) = b_sav
   call end_bt(fx, st)
 
@@ -781,8 +827,10 @@ subroutine test_btcalc(error)
     st%h(i,j,k) = 200.0 * fx%GV%m_to_H ; st%h(i,j+1,k) = 160.0 * fx%GV%m_to_H
   enddo
   call btcalc(st%h, fx%G, fx%GV, st%CS)
-  call check_real(error, st%CS%frhatv(i,j,5), hb / tot * 0.0 + (wt * 180.0 + (1.0-wt) * 2.0*200.0*160.0/360.0) / &
-                  (4.0*180.0 + wt * 180.0 + (1.0-wt) * 2.0*200.0*160.0/360.0), rel=.true., thr=1.0e-10, &
+  ! As for the zonal case above, the fifth layer has 80 m of its 180 m above the shallower bottom.
+  wt = 80.0 / 180.0
+  call check_real(error, st%CS%frhatv(i,j,5), (wt * 180.0 + (1.0-wt) * 2.0*200.0*160.0/360.0) / &
+                  (4.0*180.0 + (wt * 180.0 + (1.0-wt) * 2.0*200.0*160.0/360.0)), rel=.true., thr=1.0e-10, &
                   more="hybrid meridional fraction of the layer that straddles the shallower bottom")
   fx%G%bathyT(i,j+1) = b_sav
   call end_bt(fx, st)
@@ -858,6 +906,7 @@ subroutine test_mass_source_bound(error)
   type(test_fixture_type), target :: fx ! The model setup
   type(bt_state) :: st ! The barotropic solver and its state
   real :: bound ! The expected limit on the correction [H ~> m or kg m-2]
+  real :: vol ! The expected change in the volume of the domain [m3]
   integer :: i, j, k
 
   call init_bt(fx, st, "bt_mass_source_bound", [character(len=60) :: 'USE_BT_CONT_TYPE = False', &
@@ -880,6 +929,21 @@ subroutine test_mass_source_bound(error)
                   more="correction is limited to the rate times the time step")
   call check(error, st%CS%eta_cor(fx%G%isc+1,fx%G%jsc+1) < 0.5*0.7*fx%GV%m_to_H, "the bound reduces the correction", &
              more="bound vs correction")
+  ! A cell next to a wall has only 3 open faces, so its bound is 3/4 of that of an interior cell.
+  call check_real(error, st%CS%eta_cor(fx%G%isc+1,fx%G%jsc), 0.75*bound, rel=.true., thr=1.0e-10, &
+                  more="the bound next to a wall counts only the open faces")
+  ! Without a filter, the source is the bounded correction over nstep in each of the nstep steps, so the volume of
+  ! the domain changes by exactly the sum of the bounded corrections, which is the time step times 0.1*MAXVEL times
+  ! the total area of the open faces of the cells, counted once for each of the two cells that share a face.
+  vol = 0.0
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    vol = vol + ((fx%G%mask2dCu(i-1,j) + fx%G%mask2dCu(i,j)) * fx%G%dyT(i,j) + &
+                 (fx%G%mask2dCv(i,j-1) + fx%G%mask2dCv(i,j)) * fx%G%dxT(i,j)) * fx%US%L_to_m
+  enddo ; enddo
+  vol = dt_s * (0.1 * 1.0e-6) * (fx%G%bathyT(fx%G%isc,fx%G%jsc) * fx%US%Z_to_m) * vol
+  call check_real(error, area_sum(fx%G, st%eta_out - eta_ref(fx)) * fx%GV%H_to_m * fx%US%L_to_m**2, vol, &
+                  rel=.true., thr=1.0e-10 + 1.0e-14 * abs(eta_ref(fx) * fx%GV%H_to_m) / (bound * fx%GV%H_to_m), &
+                  more="the bounded correction changes the volume of the domain by its sum")
   ! A sink is bound in the same way, with the sign kept.
   do k=1,fx%GV%ke
     st%h(:,:,k) = (fx%G%bathyT(:,:) * fx%GV%Z_to_H - 0.7 * fx%GV%m_to_H) / real(fx%GV%ke)
@@ -936,8 +1000,11 @@ subroutine test_rest(error)
                   more="sea surface height stays flat with a uniform flow")
   call check_real(error, maxval(abs(st%vhbtav(is:ie,js-1:je))) * fx%GV%H_to_m * fx%US%L_to_m**2 * fx%US%s_to_T, 0.0, &
                   thr=1.0e-8, more="no meridional transport with a uniform flow")
-  call check_real(error, minval(st%uhbtav(is-1:ie,js+1:je-1)) / st%uhbtav(is,js+1), 1.0, thr=1.0e-12, &
-                  more="uniform zonal transport")
+  call check_real(error, maxval(abs(st%uhbtav(is-1:ie,js:je) - st%uhbtav(is,js+1))) / abs(st%uhbtav(is,js+1)), 0.0, &
+                  thr=1.0e-12, more="uniform zonal transport")
+  call check_real(error, st%uhbtav(is,js+1) * fx%GV%H_to_m * fx%US%L_to_m**2 * fx%US%s_to_T, &
+                  0.3 * (fx%G%bathyT(is,js+1) * fx%US%Z_to_m) * (fx%G%dyCu(is,js+1) * fx%US%L_to_m), rel=.true., &
+                  thr=1.0e-10, more="the zonal transport is the velocity times the depth and the width")
   call end_bt(fx, st)
 end subroutine test_rest
 
@@ -993,8 +1060,8 @@ subroutine test_uniform_accel(error)
     call average_with_filter(nstep, dtbt, dt_filt, a, q, be, usum)
     call check_real(error, st%CS%ubtav(is,js+1) * fx%US%L_T_to_m_s, usum * fx%US%L_T_to_m_s, rel=.true., &
                     thr=1.0e-10, more="time-mean barotropic velocity of a uniform acceleration")
-    call check_real(error, st%CS%ubtav(is+3,js+2) / st%CS%ubtav(is,js+1), 1.0, thr=1.0e-12, &
-                    more="uniform barotropic velocity")
+    call check_real(error, maxval(abs(st%CS%ubtav(is-1:fx%G%iec,js:fx%G%jec) - st%CS%ubtav(is,js+1))) / &
+                    abs(st%CS%ubtav(is,js+1)), 0.0, thr=1.0e-12, more="uniform barotropic velocity")
     call check_real(error, st%uhbtav(is,js+1) * fx%GV%H_to_m * fx%US%L_to_m**2 * fx%US%s_to_T, &
                     usum * fx%US%L_T_to_m_s * 1000.0 * fx%G%dyCu(is,js+1) * fx%US%L_to_m, rel=.true., &
                     thr=1.0e-8, more="transport is the velocity times the depth and the width")
@@ -1073,7 +1140,7 @@ subroutine standing_wave(error, name, extra, be, project, filtered, cont_mode, t
   real, allocatable :: wt_eta(:), wt_accel(:), wt_trans(:) ! The weights of the time steps [nondim]
   real :: dx, k0, K, D, g, dtbt, dt_filt ! The grid spacing [L], the wave numbers [L-1], the thickness [H], gravity
                   ! [L2 H-1 T-2], the barotropic time step [T] and the half width of the filter [T]
-  real :: eta_exp, u_exp, uav_exp, etaav_exp, sum_eta, sum_acc, sum_tr, trans ! Expected values
+  real :: eta_exp, u_exp, uav_exp, etaav_exp, sum_acc, trans ! Expected values
   real :: xc, xf ! The positions of a tracer point and of the face to its east [L]
   real :: tl ! The relative tolerance of the comparisons [nondim]
   real :: dyn ! The coefficient of the dynamic surface pressure [L2 T-2 H-1 ~> m s-2]
@@ -1424,8 +1491,15 @@ subroutine geostrophic(error, name, extra, tol, adp_out)
                     thr=tol*1.0e-4, more="no stored zonal Coriolis acceleration")
     call check_real(error, maxval(abs(st%ADp%bt_pgf_u(is-1:ie,js:je,:))) * fx%US%L_T2_to_m_s2, 0.0, &
                     thr=tol*1.0e-4, more="no stored zonal pressure force acceleration")
-    call check_real(error, sum(st%ADp%diag_hfrac_u(is-1:ie,js:je,:)) / real(fx%GV%ke*(ie-is+2)*(je-js+1)), &
-                    1.0/real(fx%GV%ke), thr=1.0e-12, more="stored layer fractions at u points")
+    ! Each of the layers, which have the same thickness, has the fraction 1/nz at every u point.
+    call check_real(error, minval(st%ADp%diag_hfrac_u(is-1:ie,js:je,:)), 1.0/real(fx%GV%ke), thr=1.0e-12, &
+                    more="smallest stored layer fraction at u points")
+    call check_real(error, maxval(st%ADp%diag_hfrac_u(is-1:ie,js:je,:)), 1.0/real(fx%GV%ke), thr=1.0e-12, &
+                    more="largest stored layer fraction at u points")
+    call check_real(error, minval(st%ADp%diag_hfrac_v(is:ie,js:je-1,:)), 1.0/real(fx%GV%ke), thr=1.0e-12, &
+                    more="smallest stored layer fraction at open v points")
+    call check_real(error, maxval(st%ADp%diag_hfrac_v(is:ie,js:je-1,:)), 1.0/real(fx%GV%ke), thr=1.0e-12, &
+                    more="largest stored layer fraction at open v points")
     call check_real(error, minval(st%ADp%visc_rem_v(is:ie,js:je-1,:)), 1.0, thr=1.0e-12, &
                     more="stored viscous remnant at v points")
     deallocate(st%ADp%bt_pgf_u, st%ADp%bt_pgf_v, st%ADp%bt_cor_u, st%ADp%bt_cor_v, st%ADp%diag_hfrac_u, &
@@ -1598,13 +1672,128 @@ subroutine obc_specified(error, name, kind, extra, cont_mode)
 end subroutine obc_specified
 
 !> A fluid at rest with a quiescent exterior and a sea surface height of zero stays at rest with Flather and
-!! zero-gradient boundaries.
+!! zero-gradient boundaries, and a higher sea surface outside a Flather boundary drives an inflow through it.
 subroutine test_obc_rest(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  ! Local variables
+  real :: t_east(6), t_west(6), t_north(8), t_south(8) ! The transports through the Flather boundaries of the
+                     ! four directions in a baroclinic step, in each row or column [m3 s-1]
+  integer :: kind
 
   call obc_rest(error, "bt_obc_flather", 3, [character(len=60) :: 'USE_BT_CONT_TYPE = False', &
                 'BT_THICK_SCHEME = ARITHMETIC', 'DTBT = 300.0'], 0)
+  ! The first barotropic step has an exact inflow through each kind of Flather boundary.
+  do kind=3,6
+    call obc_flather_inflow(error, "bt_obc_flather_in", kind)
+  enddo
+  ! Over a whole baroclinic step the eastern and western, or northern and southern, Flather boundaries are mirror
+  ! images of each other, so their inflows have the same size and opposite signs.
+  call obc_flather_inflow(error, "bt_obc_flather_e", 3, t_east)
+  call obc_flather_inflow(error, "bt_obc_flather_w", 5, t_west)
+  call obc_flather_inflow(error, "bt_obc_flather_n", 4, t_north)
+  call obc_flather_inflow(error, "bt_obc_flather_s", 6, t_south)
+  call check(error, maxval(t_east) < 0.0, more="a higher sea surface outside drives a westward inflow in the east")
+  call check(error, maxval(t_north) < 0.0, more="a higher sea surface outside drives a southward inflow in the north")
+  call check_real(error, maxval(abs(t_east + t_west)) / abs(t_east(1)), 0.0, thr=1.0e-12, &
+                  more="the eastern and western Flather inflows are mirror images")
+  call check_real(error, maxval(abs(t_north + t_south)) / abs(t_north(1)), 0.0, thr=1.0e-12, &
+                  more="the northern and southern Flather inflows are mirror images")
 end subroutine test_obc_rest
+
+!> Step a fluid at rest with a flat sea surface, with the boundaries of a kind 3 to 6 of build_bt_obc, and a sea
+!! surface height of 0.1 m outside the Flather boundary.  Without trans_out, the step is a single barotropic step,
+!! in which the Flather velocity is found from the outgoing characteristic of the interior, which is at rest, and
+!! the incoming characteristic of the exterior, u = 0.5*((u_in + u_out) + (c/D)*(eta_in - eta_out)) for an eastern
+!! boundary, with the wave speed c = sqrt(g*D), so it is -0.5*sqrt(g/D)*0.1 m.  The transport through the face uses
+!! the weight BEBT of this new velocity, with the remaining weight on the velocity of 0 at the start of the step, so
+!! it is -BEBT*0.5*sqrt(g*D)*0.1 m*dy, and it is the only transport in the domain.  With trans_out, the step is a
+!! whole baroclinic step, and the time-mean transports through the Flather faces are returned.
+subroutine obc_flather_inflow(error, name, kind, trans_out)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  character(len=*), intent(in) :: name     !< A name for the test
+  integer,          intent(in) :: kind     !< The set of boundaries of build_bt_obc, from 3 to 6
+  real,   optional, intent(out) :: trans_out(:) !< The transports through the Flather faces in each row or column,
+                                           !! positive to the east or north [m3 s-1]
+  ! Local variables
+  type(test_fixture_type), target :: fx ! The model setup
+  type(bt_state) :: st ! The barotropic solver and its state
+  real, parameter :: ssh_out_m = 0.1 ! The sea surface height outside the Flather boundary [m]
+  real, parameter :: be = 0.2 ! The value of BEBT [nondim]
+  real :: D_m ! The depth [m]
+  real :: g_mks ! The gravitational acceleration [m s-2]
+  real :: Q_mks ! The factor that converts a transport to MKS units [m3 s-1 H-1 L-2 T ~> 1 or m3 kg-1]
+  real :: sgn ! The sign of the inflow, positive to the east or north [nondim]
+  real :: trans ! The expected transport through a face [m3 s-1]
+  real :: tr ! A transport through a face [m3 s-1]
+  integer :: n, i, j, is, ie, js, je, ff, fg
+
+  call init_bt(fx, st, name, [character(len=60) :: 'USE_BT_CONT_TYPE = False', 'BT_THICK_SCHEME = ARITHMETIC', &
+               'DTBT = 300.0', 'DT_BT_FILTER = 0.0', 'BT_PROJECT_VELOCITY = False', 'BEBT = 0.2'])
+  call build_bt_obc(fx, st, kind)
+  do n=1,st%OBC%number_of_segments ; if (st%OBC%segment(n)%Flather) then
+    st%OBC%segment(n)%SSH(:,:) = ssh_out_m * fx%US%m_to_Z
+  endif ; enddo
+  call start_bt(fx, st)
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
+  call set_eta(fx, st, 0)
+  if (present(trans_out)) then
+    call step_bt(fx, st)
+  else
+    call step_bt(fx, st, dt_in=dtbt_s)
+  endif
+  Q_mks = fx%GV%H_to_m * fx%US%L_to_m**2 * fx%US%s_to_T
+
+  ! The Flather face and the zero-gradient face of each kind, and the sign of an inflow through the Flather face.
+  select case (kind)
+    case (3) ; ff = is + 2 ; fg = is + 5 ; sgn = -1.0
+    case (4) ; ff = js + 1 ; fg = js + 3 ; sgn = -1.0
+    case (5) ; ff = is + 5 ; fg = is + 2 ; sgn = 1.0
+    case default ; ff = js + 3 ; fg = js + 1 ; sgn = 1.0
+  end select
+  if (present(trans_out)) then
+    trans_out(:) = 0.0
+    if ((kind == 3) .or. (kind == 5)) then
+      do j=js,je ; trans_out(j-js+1) = st%uhbtav(ff,j) * Q_mks ; enddo
+    else
+      do i=is,ie ; trans_out(i-is+1) = st%vhbtav(i,ff) * Q_mks ; enddo
+    endif
+  else
+    D_m = fx%G%bathyT(is,js) * fx%US%Z_to_m
+    g_mks = fx%GV%g_Earth * fx%US%L_T_to_m_s**2 * fx%US%m_to_Z
+    if ((kind == 3) .or. (kind == 5)) then
+      trans = sgn * be * 0.5 * sqrt(g_mks * D_m) * ssh_out_m * (fx%G%dyCu(ff,js) * fx%US%L_to_m)
+      do j=js,je
+        call check_real(error, st%uhbtav(ff,j) * Q_mks, trans, rel=.true., thr=1.0e-10, &
+                        more="first-step inflow through a zonal Flather face")
+        call check_real(error, st%uhbtav(fg,j) * Q_mks, 0.0, thr=1.0e-10*abs(trans), &
+                        more="no first-step transport through a zonal zero-gradient face")
+      enddo
+      tr = 0.0
+      do j=js,je ; do i=is-1,ie
+        if ((i /= ff) .and. (i /= fg)) tr = max(tr, abs(st%uhbtav(i,j) * Q_mks))
+      enddo ; enddo
+      call check_real(error, tr, 0.0, thr=1.0e-10*abs(trans), more="no first-step transport through interior faces")
+      tr = real(je - js + 1) * trans
+    else
+      trans = sgn * be * 0.5 * sqrt(g_mks * D_m) * ssh_out_m * (fx%G%dxCv(is,ff) * fx%US%L_to_m)
+      do i=is,ie
+        call check_real(error, st%vhbtav(i,ff) * Q_mks, trans, rel=.true., thr=1.0e-10, &
+                        more="first-step inflow through a meridional Flather face")
+        call check_real(error, st%vhbtav(i,fg) * Q_mks, 0.0, thr=1.0e-10*abs(trans), &
+                        more="no first-step transport through a meridional zero-gradient face")
+      enddo
+      tr = real(ie - is + 1) * trans
+    endif
+    ! The cells outside the boundaries do not change, so the inflow, which is negative at the eastern and northern
+    ! boundaries, raises the volume of the domain by its size times the time step.
+    call check_real(error, area_sum(fx%G, st%eta_out - eta_ref(fx)) * fx%GV%H_to_m * fx%US%L_to_m**2, &
+                    sgn * tr * dtbt_s, rel=.true., thr=1.0e-9, &
+                    more="the first-step inflow raises the volume of the domain")
+  endif
+  call free_bt_obc(st)
+  nullify(st%OBC)
+  call end_bt(fx, st)
+end subroutine obc_flather_inflow
 
 !> Step the solver with a pair of Flather and zero-gradient boundaries for a fluid at rest.
 subroutine obc_rest(error, name, kind, extra, cont_mode, averaging)
@@ -1636,16 +1825,23 @@ subroutine obc_rest(error, name, kind, extra, cont_mode, averaging)
 end subroutine obc_rest
 
 !> A uniform zonal velocity that is beyond the CFL limit that CFL_TRUNCATE sets is reduced to 0.95 of that limit,
-!! which is found with the baroclinic time step.
+!! which is found with the baroclinic time step, and the limit uses the area of the cell that the flow leaves.
 subroutine test_clip(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   ! Local variables
   type(test_fixture_type), target :: fx ! The model setup
   type(bt_state) :: st ! The barotropic solver and its state
+  real, allocatable :: area_sav(:,:)  ! The cell areas of the shared grid [L2 ~> m2]
+  real, allocatable :: Iarea_sav(:,:) ! The inverse cell areas of the shared grid [L-2 ~> m-2]
   real :: cfac_u ! The fraction of the limit to which the zonal velocity is clipped [nondim]
   real :: sgn ! The sign of the velocity [nondim]
   real :: vlim ! The limit on the meridional velocity [m s-1]
-  integer :: is, js, k, pass
+  real :: area_up ! The area of the cell upstream of a face [m2]
+  real :: fac ! The factor by which the area of a cell is changed [nondim]
+  real :: speed ! The magnitude of the initial velocities [m s-1]
+  real :: u_exp ! The expected velocity at a face [m s-1]
+  integer :: n_clip ! The number of zonal faces at which the velocity is expected to be clipped
+  integer :: i, j, is, ie, js, je, k, pass, i_up, j_up
   character(len=60) :: bug_line
 
   ! The zonal velocity is clipped to 0.95 of the limit, in either direction, by the bug that ASYMMETRIC_CLIP_BT_BUG
@@ -1654,9 +1850,9 @@ subroutine test_clip(error)
     sgn = 1.0 ; if (modulo(pass,2) == 0) sgn = -1.0
     cfac_u = 0.95 ; bug_line = 'ASYMMETRIC_CLIP_BT_BUG = True'
     if (pass > 2) then ; cfac_u = 0.9 ; bug_line = 'ASYMMETRIC_CLIP_BT_BUG = False' ; endif
-    call init_bt(fx, st, "bt_clip", [character(len=60) :: 'USE_BT_CONT_TYPE = False', &
+    call init_bt(fx, st, "bt_clip", ([character(len=60) :: 'USE_BT_CONT_TYPE = False', &
                  'BT_THICK_SCHEME = ARITHMETIC', 'DTBT = 300.0', 'CLIP_BT_VELOCITY = True', 'CFL_TRUNCATE = 0.5', &
-                 'DT_BT_FILTER = 0.0', bug_line])
+                 'DT_BT_FILTER = 0.0', bug_line]))
     call start_bt(fx, st)
     is = fx%G%isc ; js = fx%G%jsc
     do k=1,fx%GV%ke
@@ -1664,8 +1860,12 @@ subroutine test_clip(error)
       st%v(:,:,k) = sgn * 200.0 / fx%US%L_T_to_m_s
     enddo
     call step_bt(fx, st)
-    ! The limit on the velocity is 0.5 cells per baroclinic step, because the solver passes its baroclinic time step to
-    ! the truncation of the velocities in every barotropic step.
+    ! The limit on the velocity is 0.5 cells per baroclinic step (3000 s), which is 10 times stricter than a
+    ! barotropic CFL number of 0.5 per barotropic step (300 s), because btstep passes its baroclinic time step to
+    ! the truncation of the velocities in every barotropic step.  The description of CFL_TRUNCATE ("The value of the
+    ! CFL number that will cause velocity components to be truncated; instability can occur past 0.5.") does not say
+    ! which time step the CFL number uses, and the same parameter, with the same description, sets the truncation of
+    ! the layer velocities with the baroclinic time step in MOM_vert_friction, so this pins the current behavior.
     call check_real(error, st%CS%ubtav(is,js+2) * fx%US%L_T_to_m_s, &
                     sgn * cfac_u * 0.5 * fx%G%dxCu(is,js+2) * fx%US%L_to_m / dt_s, rel=.true., thr=1.0e-9, &
                     more="the clipped zonal velocity")
@@ -1676,6 +1876,64 @@ subroutine test_clip(error)
                more="the clipped meridional velocity does not exceed the limit")
     call check(error, maxval(sgn * st%CS%vbtav(is:fx%G%iec,js:fx%G%jec-1)) * fx%US%L_T_to_m_s >= 0.5*vlim, &
                more="the clipped meridional velocity is close to the limit")
+    call end_bt(fx, st)
+  enddo
+
+  ! On a grid in which the cells of one column are 1.5 times as large, and those of one row 1.25 times as large, the
+  ! test of the CFL number and the limit at each face use the area of the cell on its upstream side.  The cell areas
+  ! that the truncation uses are changed after the initialization, so the rest of the solver keeps the uniform
+  ! areas.  A single barotropic step that projects the velocity with a flat sea surface keeps the clipped velocity
+  ! exactly.  A speed of 1000 m s-1 is beyond the limits of all of the faces, which are at most 1.875*0.5*100 km in
+  ! 300 s, or 312.5 m s-1, while a speed of 200 m s-1 has a CFL number of 0.6 out of the cells of the original area,
+  ! but only 0.48 or less out of the larger cells, so that it is clipped only at the faces downstream of the cells of
+  ! the original area.
+  do pass=1,8
+    sgn = 1.0 ; if (modulo(pass,2) == 0) sgn = -1.0
+    cfac_u = 0.95 ; bug_line = 'ASYMMETRIC_CLIP_BT_BUG = True'
+    if (modulo((pass-1)/2, 2) == 1) then ; cfac_u = 0.9 ; bug_line = 'ASYMMETRIC_CLIP_BT_BUG = False' ; endif
+    speed = 1000.0 ; if (pass > 4) speed = 200.0
+    call init_bt(fx, st, "bt_clip_area", ([character(len=60) :: 'USE_BT_CONT_TYPE = False', &
+                 'BT_THICK_SCHEME = ARITHMETIC', 'DTBT = 300.0', 'CLIP_BT_VELOCITY = True', 'CFL_TRUNCATE = 0.5', &
+                 'DT_BT_FILTER = 0.0', 'BT_PROJECT_VELOCITY = True', bug_line]))
+    call start_bt(fx, st)
+    is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
+    allocate(area_sav, source=fx%G%areaT) ; allocate(Iarea_sav, source=fx%G%IareaT)
+    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+      fac = 1.0
+      if (iw(fx%G, i) == is+3) fac = 1.5 * fac
+      if (j == js+2) fac = 1.25 * fac
+      fx%G%areaT(i,j) = fac * area_sav(i,j) ; fx%G%IareaT(i,j) = Iarea_sav(i,j) / fac
+    enddo ; enddo
+    do k=1,fx%GV%ke
+      st%u(:,:,k) = sgn * speed / fx%US%L_T_to_m_s
+      st%v(:,:,k) = sgn * speed / fx%US%L_T_to_m_s
+    enddo
+    call step_bt(fx, st, dt_in=dtbt_s)
+    n_clip = 0
+    do j=js,je ; do i=is-1,ie
+      i_up = i ; if (sgn < 0.0) i_up = i + 1
+      area_up = fx%G%areaT(i_up,j) * fx%US%L_to_m**2
+      u_exp = sgn * speed
+      if (speed * dtbt_s * (fx%G%dy_Cu(i,j) * fx%US%L_to_m) > 0.5 * area_up) then
+        u_exp = sgn * cfac_u * 0.5 * area_up / (dtbt_s * fx%G%dy_Cu(i,j) * fx%US%L_to_m) ; n_clip = n_clip + 1
+      endif
+      call check_real(error, st%CS%ubtav(i,j) * fx%US%L_T_to_m_s, u_exp, rel=.true., thr=1.0e-12, &
+                      more="the zonal velocity is clipped with the area of the upstream cell")
+    enddo ; enddo
+    do j=js,je-1 ; do i=is,ie
+      j_up = j ; if (sgn < 0.0) j_up = j + 1
+      area_up = fx%G%areaT(i,j_up) * fx%US%L_to_m**2
+      u_exp = sgn * speed
+      if (speed * dtbt_s * (fx%G%dx_Cv(i,j) * fx%US%L_to_m) > 0.5 * area_up) &
+        u_exp = sgn * 0.9 * 0.5 * area_up / (dtbt_s * fx%G%dx_Cv(i,j) * fx%US%L_to_m)
+      call check_real(error, st%CS%vbtav(i,j) * fx%US%L_T_to_m_s, u_exp, rel=.true., thr=1.0e-12, &
+                      more="the meridional velocity is clipped with the area of the upstream cell")
+    enddo ; enddo
+    ! The slower flow is clipped at some faces and not others.
+    if (pass > 4) call check(error, (n_clip > 0) .and. (n_clip < (ie-is+2)*(je-js+1)), &
+                             more="200 m s-1 is clipped only downstream of the cells of the original area")
+    fx%G%areaT(:,:) = area_sav(:,:) ; fx%G%IareaT(:,:) = Iarea_sav(:,:)
+    deallocate(area_sav, Iarea_sav)
     call end_bt(fx, st)
   enddo
 end subroutine test_clip

@@ -24,7 +24,7 @@ use Recon1d_PPM_hybgen_v1, only : PPM_hybgen_v1
 use Recon1d_PPM_CW, only : PPM_CW
 use Recon1d_PPM_CWK, only : PPM_CWK
 use Recon1d_EPPM_CWK, only : EPPM_CWK
-use Recon1d_PLM_WLS, only : PLM_WLS, LS_error
+use Recon1d_PLM_WLS, only : PLM_WLS
 use Recon1d_factory, only : new_recon1d
 use Recon1d_properties, only : check_properties
 use iso_fortran_env, only : output_unit, error_unit
@@ -340,28 +340,21 @@ end subroutine test_EMPLM_CWK
 subroutine test_PLM_WLS(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(PLM_WLS) :: r ! The reconstruction being tested
-  real :: err_ls(3) ! The least squares error in each cell, relative to the minimum [nondim]
-  integer :: k ! A cell index
 
   call r%init(3, h_neglect=1.e-20)
   call chk_int(error, r%n, 3, "Setting number of levels")
 
   call r%reconstruct( (/1.,1.,1./), (/-1.,0.,2./) )
   call chk_arr(error, r%slp, (/1.,1.5,2./), "(1,1,1)(-1,0,2) slope")
-  do k = 1, 3
-    err_ls(k) = LS_error(r, k, (/1.,1.,1./), (/-1.,0.,2./) )
-  enddo
-  call chk_arr(error, err_ls, (/0.,0.,0./), "(1,1,1)(-1,0,2) LS' rel error")
+  call chk_wls_minimum(error, r, (/1.,1.,1./), (/-1.,0.,2./), "(1,1,1)(-1,0,2)")
 
   call r%reconstruct( (/0.,1.,1./), (/-1.,0.,2./) )
   call chk_arr(error, r%slp, (/0.,2.,2./), "(0,1,1)(-1,0,2) slope")
-  do k = 1, 3
-    err_ls(k) = LS_error(r, k, (/0.,1.,1./), (/-1.,0.,2./) )
-  enddo
-  call chk_arr(error, err_ls, (/0.,0.,0./), "(0,1,1)(-1,0,2) LS' rel error")
+  call chk_wls_minimum(error, r, (/0.,1.,1./), (/-1.,0.,2./), "(0,1,1)(-1,0,2)")
 
   call r%reconstruct( (/1.,1.,1./), (/-2.,0.,1./) )
   call chk_arr(error, r%slp, (/2.,1.5,1./), "(1,1,1)(-2,0,1) slope")
+  call chk_wls_minimum(error, r, (/1.,1.,1./), (/-2.,0.,1./), "(1,1,1)(-2,0,1)")
 
   call r%reconstruct( (/1.,1.,0./), (/-2.,0.,1./) )
   call chk_arr(error, r%slp, (/2.,2.,0./), "(1,1,0)(-2,0,1) slope")
@@ -381,15 +374,55 @@ subroutine test_PLM_WLS(error)
   call chk_arr(error, eval_dfdx(r, 3, 0.5), (/2.,2.,2./), "dfdx in center")
   call chk_arr(error, eval_dfdx(r, 3, 1.), (/2.,2.,2./), "dfdx on right edge")
 
-  do k = 1, 3
-    err_ls(k) = LS_error(r, k, (/2.,2.,2./), (/1.,3.,5./) )
-  enddo
-  call chk_arr(error, err_ls, (/0.,0.,0./), "Rel error is 0")
+  call chk_wls_minimum(error, r, (/2.,2.,2./), (/1.,3.,5./), "Straight line data")
 
   call chk_arr(error, eval_avg(r, 3, 0.5, 0.75), (/1.25,3.25,5.25/), "Return interval average")
 
   call x3_checks(error, r)
 end subroutine test_PLM_WLS
+
+!> Check that each slope of a PLM_WLS reconstruction minimizes the volume-weighted least-squares loss
+!!   L(slp) = sum_{l=-1,1} h(k+l) * [ u(k+l) - u(k) - (slp/h(k)) * (z(k+l) - z(k)) ]**2
+!! described in Recon1d_PLM_WLS.F90, with z(k+l) - z(k) = l*(h(k) + h(k+l))/2 and only the neighbours that exist.
+!! The loss is computed here independently of the module, so this fails if the slope formula is wrong, unlike
+!! LS_error, which recomputes the slope with the same expression as the reconstruction.  A slope moved by a small
+!! amount in either direction must not give a smaller loss.  Cells that are vanished have no slope to test.
+subroutine chk_wls_minimum(error, r, h, u, label)
+  type(error_type), allocatable, intent(inout) :: error !< Accumulated failures
+  type(PLM_WLS),    intent(in) :: r     !< The reconstruction, already made from h and u
+  real,             intent(in) :: h(:)  !< Cell thicknesses [H]
+  real,             intent(in) :: u(:)  !< Cell means [A]
+  character(len=*), intent(in) :: label !< A label for the failure messages
+  ! Local variables
+  real :: d_slp ! A small change in the slope [A]
+  real :: L0, L_up, L_dn ! The loss at the slope and at the slope changed up and down [A2 H]
+  integer :: k
+
+  do k=1,size(h)
+    if (h(k) <= 0.) cycle
+    d_slp = 1.0e-3 * (abs(r%slp(k)) + 1.0)
+    L0 = wls_loss(k, r%slp(k))
+    L_up = wls_loss(k, r%slp(k) + d_slp)
+    L_dn = wls_loss(k, r%slp(k) - d_slp)
+    call check(error, (L0 <= L_up) .and. (L0 <= L_dn), &
+               more=trim(label)//" slope of cell "//to_string(k)//" minimizes the weighted least squares loss")
+  enddo
+
+contains
+
+  !> The volume-weighted least-squares loss of cell k with the slope slp [A2 H]
+  real function wls_loss(k, slp)
+    integer, intent(in) :: k   !< The cell
+    real,    intent(in) :: slp !< The slope, as a difference across the cell [A]
+    integer :: l
+
+    wls_loss = 0.
+    do l=-1,1,2
+      if ((k+l < 1) .or. (k+l > size(h))) cycle
+      wls_loss = wls_loss + h(k+l) * ( (u(k+l) - u(k)) - (slp / h(k)) * (0.5*real(l)*(h(k) + h(k+l))) )**2
+    enddo
+  end function wls_loss
+end subroutine chk_wls_minimum
 
 !-------------------------------------------------------------------------------------------------
 ! Tests of piecewise parabolic schemes
@@ -427,7 +460,8 @@ subroutine ppm_h4_checks(error, r, nbits_ur, nbits_dfdx_l, nbits_pl, nbits_pr)
   call chk_arr(error, r%u_mean, (/1.,3.,5.,7.,9./), 'Setting cell values')
   call chk_arr(error, r%ul, (/1.,2.,4.,6.,9./), 'Left edge values', nbits=2)
   call chk_arr(error, r%ur, (/1.,4.,6.,8.,9./), 'Right edge values', nbits=nbits_ur)
-  call chk_arr(error, r%u_mean, (/1.,3.,5.,7.,9./), 'Return cell mean')
+  ! The average of the reconstruction over a whole cell is the cell mean (conservation)
+  call chk_arr(error, eval_avg(r, 5, 0., 1.), (/1.,3.,5.,7.,9./), 'Return cell mean', nbits=4)
 
   call chk_arr(error, eval_f(r, 5, 0.), r%ul, 'Evaluation on left edge')
   call chk_arr(error, eval_f(r, 5, 0.5), (/1.,3.,5.,7.,9./), 'Evaluation in center')
@@ -441,7 +475,7 @@ subroutine ppm_h4_checks(error, r, nbits_ur, nbits_dfdx_l, nbits_pl, nbits_pr)
 
   ! x = 3 i   i=0 at origin
   ! f(x) = x^2 / 3   = 3 i^2
-  ! f[i] = [ ( 3 i )^3 - ( 3 i - 3 )^3 ]    i=1,2,3,4,5
+  ! f[i] = [ ( 3 i )^3 - ( 3 i - 3 )^3 ] / 27    i=1,2,3,4,5
   ! means:   1, 7, 19, 37, 61
   ! edges:  0, 3, 12, 27, 48, 75
   call r%reconstruct( (/3.,3.,3.,3.,3./), (/1.,7.,19.,37.,61./) )
@@ -466,11 +500,11 @@ subroutine test_PPM_hybgen(error)
   call chk_arr(error, eval_avg(r, 5, 0.5, 0.75), (/1.,4.375,7.375,10.375,13./), 'Return interval average')
 
   ! x = 2 i   i=0 at origin
-  ! f(x) = 3/4 x^2    = (2 i)^2
+  ! f(x) = 3/4 x^2    = 3 i^2
   ! f[i] = 3/4 ( 2 i - 1 )^2 on centers
   ! f[I] = 3/4 ( 2 I )^2 on edges
   ! f[i] = 1/8 [ x^3 ] for means
-  ! edges:        0,  1, 12, 27, 48, 75
+  ! edges:        0,  3, 12, 27, 48, 75
   ! means:          1,  7, 19, 37, 61
   ! centers:      0.75, 6.75, 18.75, 36.75, 60.75
   call r%reconstruct( (/2.,2.,2.,2.,2./), (/1.,7.,19.,37.,61./) )
@@ -511,11 +545,11 @@ subroutine test_PPM_hybgen_v1(error)
   call chk_arr(error, eval_avg(r, 5, 0.5, 0.75), (/1.,4.84375,7.375,10.28125,13./), 'Return interval average')
 
   ! x = 2 i   i=0 at origin
-  ! f(x) = 3/4 x^2    = (2 i)^2
+  ! f(x) = 3/4 x^2    = 3 i^2
   ! f[i] = 3/4 ( 2 i - 1 )^2 on centers
   ! f[I] = 3/4 ( 2 I )^2 on edges
   ! f[i] = 1/8 [ x^3 ] for means
-  ! edges:        0,  1, 12, 27, 48, 75
+  ! edges:        0,  3, 12, 27, 48, 75
   ! means:          1,  7, 19, 37, 61
   ! centers:      0.75, 6.75, 18.75, 36.75, 60.75
   call r%reconstruct( (/2.,2.,2.,2.,2./), (/1.,7.,19.,37.,61./) )
@@ -561,11 +595,11 @@ subroutine test_PPM_CW(error)
   call chk_arr(error, eval_avg(r, 5, 0.5, 0.75), (/1.,4.375,7.375,10.375,13./), 'Return interval average')
 
   ! x = 2 i   i=0 at origin
-  ! f(x) = 3/4 x^2    = (2 i)^2
+  ! f(x) = 3/4 x^2    = 3 i^2
   ! f[i] = 3/4 ( 2 i - 1 )^2 on centers
   ! f[I] = 3/4 ( 2 I )^2 on edges
   ! f[i] = 1/8 [ x^3 ] for means
-  ! edges:        0,  1, 12, 27, 48, 75
+  ! edges:        0,  3, 12, 27, 48, 75
   ! means:          1,  7, 19, 37, 61
   ! centers:      0.75, 6.75, 18.75, 36.75, 60.75
   call r%reconstruct( (/2.,2.,2.,2.,2./), (/1.,7.,19.,37.,61./) )
@@ -579,7 +613,7 @@ subroutine test_PPM_CW(error)
 
   ! x = 3 i   i=0 at origin
   ! f(x) = x^2 / 3   = 3 i^2
-  ! f[i] = [ ( 3 i )^3 - ( 3 i - 3 )^3 ]    i=1,2,3,4,5
+  ! f[i] = [ ( 3 i )^3 - ( 3 i - 3 )^3 ] / 27    i=1,2,3,4,5
   ! means:   1, 7, 19, 37, 61
   ! edges:  0, 3, 12, 27, 48, 75
   call r%reconstruct( (/3.,3.,3.,3.,3./), (/1.,7.,19.,37.,61./) )
@@ -616,11 +650,11 @@ subroutine test_PPM_CWK(error)
   call chk_arr(error, eval_avg(r, 5, 0.5, 0.75), (/1.,4.375,7.375,10.375,13./), 'Return interval average')
 
   ! x = 2 i   i=0 at origin
-  ! f(x) = 3/4 x^2    = (2 i)^2
+  ! f(x) = 3/4 x^2    = 3 i^2
   ! f[i] = 3/4 ( 2 i - 1 )^2 on centers
   ! f[I] = 3/4 ( 2 I )^2 on edges
   ! f[i] = 1/8 [ x^3 ] for means
-  ! edges:        0,  1, 12, 27, 48, 75
+  ! edges:        0,  3, 12, 27, 48, 75
   ! means:          1,  7, 19, 37, 61
   ! centers:      0.75, 6.75, 18.75, 36.75, 60.75
   call r%reconstruct( (/2.,2.,2.,2.,2./), (/1.,7.,19.,37.,61./) )
@@ -641,7 +675,7 @@ subroutine test_PPM_CWK(error)
 
   ! x = 3 i   i=0 at origin
   ! f(x) = x^2 / 3   = 3 i^2
-  ! f[i] = [ ( 3 i )^3 - ( 3 i - 3 )^3 ]    i=1,2,3,4,5
+  ! f[i] = [ ( 3 i )^3 - ( 3 i - 3 )^3 ] / 27    i=1,2,3,4,5
   ! means:   1, 7, 19, 37, 61
   ! edges:  0, 3, 12, 27, 48, 75
   call r%reconstruct( (/3.,3.,3.,3.,3./), (/1.,7.,19.,37.,61./) )
@@ -675,11 +709,11 @@ subroutine test_EPPM_CWK(error)
   call chk_arr(error, eval_avg(r, 5, 0.5, 0.75), (/1.375,4.375,7.375,10.375,13.375/), 'Return interval average')
 
   ! x = 2 i   i=0 at origin
-  ! f(x) = 3/4 x^2    = (2 i)^2
+  ! f(x) = 3/4 x^2    = 3 i^2
   ! f[i] = 3/4 ( 2 i - 1 )^2 on centers
   ! f[I] = 3/4 ( 2 I )^2 on edges
   ! f[i] = 1/8 [ x^3 ] for means
-  ! edges:        0,  1, 12, 27, 48, 75
+  ! edges:        0,  3, 12, 27, 48, 75
   ! means:          1,  7, 19, 37, 61
   ! centers:      0.75, 6.75, 18.75, 36.75, 60.75
   call r%reconstruct( (/2.,2.,2.,2.,2./), (/1.,7.,19.,37.,61./) )
@@ -689,7 +723,7 @@ subroutine test_EPPM_CWK(error)
 
   ! x = 3 i   i=0 at origin
   ! f(x) = x^2 / 3   = 3 i^2
-  ! f[i] = [ ( 3 i )^3 - ( 3 i - 3 )^3 ]    i=1,2,3,4,5
+  ! f[i] = [ ( 3 i )^3 - ( 3 i - 3 )^3 ] / 27    i=1,2,3,4,5
   ! means:   1, 7, 19, 37, 61
   ! edges:  0, 3, 12, 27, 48, 75
   call r%reconstruct( (/3.,3.,3.,3.,3./), (/1.,7.,19.,37.,61./) )
@@ -702,7 +736,9 @@ end subroutine test_EPPM_CWK
 ! Generic property tests
 
 !> The generic property tests of Recon1d_properties (reflection symmetry, scaling with h and u, and
-!! internal consistency) of every reconstruction, each made through the factory, as remapping does
+!! internal consistency) of every reconstruction, each made through the factory, as remapping does.
+!! Reflection symmetry is tested only for the schemes that claim it.  The schemes that reproduce OM4-era forms
+!! do not claim it, and the set of those schemes is checked, so that a claim cannot be turned off unnoticed.
 subroutine test_properties(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   ! Local variables
@@ -710,15 +746,26 @@ subroutine test_properties(error)
       'PCM', 'PLM_CW', 'PLM_HYBGEN', 'PLM_HYBGEN_POLY', 'MPLM_WA', 'EMPLM_WA', 'MPLM_WA_POLY', &
       'EMPLM_WA_POLY', 'PLM_CWK', 'MPLM_CWK', 'EMPLM_CWK', 'PPM_CW', 'PPM_HYBGEN', 'PPM_HYBGEN_V1', &
       'PPM_CWK', 'EPPM_CWK', 'PPM_H4_2019', 'PPM_H4_2018', 'PLM_WLS' ] ! The schemes to test
+  character(len=17), parameter :: no_reflection(6) = [ character(len=17) :: &
+      'MPLM_WA_POLY', 'EMPLM_WA_POLY', 'PLM_HYBGEN_POLY', 'PPM_H4_2019', 'PPM_H4_2018', 'PPM_HYBGEN_V1' ]
+      ! The schemes that are expected not to claim reflection symmetry
   class(Recon1d), pointer :: r => NULL() ! The reconstruction being tested
   logical :: fails ! True if any property test fails
-  integer :: n ! An index into schemes
+  logical :: expect_reflection ! True if the scheme is expected to claim reflection symmetry
+  integer :: n, m ! Indices into schemes and no_reflection
 
   do n = 1, size(schemes)
     call new_recon1d(r, 'C_'//trim(schemes(n)), 12, h_neglect=1.e-30)
     call check(error, r%n, 12, more=trim(schemes(n))//": the factory sets the number of cells")
+    expect_reflection = .true.
+    do m = 1, size(no_reflection)
+      if (trim(schemes(n)) == trim(no_reflection(m))) expect_reflection = .false.
+    enddo
+    call check(error, r%claims_reflection, expect_reflection, &
+               more=trim(schemes(n))//": whether the scheme claims reflection symmetry")
     fails = check_properties(r, .false., output_unit, error_unit, trim(schemes(n)))
-    call check(error, .not.fails, more=trim(schemes(n))//": reflection, scaling and consistency properties")
+    call check(error, .not.fails, &
+               more=trim(schemes(n))//": the properties it claims (reflection, scaling) and consistency")
     call r%destroy()
     deallocate(r)
   enddo

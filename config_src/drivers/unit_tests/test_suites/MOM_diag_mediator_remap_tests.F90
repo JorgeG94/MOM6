@@ -29,6 +29,7 @@ use MOM_fixed_initialization, only : MOM_initialize_fixed
 use MOM_grid, only : ocean_grid_type, MOM_grid_init
 use MOM_hor_index, only : hor_index_type, hor_index_init
 use MOM_open_boundary, only : ocean_OBC_type
+use MOM_remapping, only : reintegrate_column
 use MOM_testdrive_utils, only : check, check_real, check_real_array, fail, remove_file
 use MOM_time_manager, only : set_time, time_type
 use MOM_transcribe_grid, only : copy_dyngrid_to_MOM_grid
@@ -42,6 +43,7 @@ use testdrive, only : error_type, new_unittest, unittest_type
 implicit none ; private
 
 public :: collect_tests, set_remap_grid_params, set_remap_requests, set_remap_obc, build_model, set_remap_dsamp
+public :: set_remap_varying_h
 public :: G_r, GV_r, US_r, diag_r, h_r
 
 character(len=200), allocatable :: extra_params(:) !< Parameters for the grid from the driver
@@ -57,6 +59,7 @@ logical, save :: want_dsamp = .false. !< True if the driver requests the downsam
 logical, save :: want_obc = .false. !< True if the model has open boundary faces for the diagnostics
 integer, save :: obc_dir = 0 !< If nonzero, every face has an open boundary with this direction (-1 for western or
                              !! southern, 1 for eastern or northern), and the thicknesses vary from point to point
+logical, save :: varying_h = .false. !< True if the thicknesses vary from point to point even without open boundaries
 integer, save :: ni_grid = 4 !< The number of points of the grid along each direction
 integer, save :: dsamp_fac = 2 !< The factor by which the diagnostics are downsampled
 logical, save :: want_sym = .true. !< True if the grid has symmetric memory
@@ -89,6 +92,12 @@ subroutine set_remap_obc(obc, direction)
   want_obc = obc
   if (present(direction)) obc_dir = direction
 end subroutine set_remap_obc
+
+!> Set the thicknesses of the state to vary from point to point, as they do if every face has an open boundary,
+!! which a driver does before it runs the tests
+subroutine set_remap_varying_h()
+  varying_h = .true.
+end subroutine set_remap_varying_h
 
 !> Set the size and memory of the grid and the factor of the downsampling, which a driver does before it runs
 !! the tests
@@ -128,14 +137,14 @@ subroutine build_model()
   allocate(lines(0))
   if (allocated(extra_params)) lines = [ lines, extra_params ]
   write(ni_str, '(i0)') ni_grid ; write(ds_str, '(i0)') dsamp_fac
-  lines = [ lines, [ character(len=200) :: 'NIGLOBAL = '//trim(ni_str), 'NJGLOBAL = '//trim(ni_str), 'NK = 5', &
+  lines = [ character(len=200) :: lines, 'NIGLOBAL = '//trim(ni_str), 'NJGLOBAL = '//trim(ni_str), 'NK = 5', &
       'NIHALO = '//trim(ds_str), 'NJHALO = '//trim(ds_str), &
       'GRID_CONFIG = "cartesian"', 'AXIS_UNITS = "k"', 'SOUTHLAT = 0.0', 'LENLAT = 400.0', 'WESTLON = 0.0', &
       'LENLON = 400.0', 'TOPO_CONFIG = "flat"', 'MAXIMUM_DEPTH = 1000.0', 'ROTATION = "beta"', &
       'DOCUMENT_FILE = ""', 'NUM_DIAG_COORDS = 3', &
       'DIAG_COORDS = "z Z ZSTAR", "sigma SIGMA SIGMA", "zu ZU ZSTAR"', &
       'NUM_DIAG_DOWNSAMP_LEV = 1', 'DIAG_DOWNSAMP_LEVS = '//trim(ds_str), &
-      'DIAG_COORD_DEF_Z = "UNIFORM:3"', 'DIAG_COORD_DEF_SIGMA = "UNIFORM:4"', 'DIAG_COORD_DEF_ZU = "UNIFORM:2"' ] ]
+      'DIAG_COORD_DEF_Z = "UNIFORM:3"', 'DIAG_COORD_DEF_SIGMA = "UNIFORM:4"', 'DIAG_COORD_DEF_ZU = "UNIFORM:2"' ]
   open(newunit=unit, file='remap_grid_input', status='replace', action='write')
   do n=1,size(lines) ; write(unit, '(a)') trim(lines(n)) ; enddo
   close(unit)
@@ -190,6 +199,8 @@ subroutine test_grids(error)
   real, allocatable :: T_alt(:,:,:), S_alt(:,:,:) ! Alternative temperatures [C ~> degC] and salinities [S ~> ppt]
   real :: h_z, h_sigma ! Target layer thicknesses at the first point [H ~> m or kg m-2]
   real :: zfac ! The conversion of the thicknesses of the diagnostic grids to m [m H-1 or m Z-1]
+  real :: bathy_saved ! The depth of the bottom at the shallower point [Z ~> m]
+  real :: h_shallow(3) ! The z* layers of the shallower column [m]
   integer :: is, js ! The first point
 
   call build_model()
@@ -210,6 +221,23 @@ subroutine test_grids(error)
   h_z = diag_r%diag_remap_cs(1)%h(is,js,1) ; h_sigma = diag_r%diag_remap_cs(2)%h(is,js,1)
   call check_real(error, h_z * zfac, 0.8*1000.0/3.0, more="z* layer of a thinner column", thr=1.0e-9)
   call check_real(error, h_sigma * zfac, 0.8*250.0, more="sigma layer of a thinner column", thr=1.0e-9)
+
+  ! A column of 500 m where the bottom is also at 500 m is not stretched in z*, so its first layer is the nominal
+  ! 1000/3 m, its second is cut off by the bottom and its third vanishes (the diagnostic coordinates have no minimum
+  ! thickness), whereas its sigma layers are 125 m.
+  bathy_saved = G_r%bathyT(is+1,js+1)
+  G_r%bathyT(is+1,js+1) = 0.5 * bathy_saved
+  h_alt(is+1,js+1,:) = 0.5 * h_r(is+1,js+1,:)
+  call diag_update_remap_grids(diag_r, alt_h=h_alt, alt_T=T_alt, alt_S=S_alt)
+  h_shallow(:) = diag_r%diag_remap_cs(1)%h(is+1,js+1,1:3) * zfac
+  call check_real(error, h_shallow(1), 1000.0/3.0, more="first z* layer of a shallower column", thr=1.0e-9)
+  call check_real(error, h_shallow(1) + h_shallow(2), 500.0, more="z* layers of a shallower column reach its bottom", &
+                  thr=1.0e-9)
+  call check_real(error, h_shallow(3), 0.0, more="the third z* layer of a shallower column vanishes", thr=1.0e-9)
+  call check_real(error, diag_r%diag_remap_cs(2)%h(is+1,js+1,4) * zfac, 125.0, &
+                  more="sigma layer of a shallower column", thr=1.0e-9)
+  G_r%bathyT(is+1,js+1) = bathy_saved
+  h_alt(is+1,js+1,:) = 0.8 * h_r(is+1,js+1,:)
   call diag_restore_grids(diag_r)
   call check_real(error, diag_r%diag_remap_cs(1)%h(is,js,1) * zfac, 1000.0/3.0, &
                   more="z* layer after restoring the saved grids", thr=1.0e-9)
@@ -248,13 +276,17 @@ end function rel_diff
 !! faces and with or without a mask, as the diagnostics do not use the case with no mask.
 !!
 !! The target layers of the (sigma) coordinate are set to a quarter of the column.  The thicknesses of the source grid
-!! increase with i, so the average of the thicknesses at the two sides of a face is not that of either of them.  At a
-!! face with an open boundary the thickness of the interior side is used, so a field that is that of the interior
-!! column at the face gives the remapped values of that column at the face, whereas at the other faces the average of
-!! the thicknesses is used and a field that is constant is not changed.  The remapped fields at u and v points, with
-!! and without a mask, must match those that are found at the interior tracer points.  Interpolating the depths of the
-!! interfaces gives the depths of the target interfaces, and reintegrating an extensive field is conservative and has
-!! the same relationship with the interior columns.
+!! increase with i, more so in the deeper layers, so the average of the thicknesses at the two sides of a face is not
+!! that of either of them, nor proportional to either of them (the remapping of a column does not change if all of
+!! its source and target thicknesses are multiplied by the same factor).  At a face with an open boundary the
+!! thickness of the interior side is used, so a field that is that of the interior column at the face gives the
+!! remapped values of that column at the face, whereas at the other faces the average of the thicknesses is used, so
+!! a field that is constant is not changed and the integral of a profile over the column with the averaged
+!! thicknesses is conserved.  The remapped fields at u and v points, with and without a mask, must match those that
+!! are found at the interior tracer points, and a field that is linear or quadratic in depth has known values in
+!! each target layer.  Interpolating the depths of the interfaces gives the depths of the target interfaces, and
+!! reintegrating an extensive field is conservative, has the same relationship with the interior columns, and is
+!! that of the column with the averaged thicknesses at the other faces.
 subroutine test_direct(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(diag_remap_ctrl), pointer :: rc => NULL() ! The remapping to the sigma coordinate
@@ -263,6 +295,12 @@ subroutine test_direct(error)
   real, allocatable :: iT(:,:,:), iu(:,:,:), iv(:,:,:), cs(:,:,:), cd(:,:,:) ! Interface depths [H]
   real, allocatable :: eT(:,:,:), eu(:,:,:), ev(:,:,:), xT(:,:,:), xu(:,:,:), xv(:,:,:) ! Extensive fields [a H]
   real, allocatable :: iTx(:,:,:), iux(:,:,:), ivx(:,:,:) ! Expected interpolated depths [H]
+  real, allocatable :: fz(:,:,:), rz(:,:,:) ! A field that is linear [H] or quadratic [H2] in depth and its
+                                            ! remapped values [H] or [H2]
+  real, allocatable :: h_face(:), hd_face(:) ! Source and target thicknesses averaged to a face [H]
+  real, allocatable :: e_face(:), integ(:) ! A reintegrated column [a H] and integrals over target layers [H2]
+                                            ! or [H3]
+  real :: c_lin ! The part of the linear field that does not depend on depth [H]
   real, allocatable, target :: mT(:,:,:), mu(:,:,:), mv(:,:,:) ! Masks [nondim]
   real, pointer :: nomask(:,:,:) => NULL() ! A null pointer for no mask
   real, pointer :: pm(:,:,:) => NULL() ! A pointer to a mask
@@ -284,7 +322,7 @@ subroutine test_direct(error)
   obc_u(is+1,js) = -1 ; obc_u(is+2,js+1) = 1 ; obc_v(is,js+1) = -1 ; obc_v(is+1,js+2) = 1
   do j=G_r%jsd,G_r%jed ; do i=G_r%isd,G_r%ied
     do k=1,nk
-      hv(i,j,k) = h_r(i,j,k) * (1.0 + 0.05*real(i) + 0.03*real(j))
+      hv(i,j,k) = h_r(i,j,k) * ((1.0 + 0.03*real(j)) + 0.05*real(i*k))
       fT(i,j,k) = (real(k) + 0.1*real(i) + 0.07*real(j)) * GV_r%m_to_H
     enddo
     cs(i,j,1) = 0.0 ; do k=1,nk ; cs(i,j,k+1) = cs(i,j,k) + hv(i,j,k) ; enddo
@@ -298,7 +336,8 @@ subroutine test_direct(error)
   allocate(ru(G_r%IsdB:G_r%IedB, G_r%jsd:G_r%jed, nd), rum(G_r%IsdB:G_r%IedB, G_r%jsd:G_r%jed, nd))
   allocate(rv(G_r%isd:G_r%ied, G_r%JsdB:G_r%JedB, nd), rvm(G_r%isd:G_r%ied, G_r%JsdB:G_r%JedB, nd))
 
-  ! The field at a face with an open boundary is that of the interior column, and is 3 elsewhere
+  ! The field at a face with an open boundary is that of the interior column, and is 3 elsewhere, except at the
+  ! first u and v faces, where it is the average of the profiles of the columns at the two sides
   fu(:,:,:) = 3.0 * GV_r%m_to_H ; fv(:,:,:) = 3.0 * GV_r%m_to_H
   do j=js,je ; do i=isB,ieB
     in = i ; if (obc_u(i,j) < 0) in = i + 1
@@ -308,6 +347,7 @@ subroutine test_direct(error)
     jn = j ; if (obc_v(i,j) < 0) jn = j + 1
     if (obc_v(i,j) /= 0) fv(i,j,:) = fT(i,jn,:)
   enddo ; enddo
+  fu(is,js,:) = 0.5 * (fT(is,js,:) + fT(is+1,js,:)) ; fv(is,js,:) = 0.5 * (fT(is,js,:) + fT(is,js+1,:))
 
   call diag_remap_do_remap(rc, G_r, GV_r, US_r, hv, no_u, no_v, .false., .false., nomask, fT, rT)
   pm => mT
@@ -318,6 +358,37 @@ subroutine test_direct(error)
   call check_real(error, sum(rT(is+1,js+1,:)*rc%h(is+1,js+1,:)), sum(fT(is+1,js+1,:)*hv(is+1,js+1,:)), &
                   more="column integral is conserved by remapping at a tracer point", &
                   thr=1.0e-12*sum(abs(fT(is+1,js+1,:)*hv(is+1,js+1,:))))
+  ! A field that is the depth of the middle of each source layer plus a constant is reconstructed as linear in depth
+  ! in the interior source layers and constant in the top and bottom ones, so the remapped value of each target
+  ! layer is the mean of that profile over the layer, which is not that of a piecewise constant reconstruction or of
+  ! the layers in another order.  The same holds for the means over the layers of the square of the depth, which a
+  ! piecewise linear reconstruction does not reproduce.
+  allocate(fz, mold=fT) ; allocate(rz, mold=rT) ; allocate(integ(nd))
+  do j=G_r%jsd,G_r%jed ; do i=G_r%isd,G_r%ied ; do k=1,nk
+    fz(i,j,k) = 0.5 * (cs(i,j,k) + cs(i,j,k+1)) + (10.0*real(j) + real(i)) * GV_r%m_to_H
+  enddo ; enddo ; enddo
+  call diag_remap_do_remap(rc, G_r, GV_r, US_r, hv, no_u, no_v, .false., .false., nomask, fz, rz)
+  n = 0
+  do j=js,je ; do i=is,ie
+    c_lin = (10.0*real(j) + real(i)) * GV_r%m_to_H
+    call layer_integrals(cs(i,j,:), cd(i,j,:), .false., integ)
+    do k=1,nd
+      if (abs(rz(i,j,k) - (integ(k) / rc%h(i,j,k) + c_lin)) > 1.0e-12*cs(i,j,nk+1)) n = n + 1
+    enddo
+  enddo ; enddo
+  call check(error, n, 0, more="number of layers of a field that is linear in depth that are wrong after remapping")
+  do j=G_r%jsd,G_r%jed ; do i=G_r%isd,G_r%ied ; do k=1,nk
+    fz(i,j,k) = (antideriv(cs(i,j,k+1), .true.) - antideriv(cs(i,j,k), .true.)) / hv(i,j,k)
+  enddo ; enddo ; enddo
+  call diag_remap_do_remap(rc, G_r, GV_r, US_r, hv, no_u, no_v, .false., .false., nomask, fz, rz)
+  n = 0
+  do j=js,je ; do i=is,ie
+    call layer_integrals(cs(i,j,:), cd(i,j,:), .false., integ, quadratic=.true.)
+    do k=1,nd
+      if (abs(rz(i,j,k) - integ(k) / rc%h(i,j,k)) > 1.0e-12*(cs(i,j,nk+1)*cs(i,j,nk+1))) n = n + 1
+    enddo
+  enddo ; enddo
+  call check(error, n, 0, more="number of layers of a field that is quadratic in depth that are wrong after remapping")
   call diag_remap_do_remap(rc, G_r, GV_r, US_r, hv, obc_u, obc_v, .true., .false., nomask, fu, ru)
   pm => mu
   call diag_remap_do_remap(rc, G_r, GV_r, US_r, hv, obc_u, obc_v, .true., .false., pm, fu, rum)
@@ -341,8 +412,18 @@ subroutine test_direct(error)
   call check_real(error, rel_diff(rv(is+1:is+1,js+2:js+2,:), rT(is+1:is+1,js+2:js+2,:)), 0.0, &
                   more="v face with a northern open boundary has the remapped field of the column to its south", &
                   thr=1.0e-12)
-  call check_real(error, maxval(abs(ru(is,js,:) - 3.0*GV_r%m_to_H)), 0.0, &
+  call check_real(error, maxval(abs(ru(is+2,js,:) - 3.0*GV_r%m_to_H)), 0.0, &
                   more="constant field at a u face with no open boundary is unchanged", thr=1.0e-12*3.0*GV_r%m_to_H)
+  ! The integral over the column of the profile at the faces with no open boundary is conserved with the averages of
+  ! the source and target thicknesses at the two sides, and not with the thicknesses of either side.
+  call check_real(error, sum(ru(is,js,:) * 0.5*(rc%h(is,js,:) + rc%h(is+1,js,:))), &
+                  sum(fu(is,js,:) * 0.5*(hv(is,js,:) + hv(is+1,js,:))), &
+                  more="column integral at a u face with no open boundary uses the average thicknesses", &
+                  thr=1.0e-12*sum(abs(fu(is,js,:) * 0.5*(hv(is,js,:) + hv(is+1,js,:)))))
+  call check_real(error, sum(rv(is,js,:) * 0.5*(rc%h(is,js,:) + rc%h(is,js+1,:))), &
+                  sum(fv(is,js,:) * 0.5*(hv(is,js,:) + hv(is,js+1,:))), &
+                  more="column integral at a v face with no open boundary uses the average thicknesses", &
+                  thr=1.0e-12*sum(abs(fv(is,js,:) * 0.5*(hv(is,js,:) + hv(is,js+1,:)))))
   call check_real(error, maxval(abs(rv(is+2,js,:) - 3.0*GV_r%m_to_H)), 0.0, &
                   more="constant field at a v face with no open boundary is unchanged", thr=1.0e-12*3.0*GV_r%m_to_H)
   ! A face that is masked is not remapped
@@ -428,6 +509,14 @@ subroutine test_direct(error)
                   more="reintegrated field at a western open boundary is that of the column to its east", thr=1.0e-12)
   call check_real(error, rel_diff(ru(is+2:is+2,js+1:js+1,:), rT(is+2:is+2,js+1:js+1,:)), 0.0, &
                   more="reintegrated field at an eastern open boundary is that of the column to its west", thr=1.0e-12)
+  ! At a face with no open boundary the field is reintegrated from and to the averages of the thicknesses at the two
+  ! sides, which are not proportional to those of either side.
+  allocate(h_face(nk), hd_face(nd), e_face(nd))
+  h_face(:) = 0.5 * (hv(is,js,:) + hv(is+1,js,:)) ; hd_face(:) = 0.5 * (rc%h(is,js,:) + rc%h(is+1,js,:))
+  call reintegrate_column(nk, h_face, eu(is,js,:), nd, hd_face, e_face)
+  call check_real(error, rel_diff(ru(is:is,js:js,:), reshape(e_face, [1, 1, nd])), 0.0, &
+                  more="reintegrated field at a u face with no open boundary uses the average thicknesses", &
+                  thr=1.0e-14)
   call vertically_reintegrate_diag_field(rc, G_r, hv, rc%h, obc_u, obc_v, .false., .true., nomask, ev, rv)
   pm => mv
   call vertically_reintegrate_diag_field(rc, G_r, hv, rc%h, obc_u, obc_v, .false., .true., pm, ev, rvm)
@@ -439,6 +528,11 @@ subroutine test_direct(error)
   call check_real(error, rel_diff(rv(is+1:is+1,js+2:js+2,:), rT(is+1:is+1,js+2:js+2,:)), 0.0, &
                   more="reintegrated field at a northern open boundary is that of the column to its south", &
                   thr=1.0e-12)
+  h_face(:) = 0.5 * (hv(is,js,:) + hv(is,js+1,:)) ; hd_face(:) = 0.5 * (rc%h(is,js,:) + rc%h(is,js+1,:))
+  call reintegrate_column(nk, h_face, ev(is,js,:), nd, hd_face, e_face)
+  call check_real(error, rel_diff(rv(is:is,js:js,:), reshape(e_face, [1, 1, nd])), 0.0, &
+                  more="reintegrated field at a v face with no open boundary uses the average thicknesses", &
+                  thr=1.0e-14)
 
   ! Restore the diagnostic grids from the state
   call diag_update_remap_grids(diag_r)
@@ -446,17 +540,22 @@ end subroutine test_direct
 
 !> Fields are remapped to the diagnostic vertical coordinates and written, which is checked by reading the
 !! output file.  A field that is the same at every depth is unchanged by the remapping, a profile has the same
-!! thickness-weighted sum over the column before and after (as the mean is conserved), a vertically integrated
-!! field is conserved by its sum, and a field that is a linear function of depth at the interfaces is exactly
-!! interpolated to the interfaces of the new layers.  The sums of a profile with an alternate thickness are
-!! those of that thickness.
+!! thickness-weighted sum over the column before and after (as the mean is conserved), and a field that is the
+!! depth of the middle of each layer has known values in each new layer, which are those of the profile that is
+!! linear in depth in the interior layers and constant in the top and bottom layers.  A vertically integrated field
+!! has the integrals over the parts of the source layers that are in each new layer, and a field that is a linear
+!! function of depth at the interfaces is exactly interpolated to the interfaces of the new layers.  A field that
+!! is linear in the depth of an alternate thickness is remapped from the layers of that thickness.
 subroutine test_remap_output(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   real, allocatable :: a3(:,:,:), au(:,:,:), av(:,:,:), ai(:,:,:), aext(:,:,:), h_alt(:,:,:) ! Posted fields
+  real, allocatable :: az(:,:,:), az_alt(:,:,:) ! Fields that are linear in depth with h_r and h_alt
+                                                ! [H ~> m or kg m-2]
   real, allocatable :: expect3(:,:,:) ! The values expected in the file [a]
   real, allocatable :: vals(:) ! The values in the file [a]
   integer :: n ! The number of values
   integer :: id_c, id_p, id_i, id_u, id_v, id_e, id_a, id_sp, id_si, id_su ! Diagnostic ids
+  integer :: id_z, id_sz ! Ids of the fields that are linear in depth on the z* and sigma coordinates
   integer :: id_dd(19) ! Ids of the downsampled diagnostics
   integer :: id_ar(2) ! Ids of the diagnostics of the areas of the tracer and corner cells
   integer :: id_st(7) ! Ids of the diagnostics at staggered points
@@ -466,16 +565,24 @@ subroutine test_remap_output(error)
   real, allocatable :: d2(:,:), d2u(:,:), d2v(:,:) ! Fields to downsample without layers [H ~> m or kg m-2]
   integer :: i, j, k, is, ie, js, je, isB, ieB, nk, ncid, ierr, ni, nj ! Indices
   real :: m_to_H, H_to_m, depth(6) ! Unit conversions and the depths of the interfaces [m]
+  real :: depth_alt(6) ! The depths of the interfaces of the alternate thicknesses [m]
+  real :: z_star(4), z_sigma(5) ! The depths of the interfaces of the z* and sigma coordinates [m]
+  real :: lin_z(3), lin_s(4), ext_z(3), ext_s(4) ! The values expected in the layers of the z* and sigma
+                                ! coordinates for a field that is linear in depth [m] and for the integrated field [m]
+  real :: integ(4) ! The integrals of a profile over the target layers [m2]
   type(time_type) :: t_post ! The time of the posts
   real, allocatable :: expect_w(:,:,:) ! The values expected for the means weighted by the thicknesses [a]
   real, allocatable :: m3(:,:,:), m2(:,:) ! Masks of the points of the fields that are posted with masks [nondim]
+  real, allocatable :: ones(:,:) ! A mask of the downsampled points with none masked [nondim]
   real :: half, sum_w, sum_fw, w ! Half of dL - 1, and sums for the weighted means [nondim] and [a]
   logical :: dd_on, rd_on ! True if only the downsampled or only the remapped diagnostics are requested
+  logical :: vary ! True if the thicknesses vary from point to point
   integer :: dL, no, i0, j0, ii, jj ! The downsampling factor, the points downsampled and indices
 
   call build_model()
   nk = GV_r%ke
-  if (obc_dir /= 0) then
+  vary = (obc_dir /= 0) .or. varying_h
+  if (vary) then
     do k=1,GV_r%ke ; do j=G_r%jsd,G_r%jed ; do i=G_r%isd,G_r%ied
       h_r(i,j,k) = h_thick(i, j, k) * GV_r%m_to_H
     enddo ; enddo ; enddo
@@ -484,14 +591,28 @@ subroutine test_remap_output(error)
   m_to_H = GV_r%m_to_H ; H_to_m = GV_r%H_to_m
   t_post = set_time(post_secs)
   depth(1) = 0.0 ; do k=1,nk ; depth(k+1) = depth(k) + h_layers(k) ; enddo
+  depth_alt(:) = [0.0, 250.0, 500.0, 750.0, 875.0, 1000.0]
+  z_star(:) = [0.0, 1000.0/3.0, 2000.0/3.0, 1000.0] ; z_sigma(:) = [0.0, 250.0, 500.0, 750.0, 1000.0]
+  ! The means over the new layers of the profile that is the depth in the interior layers and the depth of the middle
+  ! of the layer in the top and bottom layers, which in z* are the depths of the middles of the new layers, as the
+  ! top and bottom source layers are inside a single new layer, but not in sigma, where the bottom one is split.
+  call layer_integrals(depth, z_star, .false., integ(1:3)) ; lin_z(:) = integ(1:3) / (1000.0/3.0)
+  call layer_integrals(depth, z_sigma, .false., integ) ; lin_s(:) = integ / 250.0
+  ! The integrals over the new layers of an extensive field that is the integral of z / 1000 m over each source layer,
+  ! which is distributed in proportion to the thickness of each source layer that is in a new layer.
+  call layer_integrals(depth, z_star, .true., integ(1:3)) ; ext_z(:) = integ(1:3) / 1000.0
+  call layer_integrals(depth, z_sigma, .true., integ) ; ext_s(:) = integ / 1000.0
 
   allocate(a3(G_r%isd:G_r%ied, G_r%jsd:G_r%jed, nk), aext(G_r%isd:G_r%ied, G_r%jsd:G_r%jed, nk))
   allocate(ai(G_r%isd:G_r%ied, G_r%jsd:G_r%jed, nk+1), h_alt(G_r%isd:G_r%ied, G_r%jsd:G_r%jed, nk))
   allocate(au(G_r%IsdB:G_r%IedB, G_r%jsd:G_r%jed, nk), av(G_r%isd:G_r%ied, G_r%JsdB:G_r%JedB, nk))
+  allocate(az, az_alt, mold=a3)
   do j=G_r%jsd,G_r%jed ; do i=G_r%isd,G_r%ied
     do k=1,nk
       a3(i,j,k) = (10.0*real(k) + 10.0*real(j) + real(i)) * m_to_H
-      aext(i,j,k) = 0.5 * h_layers(k) * m_to_H
+      az(i,j,k) = (0.5*(depth(k) + depth(k+1)) + (10.0*real(j) + real(i))) * m_to_H
+      az_alt(i,j,k) = (0.5*(depth_alt(k) + depth_alt(k+1)) + (10.0*real(j) + real(i))) * m_to_H
+      aext(i,j,k) = (h_layers(k) * (0.5*(depth(k) + depth(k+1)) / 1000.0)) * m_to_H
     enddo
     do k=1,nk+1 ; ai(i,j,k) = (depth(k) + 10.0*real(j) + real(i)) * m_to_H ; enddo
   enddo ; enddo
@@ -536,9 +657,13 @@ subroutine test_remap_output(error)
                               conversion=H_to_m)
   id_su = register_diag_field('ocean_model', 'ds_ext', diag_r%axesTL, set_time(0), 'Integrated', 'm', &
                               v_extensive=.true., conversion=H_to_m)
-  call check(error, all([id_p, id_i, id_e] > 0), want_remap, &
+  id_z = register_diag_field('ocean_model', 'dz_TLz', diag_r%axesTL, set_time(0), 'Linear in depth', 'm', &
+                             conversion=H_to_m)
+  id_sz = register_diag_field('ocean_model', 'ds_TLz', diag_r%axesTL, set_time(0), 'Linear in depth', 'm', &
+                              conversion=H_to_m)
+  call check(error, all([id_p, id_i, id_e, id_z] > 0), want_remap, &
              more="the diagnostics with downsampling on the z* coordinate have positive ids if they are requested")
-  call check(error, all([id_c, id_p, id_i, id_u, id_v, id_e, id_a, id_sp, id_si, id_su] > 0), rd_on, &
+  call check(error, all([id_c, id_p, id_i, id_u, id_v, id_e, id_a, id_sp, id_si, id_su, id_sz] > 0), rd_on, &
              more="the diagnostics in the z* and sigma coordinates have positive ids if they are requested")
 
   ! Fields at the staggered points, which are remapped with the thicknesses averaged to those points.
@@ -604,7 +729,7 @@ subroutine test_remap_output(error)
         x_cell_method='sum', y_cell_method='point', v_cell_method='sum', conversion=H_to_m)
   id_dd(7) = register_diag_field('ocean_model', 'dd_T1_mmp', diag_r%axesT1, set_time(0), 'Mean', 'm', &
         x_cell_method='mean', y_cell_method='mean', v_cell_method='point', conversion=H_to_m)
-  id_dd(8) = register_diag_field('ocean_model', 'dd_T1_ssp', diag_r%axesT1, set_time(0), 'Mean', 'm', &
+  id_dd(8) = register_diag_field('ocean_model', 'dd_T1_ssp', diag_r%axesT1, set_time(0), 'Sum', 'm', &
         x_cell_method='sum', y_cell_method='sum', v_cell_method='point', conversion=H_to_m)
   id_dd(9) = register_diag_field('ocean_model', 'dd_Cu1_pmp', diag_r%axesCu1, set_time(0), 'Mean', 'm', &
         x_cell_method='point', y_cell_method='mean', v_cell_method='point', conversion=H_to_m)
@@ -649,7 +774,9 @@ subroutine test_remap_output(error)
   if (id_u > 0) call post_data(id_u, au, diag_r)
   if (id_v > 0) call post_data(id_v, av, diag_r)
   if (id_e > 0) call post_data(id_e, aext, diag_r)
-  if (id_a > 0) call post_data(id_a, a3, diag_r, alt_h=h_alt)
+  if (id_a > 0) call post_data(id_a, az_alt, diag_r, alt_h=h_alt)
+  if (id_z > 0) call post_data(id_z, az, diag_r)
+  if (id_sz > 0) call post_data(id_sz, az, diag_r)
   if (id_sp > 0) call post_data(id_sp, a3, diag_r)
   if (id_si > 0) call post_data(id_si, ai, diag_r)
   if (id_su > 0) call post_data(id_su, aext, diag_r)
@@ -701,13 +828,20 @@ subroutine test_remap_output(error)
     deallocate(expect3)
 
     ! The thickness-weighted sums of the profile are conserved by remapping, in both coordinates.
-    call check_column_sums(error, ncid, "dz_TLp", 3, 1000.0/3.0, 1.0, h_layers)
-    call check_column_sums(error, ncid, "ds_TLp", 4, 250.0, 1.0, h_layers)
-    call check_column_sums(error, ncid, "dz_alt", 3, 1000.0/3.0, 1.0, [250.0, 250.0, 250.0, 125.0, 125.0])
+    call check_column_sums(error, ncid, "dz_TLp", 3, 1000.0/3.0)
+    call check_column_sums(error, ncid, "ds_TLp", 4, 250.0)
+    ! The fields that are linear in depth have the means over each new layer of their reconstructions, which for
+    ! z* are 1000/6, 500 and 5000/6 m and for sigma 125, 375, 650 and 850 m, plus 10 j + i.  The field of dz_alt is
+    ! linear in the depth of the alternate thicknesses, which are its source layers.
+    call check_linear(error, ncid, "dz_TLz", lin_z, 1)
+    call check_linear(error, ncid, "ds_TLz", lin_s, 1)
+    call layer_integrals(depth_alt, z_star, .false., integ(1:3))
+    call check_linear(error, ncid, "dz_alt", integ(1:3) / (1000.0/3.0), 1)
 
-    ! The vertically integrated field is conserved by the sum over the layers.
-    call check_column_sums(error, ncid, "dz_ext", 3, 1.0, 0.0, h_layers)
-    call check_column_sums(error, ncid, "ds_ext", 4, 1.0, 0.0, h_layers)
+    ! The vertically integrated field has the integrals of the parts of the source layers in each new layer, which
+    ! for z* are 60, 500/3 and 820/3 m and for sigma 35, 100, 152.5 and 212.5 m.
+    call check_layers_unmasked(error, ncid, "dz_ext", ext_z, G_r%mask2dT(is:ie, js:je))
+    call check_layers_unmasked(error, ncid, "ds_ext", ext_s, G_r%mask2dT(is:ie, js:je))
 
     ! The field that is linear in depth at the interfaces is exact at the interfaces of the new layers, which are
     ! at depths of 0, 1000/3, 2000/3 and 1000 m for z* and every 250 m for sigma.
@@ -749,6 +883,8 @@ subroutine test_remap_output(error)
     call check(error, n, 3, more="number of layers of the horizontal average of dz_TLp")
     if (n == 3) call check_real(error, (1000.0/3.0)*sum(vals), 85500.0, more="column sum of the horizontal average", &
                                 thr=1.0e-6*85500.0)
+    ! The horizontal average of the field that is linear in depth has the values of its layers plus 49.5.
+    call check_layers_unmasked(error, ncid, "dz_TLz_xyave", lin_z + 49.5, reshape([1.0], [1, 1]))
     ! The averages over interface fields, with the means of 10 j + i of 49.5, and of the extensive field at tracer
     ! points are the values at the new interfaces and the integral of each layer.
     call check_layers_unmasked(error, ncid, "dz_Ti_xyave", &
@@ -757,8 +893,7 @@ subroutine test_remap_output(error)
                                reshape([1.0], [1, 1]))
     call check_layers_unmasked(error, ncid, "dz_Cvi_xyave", [0.0, 1000.0/3.0, 2000.0/3.0, 1000.0], &
                                reshape([1.0], [1, 1]))
-    call check_layers_unmasked(error, ncid, "dz_ext_xyave", [1000.0/6.0, 1000.0/6.0, 1000.0/6.0], &
-                               reshape([1.0], [1, 1]))
+    call check_layers_unmasked(error, ncid, "dz_ext_xyave", ext_z, reshape([1.0], [1, 1]))
     ! The velocities that are the same everywhere are also unchanged at the points that are not masked.
     call check_constant_unmasked(error, ncid, "dz_CuL", 7.5, G_r%mask2dCu(isB:ieB, js:je), 3)
     call check_constant_unmasked(error, ncid, "dz_CvL", 7.5, G_r%mask2dCv(is:ie, G_r%JscB:G_r%JecB), 3)
@@ -766,11 +901,14 @@ subroutine test_remap_output(error)
   if (want_remap .and. want_dsamp) then
     ! The remapped diagnostics that are downsampled are means over blocks of dL by dL points, which here all have
     ! the same weights, of the remapped fields.  The sums over layers of the remapped profile are those of the
-    ! source layers at the mean of the positions of the points of the block, and the field that is linear in depth
-    ! at the interfaces is exact at the interfaces of the new layers.
+    ! source layers at the mean of the positions of the points of the block, the layers of the field that is linear
+    ! in depth are those of the mean of the positions, the integrated field is the same at every point, and the field
+    ! that is linear in depth at the interfaces is exact at the interfaces of the new layers.
     dL = dsamp_fac ; no = ni_grid / dL ; half = 0.5 * real(dL - 1)
-    call check_column_sums(error, ncid, "dz_TLp", 3, 1000.0/3.0, 1.0, h_layers, dL)
-    call check_column_sums(error, ncid, "dz_ext", 3, 1.0, 0.0, h_layers, dL)
+    call check_column_sums(error, ncid, "dz_TLp", 3, 1000.0/3.0, dL)
+    call check_linear(error, ncid, "dz_TLz", lin_z, dL)
+    allocate(ones(no, no), source=1.0)
+    call check_layers_unmasked(error, ncid, "dz_ext", ext_z, ones)
     allocate(expect3(no, no, 4))
     do k=1,4 ; do j=1,no ; do i=1,no
       expect3(i,j,k) = 1000.0*real(k-1)/3.0 + 10.0*(real(js + dL*(j-1)) + half) + (real(is + dL*(i-1)) + half)
@@ -783,7 +921,8 @@ subroutine test_remap_output(error)
     ! first points at i = is + dL (ib - 1) and j = js + dL (jb - 1).  The field is 100 k + 10 j + i, so the sum of
     ! a block is dL**2 times the mean of its points, which is 100 k + 10 (j0 + (dL-1)/2) + (i0 + (dL-1)/2).  The
     ! mean over volumes weights the points by their thicknesses, which are the same everywhere unless the
-    ! open boundary faces are in every face, and the mean over areas weights them equally.
+    ! open boundary faces are in every face or the driver sets them to vary, and the mean over areas weights them
+    ! equally.
     dL = dsamp_fac ; no = ni_grid / dL ; half = 0.5 * real(dL - 1)
     allocate(expect3(no, no, nk), expect_w(no, no, nk))
     do k=1,nk ; do j=1,no ; do i=1,no
@@ -791,7 +930,7 @@ subroutine test_remap_output(error)
       expect3(i,j,k) = dval(i0, j0, k) + 11.0*half
       sum_w = 0.0 ; sum_fw = 0.0
       do jj=0,dL-1 ; do ii=0,dL-1
-        w = 1.0 ; if (obc_dir /= 0) w = h_thick(i0+ii, j0+jj, k)
+        w = 1.0 ; if (vary) w = h_thick(i0+ii, j0+jj, k)
         sum_w = sum_w + w ; sum_fw = sum_fw + w*dval(i0+ii, j0+jj, k)
       enddo ; enddo
       expect_w(i,j,k) = sum_fw / sum_w
@@ -817,7 +956,7 @@ subroutine test_remap_output(error)
       sum_w = 0.0 ; sum_fw = 0.0
       do jj=0,dL-1 ; do ii=0,dL-1
         if (m3(i0+ii, j0+jj, k) > 0.5) then
-          w = 1.0 ; if (obc_dir /= 0) w = h_thick(i0+ii, j0+jj, k)
+          w = 1.0 ; if (vary) w = h_thick(i0+ii, j0+jj, k)
           sum_w = sum_w + w ; sum_fw = sum_fw + w*dval(i0+ii, j0+jj, k)
         endif
       enddo ; enddo
@@ -841,7 +980,7 @@ subroutine test_remap_output(error)
     call check_ratio(error, ncid, "dd_T1_mmpc", "dd_T1_mmp", 1.0)
     call check_ratio(error, ncid, "dd_Cu1_pmpc", "dd_Cu1_pmp", 1.0)
     call check_ratio(error, ncid, "dd_Cv1_mppc", "dd_Cv1_mpp", 1.0)
-    if (obc_dir == 0) then
+    if (.not.vary) then
       call check_ratio(error, ncid, "dd_CuL_pss", "dd_CuL_pmm", real(dL))
       call check_ratio(error, ncid, "dd_CvL_sps", "dd_CvL_mpm", real(dL))
       call check_ratio(error, ncid, "dd_Cu1_psp", "dd_Cu1_pmp", real(dL))
@@ -849,21 +988,26 @@ subroutine test_remap_output(error)
       ! The values of the unmasked points in the mean of the face points increase by 10 j from one block to the next
       call check_step(error, ncid, "dd_Cu1_pmp", no, 10.0*real(dL))
       call check_step(error, ncid, "dd_CuL_pmm", no, 10.0*real(dL))
-    elseif (.not.want_sym) then
-      ! This is not checked with symmetric memory because the thicknesses and the open boundary directions that are
-      ! used for the face means there are those of cells and faces that are one point away from the faces that are
-      ! downsampled.  The arrays of the faces have a point at the western or southern boundary that the arrays of
-      ! the cells do not, but downsample_field_3d and downsample_field_2d in MOM_diag_mediator.F90 index both with
-      ! the same i-index or j-index (diag_cs%h and diag_cs%OBC_u, diag_cs%OBC_v at lines 4713-4718 and 4747-4754).
+    else
+      ! The means over the faces are weighted by the thicknesses at the faces.  Known bug #30: with symmetric memory
+      ! this fails, because the thicknesses and the open boundary directions that are used for the face means are
+      ! those of cells and faces that are one point away from the faces that are downsampled.  The arrays of
+      ! the faces have a point at the western or southern boundary that the arrays of the cells do not, but
+      ! downsample_field_3d in MOM_diag_mediator.F90 indexes the 1-based field and the arrays diag_cs%h,
+      ! diag_cs%OBC_u and diag_cs%OBC_v with the same i-index or j-index (as it does the masks of the axes and
+      ! G%dyCu and G%dxCv, here uniform, as does downsample_field_2d).  The check expects the correct values, so it
+      ! fails until the bug is fixed.
       call check_face_means(error, ncid, dL, no, nk, is, js, G_r%IscB, G_r%JscB, obc_dir)
     endif
   endif
   ierr = nf90_close(ncid)
 end subroutine test_remap_output
 
-!> Check the means over the faces of a block of points of the downsampled fields at u and v points, when every
-!! face is an open boundary face in the same direction.  The thickness at the faces is that of the cell on the
-!! open side of each face, and the field is 100 k + 10 j + i and the thicknesses are given by h_thick.
+!> Check the means over the faces of a block of points of the downsampled fields at u and v points, when the
+!! thicknesses vary from point to point, as given by h_thick, and every face is an open boundary face in the same
+!! direction or none is.  The thickness at a face is that of the cell on the interior side of an open boundary face,
+!! or the average of those of the cells at its two sides, and the field is 100 k + 10 j + i.  With symmetric memory
+!! this fails because of MOM6 bug #30.
 subroutine check_face_means(error, ncid, dL, no, nk, is, js, isB, jsB, dir)
   type(error_type), allocatable, intent(inout) :: error !< All failures, if any
   integer,          intent(in) :: ncid !< The netCDF file
@@ -874,7 +1018,7 @@ subroutine check_face_means(error, ncid, dL, no, nk, is, js, isB, jsB, dir)
   integer,          intent(in) :: js   !< The first j-index of the computational domain
   integer,          intent(in) :: isB  !< The first i-index of the u points of the computational domain
   integer,          intent(in) :: jsB  !< The first j-index of the v points of the computational domain
-  integer,          intent(in) :: dir  !< The direction of the open boundaries, -1 or 1 [nondim]
+  integer,          intent(in) :: dir  !< The direction of the open boundaries, -1 or 1, or 0 for none [nondim]
   real, allocatable :: v(:) ! The values in the file [a]
   real :: sw, sfw, w, want, val ! Sums of the weights [m] and weighted values [m2], a weight [m] and values [m]
   integer :: n, nx, ny, ib, jb, k, d, ig, jg, ii, jj, n_bad, n_checked ! Counts and indices
@@ -895,13 +1039,17 @@ subroutine check_face_means(error, ncid, dL, no, nk, is, js, isB, jsB, dir)
       if (d == 1) then
         ig = isB + dL*(ib-1) ; jg = js + dL*(jb-1)
         do jj=0,dL-1
-          if (dir < 0) then ; w = h_thick(ig+1, jg+jj, k) ; else ; w = h_thick(ig, jg+jj, k) ; endif
+          w = 0.5 * (h_thick(ig, jg+jj, k) + h_thick(ig+1, jg+jj, k))
+          if (dir < 0) w = h_thick(ig+1, jg+jj, k)
+          if (dir > 0) w = h_thick(ig, jg+jj, k)
           sw = sw + w ; sfw = sfw + w*dval(ig, jg+jj, k)
         enddo
       else
         ig = is + dL*(ib-1) ; jg = jsB + dL*(jb-1)
         do ii=0,dL-1
-          if (dir < 0) then ; w = h_thick(ig+ii, jg+1, k) ; else ; w = h_thick(ig+ii, jg, k) ; endif
+          w = 0.5 * (h_thick(ig+ii, jg, k) + h_thick(ig+ii, jg+1, k))
+          if (dir < 0) w = h_thick(ig+ii, jg+1, k)
+          if (dir > 0) w = h_thick(ig+ii, jg, k)
           sw = sw + w ; sfw = sfw + w*dval(ig+ii, jg, k)
         enddo
       endif
@@ -909,7 +1057,8 @@ subroutine check_face_means(error, ncid, dL, no, nk, is, js, isB, jsB, dir)
       n_checked = n_checked + 1
       if (abs(val - want) > 1.0e-6*abs(want)) n_bad = n_bad + 1
     enddo ; enddo ; enddo
-    call check(error, n_bad, 0, more="the mean over faces of "//trim(nm(d))//" at open boundaries uses the open side")
+    call check(error, n_bad, 0, more="the mean over faces of "//trim(nm(d))//" uses the thicknesses at the faces, "//&
+               "which symmetric memory gets wrong (bug #30)")
     call check(error, n_checked > 0, more="there are unmasked faces of "//trim(nm(d)))
   enddo
 end subroutine check_face_means
@@ -934,18 +1083,13 @@ end function dval
 
 !> Check that the sum over the layers of a remapped diagnostic, weighted by the thicknesses of the layers of the
 !! target grid, is the same as the sum over the source layers of the thickness times the field.  Here the field at
-!! the source layers is 10 k + 10 j + i, weighted by the thicknesses of the layers of the source grid, and for
-!! extensive fields it is the sum of the integrals of the layers.
-subroutine check_column_sums(error, ncid, name, nz, dz_target, weight, h_source, dL)
+!! the source layers is 10 k + 10 j + i, weighted by the thicknesses of the layers of the source grid.
+subroutine check_column_sums(error, ncid, name, nz, dz_target, dL)
   type(error_type), allocatable, intent(inout) :: error !< All failures, if any
   integer,          intent(in) :: ncid !< The netCDF file
   character(len=*), intent(in) :: name !< The name of the diagnostic
   integer,          intent(in) :: nz   !< The number of layers of the target grid
-  real,             intent(in) :: dz_target !< The thickness of each layer of the target grid [m], or 1 for
-                                     !! extensive fields
-  real,             intent(in) :: weight !< 1 for a field with the profile 10 k + 10 j + i, and 0 for an
-                                     !! extensive field that is half of the layer thickness
-  real,             intent(in) :: h_source(5) !< The thicknesses of the source layers [m]
+  real,             intent(in) :: dz_target !< The thickness of each layer of the target grid [m]
   integer, optional, intent(in) :: dL !< The factor by which the field is downsampled, which is 1 if absent
   real, allocatable :: vals(:) ! The values in the file [a]
   real :: half ! Half of the distance between the first and last points of a block in index space [nondim]
@@ -965,15 +1109,79 @@ subroutine check_column_sums(error, ncid, name, nz, dz_target, weight, h_source,
     do k=1,nz ; got = got + dz_target * vals(i + ni*(j-1) + ni*nj*(k-1)) ; enddo
     want = 0.0
     do k=1,5
-      if (weight > 0.5) then
-        want = want + h_source(k) * (10.0*real(k) + 10.0*(real(js+fac*(j-1)) + half) + (real(is+fac*(i-1)) + half))
-      else
-        want = want + 0.5*h_source(k)
-      endif
+      want = want + h_layers(k) * (10.0*real(k) + 10.0*(real(js+fac*(j-1)) + half) + (real(is+fac*(i-1)) + half))
     enddo
     call check_real(error, got, want, more="column sum of "//trim(name), thr=1.0e-6*abs(want))
   enddo ; enddo
 end subroutine check_column_sums
+
+!> Check that a remapped diagnostic of a field that is linear in depth plus 10 j + i has the given values in each
+!! layer plus 10 j + i at the mean of the positions of the points that are downsampled, at every point.
+subroutine check_linear(error, ncid, name, lin, dL)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  integer,          intent(in) :: ncid !< The netCDF file
+  character(len=*), intent(in) :: name !< The name of the diagnostic
+  real,             intent(in) :: lin(:) !< The values in each layer of the part that depends on depth [m]
+  integer,          intent(in) :: dL   !< The factor by which the field is downsampled, or 1
+  real, allocatable :: expect3(:,:,:) ! The values expected in the file [m]
+  real :: half ! Half of the distance between the first and last points of a block in index space [nondim]
+  integer :: i, j, k, ni, nj ! Indices and sizes
+
+  ni = (G_r%iec - G_r%isc + 1) / dL ; nj = (G_r%jec - G_r%jsc + 1) / dL ; half = 0.5 * real(dL - 1)
+  allocate(expect3(ni, nj, size(lin)))
+  do k=1,size(lin) ; do j=1,nj ; do i=1,ni
+    expect3(i,j,k) = lin(k) + (10.0*(real(G_r%jsc + dL*(j-1)) + half) + (real(G_r%isc + dL*(i-1)) + half))
+  enddo ; enddo ; enddo
+  call check_var(error, ncid, name, expect3)
+end subroutine check_linear
+
+!> The integrals over the layers of a target grid of a profile in the layers of a source grid, which is the depth
+!! (or its square) in the interior source layers and the mean of that over the layer in the top and bottom source
+!! layers.  This is how the remapping of the diagnostics (PPM_IH4 with no extrapolation at the boundaries, so the
+!! top and bottom layers are constant) reconstructs a field whose layers are the means of a linear or quadratic
+!! function of depth, as the parabolas of PPM_IH4 with exact edge values reproduce these.  If pcm is true, the profile
+!! is the mean over the layer in every source layer, which is how the reintegration of an extensive field
+!! (reintegrate_column) distributes the integral of each source layer, in proportion to the thickness of the part
+!! of the layer in each target layer.
+subroutine layer_integrals(z_src, z_tgt, pcm, integ, quadratic)
+  real,    intent(in)  :: z_src(:) !< The depths of the interfaces of the source grid, increasing downward [Z]
+  real,    intent(in)  :: z_tgt(:) !< The depths of the interfaces of the target grid, increasing downward [Z]
+  logical, intent(in)  :: pcm      !< If true, the profile is constant in every source layer
+  real,    intent(out) :: integ(:) !< The integral of the profile over each target layer [Z2] or [Z3]
+  logical, optional, intent(in) :: quadratic !< If present and true, the profile is the square of the depth
+  real :: top, bot ! The top and bottom of the part of a source layer that is in a target layer [Z]
+  logical :: quad ! True if the profile is the square of the depth
+  integer :: k, kt, ns ! Indices and the number of source layers
+
+  quad = .false. ; if (present(quadratic)) quad = quadratic
+  ns = size(z_src) - 1
+  do kt=1,size(z_tgt)-1
+    integ(kt) = 0.0
+    do k=1,ns
+      top = max(z_src(k), z_tgt(kt)) ; bot = min(z_src(k+1), z_tgt(kt+1))
+      if (bot > top) then
+        if (pcm .or. (k == 1) .or. (k == ns)) then
+          integ(kt) = integ(kt) + (bot - top) * ((antideriv(z_src(k+1), quad) - antideriv(z_src(k), quad)) / &
+                                                 (z_src(k+1) - z_src(k)))
+        else
+          integ(kt) = integ(kt) + (antideriv(bot, quad) - antideriv(top, quad))
+        endif
+      endif
+    enddo
+  enddo
+end subroutine layer_integrals
+
+!> The integral from 0 to z of z, or of the square of z [Z2] or [Z3]
+real function antideriv(z, quad)
+  real,    intent(in) :: z    !< The depth [Z]
+  logical, intent(in) :: quad !< If true, the integral is that of the square of the depth
+
+  if (quad) then
+    antideriv = (z * z * z) / 3.0
+  else
+    antideriv = 0.5 * (z * z)
+  endif
+end function antideriv
 
 !> Check that every value of a diagnostic where the mask is nonzero has the given value
 subroutine check_constant_unmasked(error, ncid, name, value, mask, nz)

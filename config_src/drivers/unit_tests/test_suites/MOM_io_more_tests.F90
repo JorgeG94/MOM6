@@ -484,7 +484,7 @@ subroutine test_netcdf_direct(error)
   real, parameter :: fill_d = 9.969209968386869e36 ! The default netCDF fill value of doubles [a]
   integer :: nd, nv, nt, i, j
 
-  call remove_files([character(len=40) :: fn])
+  call remove_files(([character(len=40) :: fn]))
   call open_netcdf_file(nc, fn, WRITEONLY_FILE)
   call check(error, get_netcdf_filename(nc), fn, more="the name of the file that is written")
   ax = register_netcdf_axis(nc, "xq", units="m", longname="x points", points=[1.0, 2.0], cartesian="X")
@@ -559,7 +559,7 @@ subroutine test_netcdf_direct(error)
   call write_netcdf_field(nc, f1, [7.0, 8.0])
   call close_netcdf_file(nc)
   call check_var(error, fn, "p1", [2], [7.0, 8.0])
-  call remove_files([character(len=40) :: fn])
+  call remove_files(([character(len=40) :: fn]))
 end subroutine test_netcdf_direct
 
 !> The conversion factor of a field is applied when 1-d, 3-d and 4-d fields are written by either type of file

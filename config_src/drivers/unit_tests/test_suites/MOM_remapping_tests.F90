@@ -7,6 +7,7 @@ module MOM_remapping_tests
 
 use MOM_remapping, only : remapping_CS, initialize_remapping, end_remapping, remapping_set_param
 use MOM_remapping, only : remapping_core_h, remapping_core_w, interpolate_column, reintegrate_column, dzFromH1H2
+use MOM_remapping, only : build_reconstructions_1d
 use MOM_remapping, only : intersect_src_tgt_grids, remap_src_to_sub_grid_om4, remap_src_to_sub_grid
 use MOM_remapping, only : remap_sub_to_tgt_grid, INTEGRATION_PLM
 use PCM_functions, only : PCM_reconstruction
@@ -31,6 +32,11 @@ real, parameter :: h_neglect_edge = 1.0e-30
 integer, parameter :: random_seed_value = 102030405
 !> The number of source cells in the randomized tests
 integer, parameter :: n_rand = 9
+
+! Note that better_force_bounds_in_target cannot change the result of remap_sub_to_tgt_grid as it is written: it
+! only changes when u1min and u1max are updated, and they are applied only if force_bounds_in_target is true, in
+! which case they are always updated.  So the tests that set it do not exercise it.  The name suggests that it was
+! meant to leave vanished sub-cells out of the bounds.  No caller in src/ sets it.
 
 contains
 
@@ -138,7 +144,10 @@ subroutine collect_tests(tests)
     new_unittest("compare PPM_H4 <-> C_PPM_H4_2019", test_compare_12), &
     new_unittest("compare PPM_H4 bounded <-> C_PPM_H4_2019", test_compare_13), &
     new_unittest("compare PLM_HYBGEN bounded <-> C_PLM_hybgen_poly", test_compare_14), &
-    new_unittest("compare PPM_HYBGEN bounded <-> C_PPM_hybgen_v1", test_compare_15) ]
+    new_unittest("compare PPM_HYBGEN bounded <-> C_PPM_hybgen_v1", test_compare_15), &
+    new_unittest("compare PPM_CW <-> PPM_HYBGEN, 50 to 75 cells", test_compare_large_1), &
+    new_unittest("compare PPM_H4 <-> C_PPM_H4_2019, 50 to 75 cells", test_compare_large_2), &
+    new_unittest("force_bounds_in_subcell bounds PQM_IH4IH3 sub-cells", test_subcell_bounds_pqm) ]
 end subroutine collect_tests
 
 !> Check the remapping_core_w function for PPM_H4
@@ -186,14 +195,27 @@ subroutine test_core_h_ppm_h4(error)
   ! Profile 2: 6 layers of thickness 0.5 and total depth 3
   h2 = (/0.5, 0.5, 0.5, 0.5, 0.5, 0.5/)
 
+  ! The error bound net_err should be of the size of round-off in the column integral.  These checks are expected to
+  ! fail: they demonstrate a bug.  In remap_src_to_sub_grid (MOM_remapping.F90 L1091, and L951 in the OM4 version,
+  ! Recon1d_type.F90 L358 and Recon1d_MPLM_WA_poly.F90 L393) the Hallberg adjustment adds
+  ! max(abs(uh_sub(i_max)), abs(u0(i0)*h0(i0)), abs(duh)) to u02_err without the factor of epsilon that the
+  ! matching terms in remap_sub_to_tgt_grid have, so the bound is the sum of |h0*u0| (18 here) instead of a
+  ! round-off bound.  This bound is the uh_err that check_remapped_values uses, so with CHECK_REMAPPING the
+  ! conservation check allows an error as large as the column integral itself.
   call remapping_core_h(CS, 4, h0, u0, 6, h2, u2, net_err=err_net)
   call check_real_array(error, u2, (/10.,6.,2.,-2.,-6.,-10./), more='remapping_core_h() 2')
+  call check(error, abs(err_net) <= 10.*epsilon(1.)*sum(abs(h0*u0)), .true., &
+             more='remapping_core_h() 2: net_err is a round-off bound (shows the missing epsilon in u02_err)')
 
   call remapping_core_h(CS, 4, h0, u0, 6, (/.125,.125,.125,.125,.125,.125/), u2, net_err=err_net)
   call check_real_array(error, u2, (/11.5,10.5,9.5,8.5,7.5,6.5/), more='remapping_core_h() 3')
+  call check(error, abs(err_net) <= 10.*epsilon(1.)*sum(abs(h0*u0)), .true., &
+             more='remapping_core_h() 3: net_err is a round-off bound (shows the missing epsilon in u02_err)')
 
   call remapping_core_h(CS, 4, h0, u0, 3, (/2.25,1.5,1./), u3, net_err=err_net)
   call check_real_array(error, u3, (/3.,-10.5,-12./), more='remapping_core_h() 4')
+  call check(error, abs(err_net) <= 10.*epsilon(1.)*sum(abs(h0*u0)), .true., &
+             more='remapping_core_h() 4: net_err is a round-off bound (shows the missing epsilon in u02_err)')
 
   call end_remapping(CS)
 end subroutine test_core_h_ppm_h4
@@ -723,12 +745,13 @@ subroutine test_plm_remap_vanished(error)
   call remapping_core_h(CS, 4, (/0.,4.,4.,0./), (/5.,4.,2.,1./), 2, (/4.,2./), u2)
   call check_real_array(error, u2, (/4.,2.5/), more='PLM: remapped  h=0440->h=42')
 
-  ! Remapping to two layers with no layers sampling the bottom source layer
-  ! The first layer samples the top half of u1, yielding 4.5
-  ! The second layer samples the next quarter of u1, yielding 3.75
+  ! Remapping to two layers with no layers sampling the bottom source layer.  The OM4 call uses source widths
+  ! (0, 5, 5, 0) remapped to (2, 2), as in the legacy test, while the call below it uses (0, 4, 4, 0) remapped to
+  ! (2, 1).  In the second call, the first layer samples the top half of u1, yielding 4.5, and the second layer
+  ! samples the next quarter of u1, yielding 3.75.
   call remapping_set_param(CS, om4_remap_via_sub_cells=.true.)
   call remapping_core_h(CS, 4, (/0.,5.,5.,0./), (/5.,4.,2.,1./), 2, (/2.,2./), u2)
-  call check_real_array(error, u2, (/4.5,3.5/), more='PLM: remapped  h=0880->h=21 om4 (with known bug)')
+  call check_real_array(error, u2, (/4.5,3.5/), more='PLM: remapped  h=0550->h=22 om4 (with known bug)')
   call remapping_set_param(CS, om4_remap_via_sub_cells=.false.)
   call remapping_core_h(CS, 4, (/0.,4.,4.,0./), (/5.,4.,2.,1./), 2, (/2.,1./), u2)
   call check_real_array(error, u2, (/4.5,3.75/), more='PLM: remapped  h=0440->h=21')
@@ -1602,6 +1625,72 @@ subroutine test_unchanged_C_PLM_WLS(error)
 
   call check_unchanged_grid(error, 'C_PLM_WLS')
 end subroutine test_unchanged_C_PLM_WLS
+
+!> Compare PPM_CW <-> PPM_HYBGEN on columns of the size of model columns
+subroutine test_compare_large_1(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call check_compare_schemes(error, 'PPM_CW <-> PPM_HYBGEN, 50 to 75 cells', 'PPM_CW', 'PPM_HYBGEN', &
+       99990101, .false., .false., .false., 50, 75, frac_vanished=0.)
+end subroutine test_compare_large_1
+
+!> Compare PPM_H4 <-> C_PPM_H4_2019 on columns of the size of model columns, with vanished layers
+subroutine test_compare_large_2(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call check_compare_schemes(error, 'PPM_H4 <-> C_PPM_H4_2019, 50 to 75 cells', 'PPM_H4', 'C_PPM_H4_2019', &
+       99990101, .false., .false., .false., 50, 75)
+end subroutine test_compare_large_2
+
+!> With force_bounds_in_subcell, every sub-cell value from remap_src_to_sub_grid lies between the two edge values of
+!! its source cell.  For limited PLM and PPM the sub-cell means already do, so the comparisons of the bounded and
+!! unbounded schemes do not exercise the clamp; PQM_IH4IH3 is where it acts.  The test also checks that without the
+!! clamp some sub-cells are out of these bounds, so that the columns used here really need it.
+subroutine test_subcell_bounds_pqm(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  integer, parameter :: n0 = 7, n1 = 4 ! The numbers of source and target cells
+  type(remapping_CS) :: CS ! Remapping control structure
+  real :: h0(n0), u0(n0), h1(n1) ! Source widths and values and target widths [H] and [A]
+  real :: ppoly_E(n0,2), ppoly_S(n0,2) ! Edge values [A] and slopes [A H-1] of the reconstruction
+  real :: ppoly_coefs(n0,5) ! Coefficients of the reconstruction [A]
+  real :: h_sub(n0+n1+1), h0_eff(n0) ! Sub-cell and effective source widths [H]
+  real :: u_sub(n0+n1+1), uh_sub(n0+n1+1) ! Sub-cell values [A] and integrals [A H]
+  real :: u02_err ! The error estimate [A H]
+  real :: e_lo, e_hi ! The lower and upper edge values of a source cell [A]
+  integer :: isrc_start(n0), isrc_end(n0), isrc_max(n0), itgt_start(n1), itgt_end(n1), isub_src(n0+n1+1)
+  integer :: iMethod ! The integration method of the reconstruction
+  integer :: iter, b, i_sub ! Loop indices
+  integer :: n_out(0:1) ! The numbers of sub-cells out of bounds without (0) and with (1) the clamp
+
+  call initialize_remapping(CS, 'PQM_IH4IH3', h_neglect=h_neglect, h_neglect_edge=h_neglect_edge, &
+                            answer_date=99991231)
+  call seed_random_numbers()
+  n_out(:) = 0
+  do iter = 1, 300
+    call random_number(h0) ; h0(:) = max(0., h0(:) - 0.05)
+    call random_number(h1) ; h1(:) = max(0., h1(:) - 0.05)
+    call random_number(u0)
+    ! The two grids span the same total thickness
+    if (sum(h1) > 0.) h1(:) = h1(:) * (sum(h0) / sum(h1))
+    call build_reconstructions_1d(CS, n0, h0, u0, ppoly_coefs, ppoly_E, ppoly_S, iMethod, h_neglect, h_neglect_edge)
+    call intersect_src_tgt_grids(n0, h0, n1, h1, h_sub, h0_eff, &
+                                 isrc_start, isrc_end, isrc_max, itgt_start, itgt_end, isub_src)
+    do b = 0, 1
+      call remap_src_to_sub_grid(n0, h0, u0, ppoly_E, ppoly_coefs, n1, h_sub, isrc_start, isrc_end, isrc_max, &
+                                 isub_src, iMethod, (b == 1), u_sub, uh_sub, u02_err)
+      do i_sub = 1, n0+n1+1
+        if (h_sub(i_sub) <= 0.) cycle
+        e_lo = min(ppoly_E(isub_src(i_sub),1), ppoly_E(isub_src(i_sub),2))
+        e_hi = max(ppoly_E(isub_src(i_sub),1), ppoly_E(isub_src(i_sub),2))
+        if ((u_sub(i_sub) < e_lo) .or. (u_sub(i_sub) > e_hi)) n_out(b) = n_out(b) + 1
+      enddo
+    enddo
+  enddo
+  call check(error, n_out(1), 0, more="PQM_IH4IH3 sub-cell values outside the edge values with the clamp")
+  call check(error, n_out(0) > 0, .true., &
+             more="some PQM_IH4IH3 sub-cell values are outside the edge values without the clamp")
+  call end_remapping(CS)
+end subroutine test_subcell_bounds_pqm
 
 !> Compare PPM_CW <-> PPM_HYBGEN
 subroutine test_compare_1(error)

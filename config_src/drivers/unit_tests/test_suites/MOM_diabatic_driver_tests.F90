@@ -19,33 +19,38 @@ module MOM_diabatic_driver_tests
 use MOM_diabatic_driver, only : diabatic, diabatic_driver_init, diabatic_driver_end, diabatic_CS
 use MOM_diabatic_driver, only : register_diabatic_restarts
 use MOM_diabatic_driver, only : adiabatic, adiabatic_driver_init, extract_diabatic_member
+use MOM_diag_mediator, only : diag_set_state_ptrs
 use MOM_diabatic_aux, only : diabatic_aux_CS
 use MOM_energetic_PBL, only : energetic_PBL_CS
 use MOM_EOS, only : EOS_type, EOS_init
 use MOM_forcing_type, only : forcing, allocate_forcing_type, deallocate_forcing_type
 use MOM_open_boundary, only : ocean_OBC_type
 use MOM_set_diffusivity, only : set_diffusivity
-use MOM_restart, only : MOM_restart_CS
+use MOM_restart, only : MOM_restart_CS, restart_init, restart_end
 use MOM_opacity, only : opacity_CS, optics_type
 use MOM_stochastics, only : stochastic_CS
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
 use MOM_testdrive_utils, only : check, check_real, check_real_array, fail
 use MOM_time_manager, only : time_type, set_time
-use MOM_tracer_flow_control, only : tracer_flow_control_CS
+use MOM_tracer_flow_control, only : tracer_flow_control_CS, call_tracer_register, tracer_flow_control_init
+use MOM_tracer_flow_control, only : tracer_flow_control_end
+use MOM_tracer_registry, only : tracer_registry_type, tracer_registry_init, tracer_registry_end, tracer_name_lookup
 use MOM_tracer_types, only : tracer_type
 use MOM_variables, only : thermo_var_ptrs, vertvisc_type, accel_diag_ptrs, cont_diag_ptrs
 use MOM_wave_interface, only : wave_parameters_CS
 use MOM_sponge, only : sponge_CS, initialize_sponge, set_up_sponge_field, set_up_sponge_ML_density, sponge_end
 use MOM_ALE_sponge, only : ALE_sponge_CS, initialize_ALE_sponge, set_up_ALE_sponge_field, ALE_sponge_end
-use MOM_oda_incupd, only : oda_incupd_CS
+use MOM_oda_incupd, only : oda_incupd_CS, initialize_oda_incupd_fixed, initialize_oda_incupd
+use MOM_oda_incupd, only : set_up_oda_incupd_field, oda_incupd_end
 use MOM_internal_tides, only : int_tide_CS
 use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
 
-public :: collect_tests, collect_diag_tests, collect_diag_legacy_tests
+public :: collect_tests, collect_diag_tests, collect_diag_legacy_tests, collect_diag_chksum_tests
 ! These are shared with the tests of the layered mode.
 public :: dia_case, begin, finish, step, col_heat, col_salt, col_depth, rho0_mks, dt_s, Cp_mks
+public :: init_tracers, pseudo_salt, implicit_diffusion
 
 real, parameter :: dt_s = 900.0     !< The time step used for the tests [s]
 real, parameter :: dz_m = 100.0     !< The thickness of each layer [m]
@@ -65,10 +70,14 @@ character(len=60), parameter :: base_lines(16) = [ character(len=60) :: &
 type :: dia_case
   type(diabatic_CS), pointer :: CS => NULL()         !< The control structure of the diabatic driver
   type(tracer_flow_control_CS), pointer :: tfc => NULL() !< The tracer flow control structure, with no packages
+                                                     !! unless the test registers the pseudo-salt tracer
+  type(tracer_registry_type), pointer :: tr_Reg => NULL() !< The tracer registry, if there are passive tracers
+  type(MOM_restart_CS), pointer :: tr_restart => NULL() !< The restart structure of the passive tracers
+  type(MOM_restart_CS), pointer :: oda_restart => NULL() !< The restart structure of the incremental update
   type(stochastic_CS), pointer :: stoch => NULL()    !< The stochastic physics structure, with nothing active
   type(sponge_CS), pointer :: sponge => NULL()       !< No sponge
   type(ALE_sponge_CS), pointer :: ALE_sponge => NULL() !< No ALE sponge
-  type(oda_incupd_CS), pointer :: oda => NULL()      !< No incremental update
+  type(oda_incupd_CS), pointer :: oda => NULL()      !< The incremental update, if the test sets one up
   type(int_tide_CS), pointer :: int_tide => NULL()   !< No internal tides
   type(ocean_OBC_type), pointer :: OBC => NULL()     !< No open boundaries
   type(wave_parameters_CS), pointer :: Waves => NULL() !< No surface waves
@@ -106,6 +115,14 @@ type :: scenario_result
   real :: spread  !< The largest difference between any interior column and the first one in T, S and h
 end type scenario_result
 
+!> The results of a column of a step with ePBL and shear-driven mixing, in MKS units
+type :: shear_epbl_result
+  real :: T(5)        !< Temperature after the step [degC]
+  real :: T0(5)       !< Temperature before the step [degC]
+  real :: Kv(6)       !< The viscosity of the shear-driven mixing and ePBL at the interfaces [m2 s-1]
+  real :: Kd_shear(6) !< The shear-driven diffusivity at the interfaces [m2 s-1]
+end type shear_epbl_result
+
 contains
 
 !> Collect the tests of the diabatic driver
@@ -126,12 +143,14 @@ subroutine collect_tests(tests)
     new_unittest("KPP mixes the surface layers and conserves heat", test_kpp), &
     new_unittest("the legacy driver agrees with the standard driver", test_legacy), &
     new_unittest("debugging output does not change the results", test_debug), &
-    new_unittest("ePBL viscosity scales with the Prandtl number and the modes agree without shear", test_epbl_modes), &
+    new_unittest("ePBL viscosity scales with the Prandtl number and the modes combine it with shear mixing", &
+                 test_epbl_modes), &
     new_unittest("stochastic perturbations of the tendencies scale the changes", test_sppt), &
     new_unittest("KPP in the legacy driver agrees and Langmuir enhancement of 1 changes nothing", test_kpp_legacy), &
     new_unittest("double diffusion uses the diffusivities of the diffusivity driver", test_double_diffusion), &
-    new_unittest("tracer mixing in massless layers changes no T or S", test_tracer_mixing), &
-    new_unittest("a sponge relaxes the temperature to its target", test_sponge) ]
+    new_unittest("tracer boundary mixing spreads a passive tracer, conserving it, but no T or S", &
+                 test_tracer_mixing), &
+    new_unittest("a sponge relaxes the temperature to its target and ODA increments are added", test_sponge) ]
 end subroutine collect_tests
 
 !> Collect the single test of the diagnostics of the diabatic driver.  FMS stops if a requested diagnostic is
@@ -148,6 +167,14 @@ subroutine collect_diag_legacy_tests(tests)
 
   tests = [ new_unittest("diagnostics of the legacy diabatic driver", test_diagnostics_legacy) ]
 end subroutine collect_diag_legacy_tests
+
+!> Collect the single test of the diffusivity diagnostics of both drivers, which are written as checksums by the
+!! program that runs this test.
+subroutine collect_diag_chksum_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("the diffusivity diagnostics of the drivers", test_kd_diagnostics) ]
+end subroutine collect_diag_chksum_tests
 
 !> The parameter lines for a test: the defaults in base_lines, unless the same parameter is in the list of the test,
 !! and then the parameters of the test.
@@ -171,7 +198,8 @@ end function with_defaults
 
 !> Set up the parameters, the control structure and the arrays of the state for a test, with a uniform salinity
 !! of 35 ppt, no velocity and a stable temperature profile.
-subroutine begin(fx, c, name, params, ALE, lamult, sponge, nkml, nkbl, layer_sponge, ml_dens)
+subroutine begin(fx, c, name, params, ALE, lamult, sponge, nkml, nkbl, layer_sponge, ml_dens, tracers, oda_dT, oda_dS, &
+                 sponge_eta)
   type(test_fixture_type), target, intent(inout) :: fx !< The model setup, which gets the parameters of the test
   type(dia_case), target,  intent(inout) :: c      !< The state and structures of the test
   character(len=*),        intent(in)    :: name   !< The name of the test
@@ -188,8 +216,19 @@ subroutine begin(fx, c, name, params, ALE, lamult, sponge, nkml, nkbl, layer_spo
                                                    !! interface heights to the initial ones
   real,          optional, intent(in)    :: ml_dens !< If present with layer_sponge, the target potential density of
                                                    !! the mixed layer of the layered sponge [kg m-3]
+  logical,       optional, intent(in)    :: tracers !< If true, register the passive tracer packages that the
+                                                   !! parameters select, which init_tracers then initializes
+  real,          optional, intent(in)    :: oda_dT(:) !< If present with oda_dS, set up the incremental update of
+                                                   !! data assimilation with these temperature increments of the
+                                                   !! layers, on a grid of the same layers [degC]
+  real,          optional, intent(in)    :: oda_dS(:) !< The salinity increments of the layers [ppt]
+  real,          optional, intent(in)    :: sponge_eta(:) !< If present with layer_sponge, the target interface
+                                                   !! heights of the layered sponge, which is stretched to the depth
+                                                   !! of the column, instead of 0, -100 m, -200 m and so on [m]
+  real, allocatable :: inc(:,:,:)   ! The increments of the incremental update [C ~> degC] or [S ~> ppt]
+  real, allocatable :: data_h(:,:,:) ! The layer thicknesses of the increments [H ~> m or kg m-2]
   integer :: isd, ied, jsd, jed, nz, k
-  logical :: use_ALE
+  logical :: use_ALE, use_tracers
 
   use_ALE = .true. ; if (present(ALE)) use_ALE = ALE
   call test_fixture_init(fx, name, with_defaults(params))
@@ -214,6 +253,9 @@ subroutine begin(fx, c, name, params, ALE, lamult, sponge, nkml, nkbl, layer_spo
     allocate(c%sp_T(isd:ied,jsd:jed,nz), source=10.0 * fx%US%degC_to_C)
     allocate(c%sp_eta(isd:ied,jsd:jed,nz+1))
     do k=1,nz+1 ; c%sp_eta(:,:,k) = -(dz_m * real(k-1)) * fx%US%m_to_Z ; enddo
+    if (present(sponge_eta)) then
+      do k=1,nz+1 ; c%sp_eta(:,:,k) = sponge_eta(k) * fx%US%m_to_Z ; enddo
+    endif
     call initialize_sponge(c%sp_rate, c%sp_eta, fx%G, fx%PF, c%sponge, fx%GV)
     call set_up_sponge_field(c%sp_T, c%T, fx%G, fx%GV, nz, c%sponge)
     if (present(ml_dens)) then
@@ -244,7 +286,29 @@ subroutine begin(fx, c, name, params, ALE, lamult, sponge, nkml, nkbl, layer_spo
     call initialize_ALE_sponge(c%sp_rate, fx%G, fx%GV, fx%PF, c%ALE_sponge, c%sp_h, nz)
     call set_up_ALE_sponge_field(c%sp_T, fx%G, fx%GV, c%T, c%ALE_sponge, "temp")
   endif ; endif
-  allocate(c%tfc) ; allocate(c%stoch) ; c%stoch%do_sppt = .false. ; c%stoch%pert_epbl = .false.
+  use_tracers = .false. ; if (present(tracers)) use_tracers = tracers
+  if (use_tracers) then
+    call restart_init(fx%PF, c%tr_restart)
+    call tracer_registry_init(fx%PF, c%tr_Reg)
+    nullify(c%tfc)
+    call call_tracer_register(fx%G, fx%GV, fx%US, fx%PF, c%tfc, c%tr_Reg, c%tr_restart)
+  else
+    allocate(c%tfc)
+  endif
+  if (present(oda_dT) .and. present(oda_dS)) then
+    ! The increments are on a grid of the same layers as the model, so that they are not changed by the remapping.
+    call restart_init(fx%PF, c%oda_restart)
+    allocate(data_h(isd:ied,jsd:jed,nz), source=dz_m * fx%GV%m_to_H)
+    allocate(inc(isd:ied,jsd:jed,nz))
+    call initialize_oda_incupd_fixed(fx%G, fx%GV, fx%US, c%oda, c%oda_restart)
+    call initialize_oda_incupd(fx%G, fx%GV, fx%US, fx%PF, c%oda, data_h, nz, c%oda_restart)
+    do k=1,nz ; inc(:,:,k) = oda_dT(k) * fx%US%degC_to_C ; enddo
+    call set_up_oda_incupd_field(inc, fx%G, fx%GV, c%oda)
+    do k=1,nz ; inc(:,:,k) = oda_dS(k) * fx%US%ppt_to_S ; enddo
+    call set_up_oda_incupd_field(inc, fx%G, fx%GV, c%oda)
+    deallocate(data_h, inc)
+  endif
+  allocate(c%stoch) ; c%stoch%do_sppt = .false. ; c%stoch%pert_epbl = .false.
   nullify(c%CS)
   call register_diabatic_restarts(fx%G, fx%GV, fx%US, fx%PF, c%int_tide, c%restart, c%CS)
   call diabatic_driver_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, use_ALE, fx%diag, c%ADp, c%CDp, c%CS, c%tfc, &
@@ -258,13 +322,24 @@ subroutine finish(fx, c)
 
   call diabatic_driver_end(c%CS)
   deallocate(c%CS)
+  if (associated(c%tr_Reg)) then
+    call tracer_flow_control_end(c%tfc)
+    call tracer_registry_end(c%tr_Reg)
+    call restart_end(c%tr_restart)
+  else
+    deallocate(c%tfc)
+  endif
+  if (associated(c%oda)) then
+    call oda_incupd_end(c%oda)
+    call restart_end(c%oda_restart)
+  endif
   if (associated(c%ALE_sponge)) then ; call ALE_sponge_end(c%ALE_sponge) ; endif
   if (associated(c%sponge)) then ; call sponge_end(c%sponge) ; endif
   call deallocate_forcing_type(c%fluxes)
   deallocate(c%visc%ustar_BBL, c%visc%BBL_meanKE_loss, c%visc%BBL_meanKE_loss_sqrtCd, c%visc%Kv_slow, &
              c%visc%Kv_shear, c%visc%Kd_shear, c%visc%MLD, c%visc%h_ML, c%visc%sfc_buoy_flx)
   deallocate(c%tv%frazil, c%tv%salt_deficit, c%tv%TempxPmE, c%tv%internal_heat)
-  deallocate(c%h, c%u, c%v, c%T, c%S, c%BLD, c%tfc, c%stoch)
+  deallocate(c%h, c%u, c%v, c%T, c%S, c%BLD, c%stoch)
   if (allocated(c%sp_rate)) deallocate(c%sp_rate, c%sp_T)
   if (allocated(c%sp_h)) deallocate(c%sp_h)
   if (allocated(c%sp_eta)) deallocate(c%sp_eta)
@@ -272,6 +347,32 @@ subroutine finish(fx, c)
   if (c%save_nkml >= 0) then ; fx%GV%nkml = c%save_nkml ; fx%GV%nk_rho_varies = c%save_nkmb ; endif
   call test_fixture_end(fx)
 end subroutine finish
+
+!> Initialize the passive tracers that begin registered, from the state of the test, as the model does after it
+!! sets its initial state.  The pseudo-salt tracer starts with the salinity.
+subroutine init_tracers(fx, c)
+  type(test_fixture_type), target, intent(inout) :: fx !< The model setup
+  type(dia_case),          target, intent(inout) :: c  !< The state and structures of the test
+
+  call tracer_flow_control_init(.false., fx%Time, fx%G, fx%GV, fx%US, c%h, fx%PF, fx%diag, c%OBC, c%tfc, &
+                                c%sponge, c%ALE_sponge, c%tv)
+end subroutine init_tracers
+
+!> The concentration of the pseudo-salt tracer in a column, in the units of the tracer [ppt]
+function pseudo_salt(fx, c, i, j) result(ps)
+  type(test_fixture_type), intent(in) :: fx !< The model setup
+  type(dia_case),          intent(in) :: c  !< The state and structures of the test
+  integer,                 intent(in) :: i  !< The i-index of the column
+  integer,                 intent(in) :: j  !< The j-index of the column
+  real :: ps(fx%GV%ke) !< The pseudo-salt of the layers [ppt]
+  type(tracer_type), pointer :: tr => NULL() ! The registered tracer
+  character(len=32) :: tr_name ! The name of the tracer, padded to the length used by the registry
+  integer :: n ! The index of the tracer in the registry
+
+  tr_name = "pseudo_salt"
+  call tracer_name_lookup(c%tr_Reg, n, tr, tr_name)
+  ps(:) = tr%t(i,j,:)
+end function pseudo_salt
 
 !> Apply one time step of the diabatic driver
 subroutine step(fx, c)
@@ -470,9 +571,15 @@ subroutine test_init_overrides(error)
   call check(error, c%CS%MLD_param_ePBL, .true., more="the brine plume can use the ePBL depth")
   call finish(fx, c)
 
-  ! Without the ALE algorithm, the layered-mode diagnostics and the entrainment module are set up.
+  ! Without the ALE algorithm the driver is set up for the layered mode, whose time steps are tested in
+  ! MOM_diabatic_layered_tests: the choice is recorded, the diffusive entrainment module that the layered mode uses
+  ! is initialized with its default parameters, and there is no bulk mixed layer, as the grid has no mixed layers.
   call begin(fx, c, "dia_init_layered", [character(len=60) ::], ALE=.false.)
   call check(error, c%CS%useALEalgorithm, .false., more="the ALE algorithm can be turned off")
+  call check(error, c%CS%entrain_diffusive%initialized, .true., more="the entrainment module is initialized")
+  call check(error, c%CS%entrain_diffusive%max_ent_it, 5, more="default MAX_ENT_IT of the entrainment module")
+  call check(error, c%CS%entrain_diffusive%bulkmixedlayer, .false., more="the entrainment has no bulk mixed layer")
+  call check(error, c%CS%use_bulkmixedlayer, .false., more="no bulk mixed layer without mixed layers")
   call finish(fx, c)
 
   ! The adiabatic driver sets up just the diagnostics and the tracers, and the adiabatic routine changes
@@ -519,8 +626,10 @@ subroutine test_zero(error)
 end subroutine test_zero
 
 !> A heat flux through the surface of 100 W m-2 warms the top layer by the flux times the time step over the
-!! heat capacity of the layer, and does not change the layers below it with no diffusivity.  All columns
-!! (including the halo columns that the driver does not work on) have the same state, and no mass or salt is added.
+!! heat capacity of the layer, and does not change the layers below it with no diffusivity.  All of the columns of the
+!! computational domain, which are those that the driver works on, have the same state, and no mass or salt is added.
+!! The changes of the heat, salt and depth of the column are compared with a tolerance of the round-off of their
+!! sums over the column.
 subroutine test_heat_flux(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -543,15 +652,13 @@ subroutine test_heat_flux(error)
     call check_real(error, (c%T(is,js,k) - T0(is,js,k)) * fx%US%C_to_degC, 0.0, thr=1.0e-13, &
                     more="layers below the top are unchanged without diffusivity [degC]")
   enddo
-  call check_real(error, col_heat(fx, c, is, js) - heat0, 100.0 * dt_s, thr=1.0e-9 * 100.0 * dt_s, &
+  call check_real(error, col_heat(fx, c, is, js) - heat0, 100.0 * dt_s, thr=1.0e-12 * abs(heat0), &
                   more="the heat of the column changes by the flux times the time step [J m-2]")
   call check_real(error, col_salt(fx, c, is, js), salt0, thr=1.0e-12 * salt0, more="the salt is unchanged [ppt m]")
   call check_real(error, col_depth(fx, c, is, js), 5.0*dz_m, thr=1.0e-12*5.0*dz_m, more="the depth is unchanged [m]")
-  do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
-    if ((i >= fx%G%isc) .and. (i <= fx%G%iec) .and. (j >= fx%G%jsc) .and. (j <= fx%G%jec)) then
-      call check_real_array(error, c%T(i,j,:) * fx%US%C_to_degC, c%T(is,js,:) * fx%US%C_to_degC, thr=1.0e-13, &
-                            more="a horizontally uniform state stays uniform [degC]")
-    endif
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    call check_real_array(error, c%T(i,j,:) * fx%US%C_to_degC, c%T(is,js,:) * fx%US%C_to_degC, thr=1.0e-13, &
+                          more="a horizontally uniform state stays uniform [degC]")
   enddo ; enddo
   call finish(fx, c)
 end subroutine test_heat_flux
@@ -559,7 +666,9 @@ end subroutine test_heat_flux
 !> Precipitation of 0.1 kg m-2 s-1 and a salt flux of 1e-4 kg m-2 s-1 into the top layer, with no heat content in
 !! the precipitation.  Rain thickens the top layer by P dt / rho0 and the salt is conserved by dilution, so the
 !! salt content of the column is only changed by the salt flux, 1e-3 ppt m of salt per kg m-2 s-1 [(ppt m) / 1].
-!! With no heat content in the water, the heat of the column is unchanged.
+!! With no heat content given for the precipitation, the rain arrives at the temperature of the top layer, so the
+!! temperature of that layer is unchanged and the heat of the column rises by the heat of the rain at that temperature.
+!! The changes of the depth and the salt of the column are compared with a tolerance of the round-off of their sums.
 subroutine test_water_salt(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -574,7 +683,7 @@ subroutine test_water_salt(error)
   c%fluxes%lprec(:,:) = flux * fx%US%kg_m3_to_R * fx%US%m_to_Z * fx%US%T_to_s
   heat0 = col_heat(fx, c, is, js) ; salt0 = col_salt(fx, c, is, js) ; depth0 = col_depth(fx, c, is, js)
   call step(fx, c)
-  call check_real(error, col_depth(fx, c, is, js) - depth0, flux * dt_s / rho0_mks(fx), thr=1.0e-13, &
+  call check_real(error, col_depth(fx, c, is, js) - depth0, flux * dt_s / rho0_mks(fx), thr=1.0e-12 * depth0, &
                   more="rain thickens the column by P dt / rho0 [m]")
   call check_real(error, col_salt(fx, c, is, js), salt0, thr=1.0e-12 * salt0, &
                   more="rain does not change the salt of the column [ppt m]")
@@ -592,8 +701,8 @@ subroutine test_water_salt(error)
   c%fluxes%salt_flux(:,:) = 1.0e-4 * fx%US%kg_m3_to_R * fx%US%m_to_Z * fx%US%T_to_s
   salt0 = col_salt(fx, c, is, js) ; depth0 = col_depth(fx, c, is, js)
   call step(fx, c)
-  call check_real(error, col_salt(fx, c, is, js) - salt0, 1.0e-4 * dt_s / rho0_mks(fx) * 1000.0, thr=1.0e-12, &
-                  more="a salt flux of F adds F dt / rho0 times 1000 ppt m of salt to the column")
+  call check_real(error, col_salt(fx, c, is, js) - salt0, 1.0e-4 * dt_s / rho0_mks(fx) * 1000.0, &
+                  thr=1.0e-12 * salt0, more="a salt flux of F adds F dt / rho0 times 1000 ppt m of salt to the column")
   call check_real(error, col_depth(fx, c, is, js), depth0, thr=1.0e-12 * depth0, &
                   more="a salt flux does not change the depth [m]")
   call finish(fx, c)
@@ -652,8 +761,8 @@ subroutine test_geothermal(error)
     call check_real(error, (c%T(is,js,k) - T0(is,js,k)) * fx%US%C_to_degC, 0.0, thr=1.0e-13, &
                     more="the layers above the bottom are not heated by geothermal heating [degC]")
   enddo
-  call check_real(error, col_heat(fx, c, is, js) - heat0, 0.1 * dt_s, thr=1.0e-9 * 0.1 * dt_s, &
-                  more="the column gains the geothermal flux times the time step [J m-2]")
+  call check_real(error, col_heat(fx, c, is, js) - heat0, 0.1 * dt_s, thr=1.0e-12 * abs(heat0), &
+                  more="the column gains the geothermal flux times the time step, to the round-off of its heat [J m-2]")
   call finish(fx, c)
 end subroutine test_geothermal
 
@@ -661,11 +770,18 @@ end subroutine test_geothermal
 !! needs recorded as frazil.  With all of the water at -3 degC, each layer is brought to freezing and the frazil heat is
 !! the heat capacity of the column times the 1.11 degC temperature change.  With only the bottom layer too cold, the
 !! warm water above it is cooled by the heat that is needed (the heat of the column is conserved) and no frazil is left.
+!! In that case the freezing point falls with pressure (PRESSURE_DEPENDENT_FRAZIL with DTFREEZE_DP = -7.5e-8 degC Pa-1),
+!! and the pressure at the middle of the bottom layer is the surface pressure of 5e5 Pa plus rho0 g times its depth of
+!! 450 m, so the freezing point of the bottom layer is lower by about 0.38 degC.
 subroutine test_frazil(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(dia_case), target :: c ! The state and structures of the test
   real :: Tf, heat0 ! The freezing point [degC] and the initial heat of the column [J m-2]
+  real :: Tf_p, p_mid ! The freezing point [degC] and the pressure [Pa] at the middle of the bottom layer
+  real :: g_mks ! The gravitational acceleration [m s-2]
+  real, parameter :: dTf_dp = -7.5e-8 ! The derivative of the freezing point with pressure [degC Pa-1]
+  real, parameter :: p_surf = 5.0e5   ! The surface pressure [Pa]
   integer :: k, is, js
 
   call begin(fx, c, "dia_frazil", [character(len=60) ::])
@@ -682,16 +798,21 @@ subroutine test_frazil(error)
                   more="the frazil is the heat that warms the column to freezing [J m-2]")
   call finish(fx, c)
 
-  ! With a surface pressure for the freezing point, which does not depend on pressure with this equation of state
-  call begin(fx, c, "dia_frazil_bottom", [character(len=60) ::])
-  allocate(c%fluxes%p_surf_full(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=5.0e5 * fx%US%kg_m3_to_R * &
+  ! With a surface pressure and a freezing point that depends on pressure
+  call begin(fx, c, "dia_frazil_bottom", [character(len=60) :: 'DTFREEZE_DP = -7.5e-8', &
+                                          'PRESSURE_DEPENDENT_FRAZIL = True'])
+  allocate(c%fluxes%p_surf_full(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=p_surf * fx%US%kg_m3_to_R * &
            fx%US%m_s_to_L_T**2)
+  g_mks = fx%GV%g_Earth * fx%US%L_T_to_m_s**2 * fx%US%m_to_Z
+  p_mid = p_surf + rho0_mks(fx) * g_mks * (4.5 * dz_m)
+  Tf_p = Tf_slope * S_ref + dTf_dp * p_mid
+  call check(error, Tf_p < Tf - 0.3, .true., more="the pressure lowers the freezing point of the bottom layer")
   c%T(:,:,5) = -3.0 * fx%US%degC_to_C
   heat0 = col_heat(fx, c, is, js)
   call step(fx, c)
-  call check_real(error, c%T(is,js,5) * fx%US%C_to_degC, Tf, thr=1.0e-12, &
-      more="the cold bottom layer is warmed to freezing [degC]")
-  call check_real(error, c%T(is,js,4) * fx%US%C_to_degC, (T_top - 3.0*dT_dk) - (Tf + 3.0), thr=1.0e-12, &
+  call check_real(error, c%T(is,js,5) * fx%US%C_to_degC, Tf_p, thr=1.0e-12, &
+      more="the cold bottom layer is warmed to its freezing point at the pressure of its middle [degC]")
+  call check_real(error, c%T(is,js,4) * fx%US%C_to_degC, (T_top - 3.0*dT_dk) - (Tf_p + 3.0), thr=1.0e-12, &
                   more="the layer above is cooled by the heat that warms the bottom layer [degC]")
   call check_real(error, col_heat(fx, c, is, js), heat0, thr=1.0e-10 * abs(heat0), &
                   more="heat is conserved when the frazil heat is taken from the warm water above [J m-2]")
@@ -740,9 +861,10 @@ subroutine test_epbl(error)
   call finish(fx0, c0)
 end subroutine test_epbl
 
-!> Convective mixing: with the top two layers statically unstable (the colder, denser water on top), the
-!! CVMix convection scheme adds a diffusivity of 1 m2 s-1 at the unstable interface, and the temperature of
-!! each column is the implicit solution with that diffusivity, which also conserves heat.
+!> Convective mixing: with the temperatures of the top three layers set to 10, 14 and 16 degC, the colder, denser water
+!! of each of the top two layers is above warmer water, so the two upper interfaces are statically unstable.  The
+!! CVMix convection scheme adds a diffusivity of 1 m2 s-1 at both of these interfaces, and the temperature of each
+!! column is the implicit solution with those diffusivities, which also conserves heat.
 subroutine test_convection(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -760,7 +882,7 @@ subroutine test_convection(error)
   heat0 = col_heat(fx, c, is, js)
   call step(fx, c)
   call check_real_array(error, c%T(is,js,:) * fx%US%C_to_degC, implicit_diffusion(h_m, Kd, dt_s, T0), thr=1.0e-9, &
-                        more="convection adds a diffusivity of KD_CONV at the unstable interface [degC]")
+                        more="convection adds a diffusivity of KD_CONV at the unstable interfaces [degC]")
   call check_real(error, col_heat(fx, c, is, js), heat0, thr=1.0e-10 * abs(heat0), &
                   more="convective mixing conserves heat [J m-2]")
   call finish(fx, c)
@@ -843,9 +965,9 @@ subroutine run_scenario(name, params, res, sppt_wt, epbl, lamult)
   logical :: use_ePBL
 
   use_ePBL = .true. ; if (present(epbl)) use_ePBL = epbl
-  call begin(fx, c, name, [character(len=60) :: 'KD = 1.0e-5', 'KD_MIN = 1.0e-5', &
+  call begin(fx, c, name, ([character(len=60) :: 'KD = 1.0e-5', 'KD_MIN = 1.0e-5', &
                            'DO_GEOTHERMAL = True', 'GEOTHERMAL_SCALE = 0.05', 'PEN_SW_NBANDS = 1', &
-                           'ENERGETICS_SFC_PBL = '//merge('True ', 'False', use_ePBL), params], lamult=lamult)
+                           'ENERGETICS_SFC_PBL = '//merge('True ', 'False', use_ePBL), params]), lamult=lamult)
   is = fx%G%isc ; js = fx%G%jsc
   call set_scenario(fx, c)
   if (present(sppt_wt)) then
@@ -905,12 +1027,64 @@ subroutine test_debug(error)
   call check_real_array(error, dbg%S, std%S, thr=0.0, more="legacy debugging does not change the salinity")
 end subroutine test_debug
 
+!> Run one step of a column with ePBL (unless epbl is false), driven by a wind with a friction velocity of 0.05 m s-1
+!! and no surface buoyancy flux, and with the shear-driven mixing of Large et al. (1994) of a flow with shear at two
+!! interfaces.  The stratification is weak, 0.2 degC per layer, and the zonal velocity is 0.5, 0, 0, -0.3 and
+!! -0.3 m s-1 in the five layers, so that the gradient Richardson number is below the critical value of 0.7 at the
+!! second and fourth interfaces, which get a shear-driven diffusivity and viscosity, and is infinite at the others.
+subroutine run_shear_epbl(name, params, res, epbl)
+  character(len=*), intent(in)  :: name      !< The name of the test
+  character(len=*), intent(in)  :: params(:) !< Parameters in addition to those of the column
+  type(shear_epbl_result), intent(out) :: res !< The results
+  logical, optional, intent(in) :: epbl      !< If false, ePBL is not used, which is true by default
+  type(test_fixture_type), target :: fx ! The model setup
+  type(dia_case), target :: c ! The state and structures of the test
+  real :: u_prof(5) ! The zonal velocity of the layers [m s-1]
+  integer :: k, is, js
+  logical :: use_ePBL
+
+  use_ePBL = .true. ; if (present(epbl)) use_ePBL = epbl
+  call begin(fx, c, name, ([character(len=60) :: 'KD = 1.0e-5', 'KD_MIN = 1.0e-5', 'USE_LMD94 = True', &
+                           'ENERGETICS_SFC_PBL = '//merge('True ', 'False', use_ePBL), params]))
+  is = fx%G%isc ; js = fx%G%jsc
+  u_prof(:) = [0.5, 0.0, 0.0, -0.3, -0.3]
+  do k=1,5
+    c%T(:,:,k) = (T_top - 0.2 * real(k-1)) * fx%US%degC_to_C
+    c%u(:,:,k) = u_prof(k) * fx%US%m_s_to_L_T
+  enddo
+  c%fluxes%ustar(:,:) = 0.05 * (fx%US%m_to_Z * fx%US%T_to_s)
+  c%fluxes%ustar_gustless(:,:) = c%fluxes%ustar(:,:)
+  c%fluxes%tau_mag(:,:) = rho0_mks(fx) * 0.05**2 * (fx%US%kg_m3_to_R * fx%US%m_to_Z**2 * fx%US%T_to_s**2)
+  res%T0(:) = c%T(is,js,:) * fx%US%C_to_degC
+  call step(fx, c)
+  res%T(:) = c%T(is,js,:) * fx%US%C_to_degC
+  res%Kv(:) = c%visc%Kv_shear(is,js,:) * fx%GV%HZ_T_to_m2_s
+  res%Kd_shear(:) = c%visc%Kd_shear(is,js,:) * fx%GV%HZ_T_to_m2_s
+  call finish(fx, c)
+end subroutine run_shear_epbl
+
 !> The ePBL viscosity is the Prandtl number times the ePBL diffusivity, which does not depend on the Prandtl number,
 !! so doubling PRANDTL_EPBL doubles the viscosity and does not change the state.  Without any shear-driven diffusivity
 !! or viscosity, adding the ePBL diffusivity and taking the larger of the two (EPBL_IS_ADDITIVE = False) agree.
+!!
+!! With the shear-driven mixing of run_shear_epbl, which gives the diffusivity Kd_s and viscosity Kv_s, ePBL with its
+!! diffusivity Kd_e and a Prandtl number Pr either adds to them (EPBL_IS_ADDITIVE = True), with a diffusivity of
+!! Kd_s + Kd_e and a viscosity of Kv_s + Pr Kd_e, or takes the larger of the two, max(Kd_s, Kd_e) and
+!! max(Kv_s, Pr Kd_e).  Kd_s and Kv_s are those of a step without ePBL, and Kd_e is the difference of the viscosities
+!! with Prandtl numbers of 2 and 1.  The temperature of each mode is the implicit diffusion solution with its
+!! diffusivity plus the background diffusivity, in both the standard and the legacy driver.
 subroutine test_epbl_modes(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(scenario_result) :: add1, add2, larger ! The results with Prandtl numbers of 1 and 2, and the larger-of mode
+  type(shear_epbl_result) :: ref, pr1, sum2, max2 ! The results of the shear-driven mixing alone and with ePBL with
+                          ! a Prandtl number of 1, and of 2 in the additive and the larger-of modes
+  real :: Kd_e(6) ! The ePBL diffusivity [m2 s-1]
+  real :: Kd_bg(6) ! The background diffusivity [m2 s-1]
+  real :: h_m(5) ! The thicknesses [m]
+  real :: tol_K ! The tolerance of the comparisons of the viscosities [m2 s-1]
+  integer :: n ! 1 for the standard driver and 2 for the legacy driver
+  character(len=60) :: leg ! The parameter that selects the driver
+  character(len=40) :: drv ! The name of the driver for the messages
 
   call run_scenario("dia_epbl_pr1", [character(len=60) :: 'PRANDTL_EPBL = 1.0'], add1)
   call run_scenario("dia_epbl_pr2", [character(len=60) :: 'PRANDTL_EPBL = 2.0'], add2)
@@ -930,6 +1104,46 @@ subroutine test_epbl_modes(error)
                         more="the legacy modes give the same viscosity without shear [m2 s-1]")
   call check_real_array(error, larger%T, add2%T, thr=1.0e-12, &
                         more="the legacy modes give the same temperature without shear [degC]")
+
+  ! The two modes with shear-driven mixing
+  h_m(:) = dz_m ; Kd_bg(:) = 1.0e-5
+  do n=1,2
+    leg = 'USE_LEGACY_DIABATIC_DRIVER = '//merge('False', 'True ', n == 1)
+    drv = merge("the standard driver", "the legacy driver  ", n == 1)
+    call run_shear_epbl("dia_epbl_sh_ref"//char(48+n), [character(len=60) :: leg], ref, epbl=.false.)
+    call run_shear_epbl("dia_epbl_sh_pr1"//char(48+n), [character(len=60) :: 'PRANDTL_EPBL = 1.0', leg], pr1)
+    call run_shear_epbl("dia_epbl_sh_sum"//char(48+n), [character(len=60) :: 'PRANDTL_EPBL = 2.0', leg], sum2)
+    call run_shear_epbl("dia_epbl_sh_max"//char(48+n), [character(len=60) :: 'PRANDTL_EPBL = 2.0', &
+                        'EPBL_IS_ADDITIVE = False', leg], max2)
+    Kd_e(:) = sum2%Kv(:) - pr1%Kv(:)
+    tol_K = 1.0e-12 * maxval(sum2%Kv)
+    ! The setup has an interface (2) where the shear-driven and the ePBL diffusivities are both positive, so that the
+    ! modes differ, and ePBL is the larger, and another (4) where only the shear-driven mixing is positive.
+    call check(error, (ref%Kd_shear(2) > 0.0) .and. (ref%Kd_shear(4) > 0.0) .and. (ref%Kd_shear(3) == 0.0), .true., &
+               more="the shear-driven diffusivity is positive at the sheared interfaces 2 and 4 only, in "//trim(drv))
+    call check(error, (Kd_e(2) > ref%Kd_shear(2)) .and. (Kd_e(4) < ref%Kd_shear(4)), .true., &
+               more="the ePBL diffusivity is the larger at interface 2 and the smaller at 4, in "//trim(drv))
+    call check(error, (2.0 * Kd_e(2) > ref%Kv(2)) .and. (ref%Kv(2) > 0.0) .and. (ref%Kv(4) > 2.0 * Kd_e(4)), .true., &
+               more="the ePBL viscosity is the larger at interface 2 and the smaller at 4, in "//trim(drv))
+    call check_real_array(error, sum2%Kd_shear, ref%Kd_shear, thr=0.0, &
+                          more="ePBL does not change the shear-driven diffusivity, in "//trim(drv))
+    call check_real_array(error, max2%Kd_shear, ref%Kd_shear, thr=0.0, &
+                          more="ePBL in the larger-of mode does not change the shear diffusivity, in "//trim(drv))
+    call check_real_array(error, ref%T, implicit_diffusion(h_m, Kd_bg + ref%Kd_shear, dt_s, ref%T0), thr=1.0e-10, &
+                          more="without ePBL the diffusivity is that of the shear and the background [degC], in "// &
+                          trim(drv))
+    call check_real_array(error, pr1%Kv(2:5), ref%Kv(2:5) + Kd_e(2:5), thr=tol_K, &
+                          more="the additive viscosity is Kv_shear + Pr Kd_ePBL with Pr = 1 [m2 s-1], in "//trim(drv))
+    call check_real_array(error, sum2%Kv(2:5), ref%Kv(2:5) + 2.0 * Kd_e(2:5), thr=tol_K, &
+                          more="the additive viscosity is Kv_shear + Pr Kd_ePBL with Pr = 2 [m2 s-1], in "//trim(drv))
+    call check_real_array(error, max2%Kv(2:5), max(ref%Kv(2:5), 2.0 * Kd_e(2:5)), thr=tol_K, &
+                          more="the larger-of viscosity is max(Kv_shear, Pr Kd_ePBL) [m2 s-1], in "//trim(drv))
+    call check_real_array(error, sum2%T, implicit_diffusion(h_m, (Kd_bg + ref%Kd_shear) + Kd_e, dt_s, sum2%T0), &
+                          thr=1.0e-10, more="the additive diffusivity is Kd_shear + Kd_ePBL [degC], in "//trim(drv))
+    call check_real_array(error, max2%T, implicit_diffusion(h_m, Kd_bg + max(ref%Kd_shear, Kd_e), dt_s, max2%T0), &
+                          thr=1.0e-10, more="the larger-of diffusivity is max(Kd_shear, Kd_ePBL) [degC], in "// &
+                          trim(drv))
+  enddo
 end subroutine test_epbl_modes
 
 !> The stochastic perturbation of the diabatic tendencies: the changes of the thickness, temperature and salinity
@@ -1060,9 +1274,14 @@ subroutine test_diagnostics_case(error, legacy)
 
   ! The same step without the diagnostics, from the same state.  ePBL starts its iteration for the boundary layer depth
   ! from the depth of the previous step, and the brine plume uses the mixed layer depth of the previous step, so
-  ! those are reset.
+  ! those are reset.  ePBL is not set up for the legacy driver, which uses KPP, so its depth is only reset for the
+  ! standard driver.  Assigning to the unallocated array is invalid: its descriptor has a null address but bounds
+  ! that are left over from the stack when the control structure is allocated, so the assignment did nothing, wrote
+  ! through a null pointer, or hung on the x86 CI runners, depending on those bytes.
   call disable_diagnostics(c%CS)
-  c%CS%ePBL%ML_depth(:,:) = 0.0 ; MLD_param(:,:) = 0.0 ; hML_param(:,:) = 0.0
+  call check(error, allocated(c%CS%ePBL%ML_depth), .not.legacy, more="ePBL is set up for the standard driver only")
+  if (.not.legacy) then ; c%CS%ePBL%ML_depth(:,:) = 0.0 ; endif
+  MLD_param(:,:) = 0.0 ; hML_param(:,:) = 0.0
   call set_diag_scenario(fx, c)
   call step(fx, c)
   call check_real(error, maxval(abs(c%T(is:fx%G%iec,js:fx%G%jec,:) - T1(is:fx%G%iec,js:fx%G%jec,:))), 0.0, thr=0.0, &
@@ -1091,6 +1310,96 @@ subroutine test_diagnostics_legacy(error)
 
   call test_diagnostics_case(error, .true.)
 end subroutine test_diagnostics_legacy
+
+!> The means of the posts of a diagnostic in the file of checksums that DIAG_AS_CHKSUM writes, in the order of the posts
+function posted_means(lines, n, key) result(means)
+  character(len=200), intent(in) :: lines(:) !< The lines of the file
+  integer,            intent(in) :: n        !< The number of lines
+  character(len=*),   intent(in) :: key      !< The module and name of the diagnostic, followed by a space
+  real, allocatable :: means(:) !< The means of the posts [a]
+  real :: val ! A mean from the file [a]
+  integer :: m, ip, ios
+
+  allocate(means(0))
+  do m=1,n
+    if (index(lines(m), key) == 0) cycle
+    ip = index(lines(m), "mean=")
+    if (ip == 0) cycle
+    read(lines(m)(ip+5:), *, iostat=ios) val
+    if (ios == 0) means = [means, val]
+  enddo
+end function posted_means
+
+!> The diffusivity diagnostics of the standard and the legacy driver, which the program that runs this test writes as
+!! checksums with their means (DIAG_AS_CHKSUM).  Without double diffusion or KPP, the diffusivities of heat (Kd_heat)
+!! and salt (Kd_salt) are the diffusivity at the interfaces (Kd_interface), the background diffusivity of
+!! 1e-5 m2 s-1 here, both with and without ePBL, which adds its diffusivity to all three.
+!!
+!! The legacy driver only sets Kd_heat and Kd_salt from the diffusivity at the interfaces when KPP is used: without KPP
+!! it writes zero, and with ePBL it adds the diffusivity at the interior interfaces only, leaving out the surface and
+!! bottom interfaces.  The checks of the legacy driver are expected to fail until that is fixed (#221).
+subroutine test_kd_diagnostics(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(dia_case), target :: c ! The state and structures of the test
+  real, allocatable :: heat(:), salt(:), interf(:) ! The means of the posts of Kd_heat, Kd_salt and Kd_interface
+                                                   ! [m2 s-1]
+  character(len=200), allocatable :: lines(:) ! The lines of the file of checksums
+  character(len=40) :: label(4) ! The names of the runs for the messages
+  integer :: m, n, u, ios
+
+  label(:) = [character(len=40) :: "the standard driver", "the legacy driver", "the standard driver with ePBL", &
+                                   "the legacy driver with ePBL"]
+  do m=1,4
+    call begin(fx, c, "dia_kd_chksum"//char(48+m), [character(len=60) :: 'KD = 1.0e-5', 'KD_MIN = 1.0e-5', &
+               'USE_LEGACY_DIABATIC_DRIVER = '//merge('False', 'True ', mod(m,2) == 1), &
+               'ENERGETICS_SFC_PBL = '//merge('False', 'True ', m <= 2)])
+    call check(error, (c%CS%id_Kd_heat > 0) .and. (c%CS%id_Kd_salt > 0) .and. (c%CS%id_Kd_int > 0), .true., &
+               more="Kd_heat, Kd_salt and Kd_interface are requested")
+    c%fluxes%ustar(:,:) = 0.05 * (fx%US%m_to_Z * fx%US%T_to_s)
+    c%fluxes%ustar_gustless(:,:) = c%fluxes%ustar(:,:)
+    c%fluxes%tau_mag(:,:) = rho0_mks(fx) * 0.05**2 * (fx%US%kg_m3_to_R * fx%US%m_to_Z**2 * fx%US%T_to_s**2)
+    ! Every diagnostic is written as a checksum, including the horizontal averages, which use the thicknesses.
+    call diag_set_state_ptrs(c%h, c%tv, fx%diag)
+    call step(fx, c)
+    fx%diag%h => null() ; fx%diag%T => null() ; fx%diag%S => null() ; fx%diag%tv => null()
+    fx%diag%eqn_of_state => null()
+    ! The file is closed, as at the end of the diagnostics, so that it can be read.
+    if (m == 4) then ; close(fx%diag%chksum_iounit) ; fx%diag%chksum_iounit = -3 ; endif
+    call finish(fx, c)
+  enddo
+
+  allocate(lines(2000)) ; n = 0
+  open(newunit=u, file="chksum_diag", status='old', action='read', iostat=ios)
+  call check(error, ios, 0, more="the file of checksums can be opened")
+  if (ios == 0) then
+    do
+      if (n == size(lines)) exit
+      read(u, '(a)', iostat=ios) lines(n+1)
+      if (ios /= 0) exit
+      n = n + 1
+    enddo
+    close(u)
+  endif
+  heat = posted_means(lines, n, "ocean_model-Kd_heat ")
+  salt = posted_means(lines, n, "ocean_model-Kd_salt ")
+  interf = posted_means(lines, n, "ocean_model-Kd_interface ")
+  call check(error, (size(heat) == 4) .and. (size(salt) == 4) .and. (size(interf) == 4), .true., &
+             more="each diagnostic is written once for each run")
+  if ((size(heat) /= 4) .or. (size(salt) /= 4) .or. (size(interf) /= 4)) return
+  call check(error, minval(interf) > 0.0, .true., more="the diffusivity at the interfaces is positive")
+  call check_real(error, interf(2), interf(1), thr=1.0e-12 * interf(1), &
+                  more="the drivers give the same diffusivity at the interfaces without ePBL [m2 s-1]")
+  call check(error, interf(3) > interf(1), .true., more="ePBL adds to the diffusivity at the interfaces")
+  do m=1,4
+    call check_real(error, heat(m), interf(m), thr=1.0e-12 * interf(m), &
+                    more="Kd_heat is the diffusivity at the interfaces, in "//trim(label(m))// &
+                    merge(" (#221)", "       ", mod(m,2) == 0))
+    call check_real(error, salt(m), interf(m), thr=1.0e-12 * interf(m), &
+                    more="Kd_salt is the diffusivity at the interfaces, in "//trim(label(m))// &
+                    merge(" (#221)", "       ", mod(m,2) == 0))
+  enddo
+end subroutine test_kd_diagnostics
 
 !> KPP in the legacy driver gives the same result as in the standard driver, to roundoff, in the debugging mode (which
 !! gives bitwise identical results), and with a Langmuir enhancement factor of 1.
@@ -1192,13 +1501,57 @@ subroutine test_double_diffusion(error)
   call finish(fx, c)
 end subroutine test_double_diffusion
 
+!> Run one step of a column with the pseudo-salt passive tracer, which starts as the salinity, and the mixing of the
+!! passive tracers near the bottom (MIX_BOUNDARY_TRACER_ALE), with no forcing.  The salinity of layer k is
+!! 35 + 0.1 (k-1)^2 ppt, which is stable and has a curvature, so that diffusion changes every layer.
+subroutine run_tracer_column(name, params, ps, S, S0)
+  character(len=*), intent(in)  :: name      !< The name of the test
+  character(len=*), intent(in)  :: params(:) !< Parameters in addition to those of the column
+  real,             intent(out) :: ps(5)     !< The pseudo-salt after the step [ppt]
+  real,             intent(out) :: S(5)      !< The salinity after the step [ppt]
+  real,             intent(out) :: S0(5)     !< The initial salinity and pseudo-salt [ppt]
+  type(test_fixture_type), target :: fx ! The model setup
+  type(dia_case), target :: c ! The state and structures of the test
+  integer :: k, is, js
+
+  call begin(fx, c, name, ([character(len=60) :: 'USE_PSEUDO_SALT_TRACER = True', &
+                           'MIX_BOUNDARY_TRACER_ALE = True', params]), tracers=.true.)
+  is = fx%G%isc ; js = fx%G%jsc
+  do k=1,5 ; c%S(:,:,k) = (S_ref + 0.1 * real((k-1)**2)) * fx%US%ppt_to_S ; enddo
+  call init_tracers(fx, c)
+  S0(:) = pseudo_salt(fx, c, is, js)
+  call step(fx, c)
+  ps(:) = pseudo_salt(fx, c, is, js)
+  S(:) = c%S(is,js,:) * fx%US%S_to_ppt
+  call finish(fx, c)
+end subroutine run_tracer_column
+
 !> Mixing of passive tracers in massless layers (MIX_BOUNDARY_TRACER_ALE), with a bottom boundary layer diffusivity
 !! for tracers, and the test of the energy requirement of mixing (DEBUG_ENERGY_REQ), only change what
 !! is given to the tracer packages and what is written, so the temperature, salinity and thicknesses are
 !! exactly those without them.
+!!
+!! What is given to the tracer packages is tested with the pseudo-salt tracer, without any other diffusivity
+!! (KD = 0), in both the standard and the legacy driver.  With KD_BBL_TR = 50 m2 s-1 the diffusive tracer thickness
+!! of the bottom boundary layer is sqrt(KD_BBL_TR dt) = 212.1 m, and an interface whose distance from the bottom,
+!! htot, is less than that gets a tracer entrainment of at least sqrt(KD_BBL_TR dt) - htot: 112.1 m at interface 5 and
+!! 12.1 m at interface 4.  The tracer is then the implicit diffusion solution with those entrainments, and the
+!! salinity is not mixed.  With KD_MIN_TR = 1e-3 m2 s-1, every interface is mixed at least as much as by that
+!! diffusivity, while with a larger KD of 1e-3 m2 s-1 the tracer gets no extra mixing and is diffused as the
+!! salinity is.  The column integral of the tracer is conserved in each case.
 subroutine test_tracer_mixing(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(scenario_result) :: std, mix, req ! The results without and with the options
+  real :: ps(5), S(5), S0(5) ! The pseudo-salt, the salinity and their initial values [ppt]
+  real :: Kd_eq(6) ! The diffusivity equivalent to the bottom boundary layer tracer entrainment [m2 s-1]
+  real :: Kd_min(6) ! The minimum diffusivity of the tracers [m2 s-1]
+  real :: Kd_bg(6) ! The background diffusivity of the last case [m2 s-1]
+  real :: h_m(5) ! The thicknesses [m]
+  real :: ps_min(5) ! The tracer diffused with the minimum diffusivity [ppt]
+  real :: Tr_ea_BBL ! The diffusive tracer thickness of the bottom boundary layer [m]
+  integer :: n ! 1 for the standard driver and 2 for the legacy driver
+  character(len=60) :: leg ! The parameter that selects the driver
+  character(len=40) :: drv ! The name of the driver for the messages
 
   call run_scenario("dia_trmix_ref", [character(len=60) ::], std)
   call run_scenario("dia_trmix", [character(len=60) :: 'MIX_BOUNDARY_TRACER_ALE = True', 'KD_MIN_TR = 1.0e-5', &
@@ -1225,33 +1578,75 @@ subroutine test_tracer_mixing(error)
   call run_scenario("dia_req", [character(len=60) :: 'DEBUG_ENERGY_REQ = True'], req)
   call check_real_array(error, req%T, std%T, thr=0.0, more="the energy requirement test does not change T")
   call check_real_array(error, req%S, std%S, thr=0.0, more="the energy requirement test does not change S")
+
+  ! The mixing of a passive tracer
+  h_m(:) = dz_m
+  Tr_ea_BBL = sqrt(dt_s * 50.0)
+  Kd_eq(:) = 0.0
+  Kd_eq(5) = (Tr_ea_BBL - dz_m) * dz_m / dt_s ; Kd_eq(4) = (Tr_ea_BBL - 2.0*dz_m) * dz_m / dt_s
+  Kd_min(:) = 1.0e-3 ; Kd_bg(:) = 1.0e-3
+  do n=1,2
+    leg = 'USE_LEGACY_DIABATIC_DRIVER = '//merge('False', 'True ', n == 1)
+    drv = merge("the standard driver", "the legacy driver  ", n == 1)
+    call run_tracer_column("dia_trmix_ps_bbl"//char(48+n), [character(len=60) :: 'KD_MIN_TR = 0.0', &
+                           'KD_BBL_TR = 50.0', leg], ps, S, S0)
+    call check_real_array(error, ps, implicit_diffusion(h_m, Kd_eq, dt_s, S0), thr=1.0e-10, &
+                          more="the tracer is mixed across the interfaces within sqrt(KD_BBL_TR dt) of the bottom "// &
+                          "[ppt], in "//trim(drv))
+    call check_real_array(error, S, S0, thr=0.0, more="the salinity is not mixed by KD_BBL_TR [ppt], in "//trim(drv))
+    call check_real(error, sum(ps), sum(S0), thr=1.0e-13 * sum(S0), &
+                    more="the bottom boundary layer mixing conserves the tracer [ppt], in "//trim(drv))
+    call run_tracer_column("dia_trmix_ps_min"//char(48+n), [character(len=60) :: 'KD_MIN_TR = 1.0e-3', &
+                           'KD_BBL_TR = 0.0', leg], ps, S, S0)
+    ps_min(:) = implicit_diffusion(h_m, Kd_min, dt_s, S0)
+    call check(error, all(abs(ps - S0) > 1.0e-7), .true., &
+               more="KD_MIN_TR mixes the tracer across every interface, in "//trim(drv))
+    call check(error, sum((ps - sum(ps)/5.0)**2) <= sum((ps_min - sum(ps_min)/5.0)**2), .true., &
+               more="the tracer is mixed at least as much as by a diffusivity of KD_MIN_TR, in "//trim(drv))
+    call check_real_array(error, S, S0, thr=0.0, more="the salinity is not mixed by KD_MIN_TR [ppt], in "//trim(drv))
+    call check_real(error, sum(ps), sum(S0), thr=1.0e-13 * sum(S0), &
+                    more="the minimum tracer mixing conserves the tracer [ppt], in "//trim(drv))
+    call run_tracer_column("dia_trmix_ps_kd"//char(48+n), [character(len=60) :: 'KD = 1.0e-3', 'KD_MIN = 1.0e-3', &
+                           'KD_MIN_TR = 1.0e-5', 'KD_BBL_TR = 0.0', leg], ps, S, S0)
+    call check_real_array(error, ps, S, thr=1.0e-12, &
+                          more="a tracer whose diffusivity is above KD_MIN_TR is mixed as the salinity [ppt], in "// &
+                          trim(drv))
+    call check_real_array(error, S, implicit_diffusion(h_m, Kd_bg, dt_s, S0), thr=1.0e-10, &
+                          more="the salinity is diffused with KD [ppt], in "//trim(drv))
+  enddo
 end subroutine test_tracer_mixing
 
 !> A sponge that relaxes the temperature to 10 degC with a time scale of 3600 s changes the temperature of each
 !! layer of a column that has no other changes to (T + d 10) / (1 + d), with d = dt / 3600 s, and does not change
-!! the salinity, in both the standard and the legacy drivers.
+!! the salinity, in both the standard and the legacy drivers.  After the sponge the incremental update of data
+!! assimilation (ODA_INCUPD) inserts all of its increments in the step (ODA_INCUPD_NHOURS = 0), which are 0.1 k degC
+!! and -0.05 k ppt in layer k on a grid of the same layers as the model.
 subroutine test_sponge(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(dia_case), target :: c ! The state and structures of the test
   real :: T0(5), d ! The initial temperature [degC] and the damping per time step [nondim]
+  real :: dT(5), dS(5) ! The increments of the incremental update [degC] and [ppt]
   integer :: k, n, is, js
 
   d = dt_s / 3600.0
+  do k=1,5 ; dT(k) = 0.1 * real(k) ; dS(k) = -0.05 * real(k) ; enddo
   do n=1,2
-    call begin(fx, c, "dia_sponge"//char(48+n), [character(len=60) :: 'SPONGE = True', 'ODA_INCUPD = True', &
+    call begin(fx, c, "dia_sponge"//char(48+n), ([character(len=60) :: 'SPONGE = True', 'ODA_INCUPD = True', &
+               'ODA_INCUPD_NHOURS = 0.0', 'ODA_INCUPD_UV = False', 'ODA_REMAPPING_SCHEME = "PCM"', &
                'USE_LEGACY_DIABATIC_DRIVER = '//merge('True ', 'False', n == 2), &
-               'DEBUG = '//merge('True ', 'False', n == 2)], sponge=.true.)
+               'DEBUG = '//merge('True ', 'False', n == 2)]), sponge=.true., oda_dT=dT, oda_dS=dS)
     is = fx%G%isc ; js = fx%G%jsc
     call check(error, c%CS%use_sponge, .true., more="SPONGE")
     call check(error, c%CS%use_oda_incupd, .true., more="ODA_INCUPD")
     call check(error, associated(c%CS%ALE_sponge_CSp, c%ALE_sponge), .true., more="the sponge is stored")
+    call check(error, associated(c%CS%oda_incupd_CSp, c%oda), .true., more="the incremental update is stored")
     do k=1,5 ; T0(k) = c%T(is,js,k) * fx%US%C_to_degC ; enddo
     call step(fx, c)
-    call check_real_array(error, c%T(is,js,:) * fx%US%C_to_degC, (T0 + 10.0 * d) / (1.0 + d), thr=1.0e-10, &
-                          more="the sponge relaxes the temperature to its target [degC]")
-    call check_real_array(error, c%S(is,js,:) * fx%US%S_to_ppt, [(S_ref, k=1,5)], thr=1.0e-12, &
-                          more="the sponge does not change the salinity [ppt]")
+    call check_real_array(error, c%T(is,js,:) * fx%US%C_to_degC, (T0 + 10.0 * d) / (1.0 + d) + dT, thr=1.0e-10, &
+                          more="the sponge relaxes the temperature to its target and the increment is added [degC]")
+    call check_real_array(error, c%S(is,js,:) * fx%US%S_to_ppt, S_ref + dS, thr=1.0e-12, &
+                          more="the salinity changes by its increment, and not by the sponge [ppt]")
     call finish(fx, c)
   enddo
 end subroutine test_sponge

@@ -7,32 +7,53 @@
 !! The tests use the shared grid of the test fixture (a flat 4 x 3 x 5 Cartesian grid), a linear equation of
 !! state, rho = 1000 - 0.2 T + 0.8 S, and columns of five 100 m thick layers.  When the diffusivity is non-zero at
 !! a single interior interface, the implicit diffusion mixes only the two layers next to that interface, and the
-!! energy that is required has a closed form that is found here by hand: with equal layer thicknesses h and
+!! energy that is required has a closed form, which pair_energy in MOM_diapyc_energy_req_test_utils (shared with
+!! the tests of a deeper column) finds by hand: with equal layer thicknesses h and
 !! c = Kd dt / h**2, the temperatures change by -/+ f dT with f = c / (1 + 2 c), and the change in potential energy is
 !! the sum over the two layers of the mass, times the pressure at the center of the layer, times the change in
-!! specific volume.  The diffusivities are kept small enough that the limit that the code puts on Kd dt / dz is not
-!! reached.  The tests also check the limits of no mixing and no stratification.  Inputs are set in MKS
+!! specific volume.  When the diffusivity is non-zero at adjacent interfaces, or the layers differ in thickness, the
+!! energy is compared with a direct solution of the tridiagonal equations of the implicit diffusion, tridiag_energy
+!! in the same module.  The tests also check the limits of no mixing and no stratification.  Inputs are set in MKS
 !! units and converted with the unit scaling and the vertical grid of the fixture, and results are compared in MKS
 !! units, so that running the suite with dimensional rescaling tests dimensional consistency.
+!!
+!! The energy that the test driver, diapyc_energy_req_test, finds is not returned, so the test of the driver, which
+!! runs in programs of its own, reads back the diagnostics that it posts for the column at the north-east corner of
+!! the computational domain of the root PE: the top-down energy requirements, and in the run without dimensional
+!! rescaling the diffusivity (which is written in the wrong units in a rescaled run, #235).  Another program checks
+!! that posting all of the diagnostics of the module does not change the energy that is returned.  The diffusivities
+!! are kept below the limit that the code puts on Kd dt / dz, 1000 times the thickness of the column, except in the
+!! test of that limit, which runs in programs of its own as it fails in a rescaled run (#83).  In
+!! the standard rescaling that limit falls to about 30 m, which Kd dt / dz also stays below in the other tests of
+!! stratified columns (it is at most 18 m).
+!!
+!! Not tested here, or in MOM_diapyc_energy_req_deep_tests: non-Boussinesq columns, in which the masses use
+!! GV%H_to_RZ and the test profile of diffusivity uses the ratio of the vertical distance to the thickness, and a
+!! compressible equation of state (DRHO_DP /= 0), with which the layer pressures enter the specific volume
+!! derivatives.
 module MOM_diapyc_energy_req_tests
 
-use MOM_diapyc_energy_req, only : diapyc_energy_req_CS, diapyc_energy_req_init, diapyc_energy_req_calc
+use MOM_diag_mediator, only : enable_averaging, disable_averaging, diag_mediator_end
+use MOM_diapyc_energy_req, only : diapyc_energy_req_CS, diapyc_energy_req_init
 use MOM_diapyc_energy_req, only : diapyc_energy_req_test, diapyc_energy_req_end
+use MOM_diapyc_energy_req_test_utils, only : pair_energy, column_energy, tridiag_energy, read_diag_columns
+use MOM_diapyc_energy_req_test_utils, only : dz_m, dt_s
 use MOM_EOS, only : EOS_type, EOS_init
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
 use MOM_testdrive_utils, only : check, check_real, check_real_array
+use MOM_time_manager, only : time_type, set_time
 use MOM_variables, only : thermo_var_ptrs
+use netcdf, only : nf90_open, nf90_close, nf90_noerr, nf90_nowrite
 use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
 
-public :: collect_tests, collect_diag_tests
+public :: collect_tests, collect_diag_tests, collect_driver_tests, driver_diagnostics, collect_kddt_cap_tests
 
-real, parameter :: dz_m = 100.0 !< The thickness of each layer [m]
-real, parameter :: dt_s = 1800.0 !< The time step used for the tests [s]
-real, parameter :: drho_dT = -0.2 !< The derivative of density with temperature of the linear EOS [kg m-3 degC-1]
-real, parameter :: drho_dS = 0.8 !< The derivative of density with salinity of the linear EOS [kg m-3 ppt-1]
-real, parameter :: rho_ref = 1000.0 !< The density of the linear EOS at zero temperature and salinity [kg m-3]
+!> The reason that the test of the limit on Kd dt / dz fails in a rescaled run
+character(len=*), parameter :: issue_kddt_cap = " (#83: MOM_diapyc_energy_req.F90 L354 " // &
+    "limits Kddt_h, in [H ~> m or kg m-2], to 1e3*dztot, in [Z ~> m], so the limit in MKS units depends on the " // &
+    "rescaling of H and Z)"
 
 !> The state and equation of state of a test
 type :: er_case
@@ -60,15 +81,45 @@ subroutine collect_tests(tests)
     new_unittest("the column height correction adds the scaled energy lost to gravity waves", test_col_ht), &
     new_unittest("mixing a statically unstable column releases energy", test_unstable), &
     new_unittest("salinity stratification contributes to the energy requirement", test_salinity), &
-    new_unittest("the test driver leaves the state unchanged and handles both diffusivity sources", test_driver) ]
+    new_unittest("mixing layers of unequal thickness matches a direct tridiagonal solution", test_unequal_layers) ]
 end subroutine collect_tests
 
-!> Collect the single test that requests the diagnostics of the energy requirement test driver
+!> Collect the single test that requests all of the diagnostics of the module
 subroutine collect_diag_tests(tests)
   type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
 
-  tests = [ new_unittest("diagnostics of the test driver are registered and posted", test_diagnostics) ]
+  tests = [ new_unittest("posting the diagnostics leaves the energy requirement unchanged", test_diagnostics) ]
 end subroutine collect_diag_tests
+
+!> Collect the test that reads back the diagnostics of the test driver, which has to run in a program of its own,
+!! as the diagnostics manager is closed to write the file that is read.
+subroutine collect_driver_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("the test driver uses the scaled diffusivity that is given, or its test profile", &
+                         test_driver) ]
+end subroutine collect_driver_tests
+
+!> The diagnostics that the test of the driver requests, as module:field.  The diffusivity is only requested if
+!! with_Kd is true, as it is written in the wrong units in a rescaled run (#235).
+function driver_diagnostics(with_Kd) result(fields)
+  logical, intent(in) :: with_Kd !< If true, also request the diffusivity
+  character(len=40), allocatable :: fields(:) !< The requested diagnostics
+
+  if (with_Kd) then
+    fields = [character(len=40) :: 'ocean_model:EnReqTest_ERt', 'ocean_model:EnReqTest_Kd']
+  else
+    fields = [character(len=40) :: 'ocean_model:EnReqTest_ERt']
+  endif
+end function driver_diagnostics
+
+!> Collect the test of the limit on Kd dt / dz, which runs in programs of its own, as it fails in a rescaled run
+!! (#83).
+subroutine collect_kddt_cap_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("Kd dt / dz is limited to 1000 times the thickness of the column", test_kddt_cap) ]
+end subroutine collect_kddt_cap_tests
 
 !> Set up the module and the arrays of the state for a test, which has uniform layers of 100 m, a salinity
 !! of 35 ppt and a temperature of 10 degC.
@@ -79,7 +130,7 @@ subroutine begin(fx, c, name, params)
   character(len=*),        intent(in)    :: params(:) !< Parameters of the test, in MOM_input format
   integer :: isd, ied, jsd, jed, nz ! The array bounds
 
-  call test_fixture_init(fx, name, [character(len=60) :: 'EQN_OF_STATE = "LINEAR"', params])
+  call test_fixture_init(fx, name, ([character(len=60) :: 'EQN_OF_STATE = "LINEAR"', params]))
   nullify(c%CS)
   call diapyc_energy_req_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, c%CS)
   call EOS_init(fx%PF, c%EOS, fx%US)
@@ -103,67 +154,20 @@ subroutine finish(fx, c)
   call test_fixture_end(fx)
 end subroutine finish
 
-!> The gravitational acceleration in MKS units [m s-2]
-real function g_mks(fx)
-  type(test_fixture_type), intent(in) :: fx !< The model setup
-
-  g_mks = fx%GV%g_Earth * (fx%US%L_to_m**2 * fx%US%m_to_Z * fx%US%s_to_T**2)
-end function g_mks
-
 !> Call the energy requirement calculation for a column of five layers of the test state, and return the
-!! rate of energy use in MKS units [W m-2].  The diffusivity [m2 s-1] is given at the interior interfaces.
-real function column_energy(fx, c, Kd_m2s)
+!! rate of energy use in MKS units [W m-2].  The diffusivity [m2 s-1] is given at the six interfaces.  If may_print
+!! is present and true, the module posts its diagnostics of the column.
+real function case_energy(fx, c, Kd_m2s, may_print)
   type(test_fixture_type), intent(in)    :: fx     !< The model setup
-  type(er_case),           intent(inout) :: c      !< The state and structures of the test
-  real,                    intent(in)    :: Kd_m2s(:) !< The diffusivity at the five interfaces [m2 s-1]
-  real :: Kd(size(Kd_m2s)) ! The diffusivity [H Z T-1 ~> m2 s-1 or kg m-1 s-1]
-  real :: dz(fx%GV%ke) ! The vertical distance across layers [Z ~> m]
-  real :: energy ! The rate of energy use [R Z L2 T-3 ~> W m-2]
+  type(er_case), target,   intent(inout) :: c      !< The state and structures of the test
+  real,                    intent(in)    :: Kd_m2s(:) !< The diffusivity at the six interfaces [m2 s-1]
+  logical,       optional, intent(in)    :: may_print !< If present and true, post the diagnostics
   integer :: i, j ! Indices of the column used
 
   i = fx%G%isc ; j = fx%G%jsc
-  dz(:) = dz_m * fx%US%m_to_Z
-  Kd(:) = Kd_m2s(:) * fx%GV%m2_s_to_HZ_T
-  call diapyc_energy_req_calc(c%h3(i,j,:), dz, c%T3(i,j,:), c%S3(i,j,:), Kd, energy, dt_s * fx%US%s_to_T, &
-                              c%tv, fx%G, fx%GV, fx%US, CS=c%CS)
-  column_energy = energy * (fx%US%RZ_to_kg_m2 * fx%US%L_T_to_m_s**2 * fx%US%s_to_T)
-end function column_energy
-
-!> The rate of energy use in MKS units [W m-2] for diffusion at the interface between layers 2 and 3 of the
-!! column, from a hand calculation of the mixing of the two layers.  The column height correction is scaled by
-!! ht_scale, as it is by ENERGY_REQ_COL_HT_SCALING.
-real function pair_energy(fx, Ta, Sa, Tb, Sb, Kd, ht_scale)
-  type(test_fixture_type), intent(in) :: fx !< The model setup
-  real,                    intent(in) :: Ta !< The temperature of layer 2 [degC]
-  real,                    intent(in) :: Sa !< The salinity of layer 2 [ppt]
-  real,                    intent(in) :: Tb !< The temperature of layer 3 [degC]
-  real,                    intent(in) :: Sb !< The salinity of layer 3 [ppt]
-  real,                    intent(in) :: Kd !< The diffusivity at the interface [m2 s-1]
-  real,                    intent(in) :: ht_scale !< The scaling of the column height correction [nondim]
-  real :: c, f ! The diffusive coupling Kd dt / dz**2 and its implicit mixing fraction c/(1+2c) [nondim]
-  real :: rho_a, rho_b ! The densities of the two layers [kg m-3]
-  real :: m, pa, pb, p_int ! The mass of a layer [kg m-2] and the pressures at layer centers and the interface [Pa]
-  real :: dTa, dTb, dSa, dSb ! The changes in temperature [degC] and salinity [ppt] of the two layers
-  real :: dsv_dT_a, dsv_dT_b, dsv_dS_a, dsv_dS_b ! Specific volume derivatives [m3 kg-1 degC-1] and [m3 kg-1 ppt-1]
-  real :: PE, ht_chg ! The potential energy change [J m-2] and the scaled column height change [m]
-
-  c = Kd * dt_s / dz_m**2
-  f = c / (1.0 + 2.0 * c)
-  dTa = -f * (Ta - Tb) ; dTb = f * (Ta - Tb)
-  dSa = -f * (Sa - Sb) ; dSb = f * (Sa - Sb)
-  rho_a = rho_ref + drho_dT * Ta + drho_dS * Sa
-  rho_b = rho_ref + drho_dT * Tb + drho_dS * Sb
-  dsv_dT_a = -drho_dT / rho_a**2 ; dsv_dS_a = -drho_dS / rho_a**2
-  dsv_dT_b = -drho_dT / rho_b**2 ; dsv_dS_b = -drho_dS / rho_b**2
-  m = fx%GV%Rho0 * fx%US%R_to_kg_m3 * dz_m
-  pa = g_mks(fx) * (fx%GV%Rho0 * fx%US%R_to_kg_m3) * 1.5 * dz_m
-  pb = g_mks(fx) * (fx%GV%Rho0 * fx%US%R_to_kg_m3) * 2.5 * dz_m
-  p_int = g_mks(fx) * (fx%GV%Rho0 * fx%US%R_to_kg_m3) * 2.0 * dz_m
-  PE = m * (pa * (dsv_dT_a * dTa + dsv_dS_a * dSa) + pb * (dsv_dT_b * dTb + dsv_dS_b * dSb))
-  ht_chg = ht_scale * m * ((dsv_dT_a * dTa + dsv_dS_a * dSa) + (dsv_dT_b * dTb + dsv_dS_b * dSb))
-  if (ht_chg < 0.0) PE = PE - p_int * ht_chg
-  pair_energy = PE / dt_s
-end function pair_energy
+  case_energy = column_energy(fx, c%EOS, c%CS, c%T3(i,j,:) * fx%US%C_to_degC, Kd_m2s, &
+                              S_m=c%S3(i,j,:) * fx%US%S_to_ppt, may_print=may_print)
+end function case_energy
 
 !> Every parameter that is set in the parameter file is read, with its default when it is not.
 subroutine test_init(error)
@@ -220,7 +224,7 @@ subroutine test_zero_kd(error)
 
   call begin(fx, c, "er_zero_kd", [character(len=60) ::])
   do k=1,fx%GV%ke ; c%T3(:,:,k) = (20.0 - 3.0 * real(k)) * fx%US%degC_to_C ; enddo
-  call check_real(error, column_energy(fx, c, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), 0.0, thr=1.0e-30, &
+  call check_real(error, case_energy(fx, c, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), 0.0, thr=1.0e-30, &
                   more="a stratified column with no diffusivity needs no energy")
   call finish(fx, c)
 end subroutine test_zero_kd
@@ -233,7 +237,7 @@ subroutine test_unstratified(error)
   type(er_case), target :: c ! The state and structures of the test
 
   call begin(fx, c, "er_unstratified", [character(len=60) ::])
-  call check_real(error, column_energy(fx, c, [0.0, 1.0e-2, 1.0, 1.0e-1, 5.0, 0.0]), 0.0, thr=1.0e-12, &
+  call check_real(error, case_energy(fx, c, [0.0, 1.0e-2, 1.0, 1.0e-1, 5.0, 0.0]), 0.0, thr=1.0e-12, &
                   more="a uniform column needs no energy for any diffusivity")
   call finish(fx, c)
 end subroutine test_unstratified
@@ -254,8 +258,8 @@ subroutine test_two_layer(error)
   Kds = [1.0e-4, 1.0e-2, 1.0e-1, 1.0]
   E_prev = 0.0
   do n=1,size(Kds)
-    E = column_energy(fx, c, [0.0, 0.0, Kds(n), 0.0, 0.0, 0.0])
-    call check_real(error, E, pair_energy(fx, 10.0, 35.0, 6.0, 35.0, Kds(n), 0.0), rel=.true., thr=1.0e-8, &
+    E = case_energy(fx, c, [0.0, 0.0, Kds(n), 0.0, 0.0, 0.0])
+    call check_real(error, E, pair_energy(fx, 2, 10.0, 35.0, 6.0, 35.0, Kds(n), 0.0), rel=.true., thr=1.0e-8, &
                     more="two-layer mixing energy by hand, Kd index "//char(ichar('0') + n))
     call check(error, E > E_prev, .true., more="the energy requirement increases with diffusivity, Kd index "// &
                char(ichar('0') + n))
@@ -278,11 +282,11 @@ subroutine test_col_ht(error)
 
   scale_n = [0.0, 1.0, 2.0]
   do n=1,3
-    call begin(fx, c, "er_col_ht", [character(len=60) :: 'ENERGY_REQ_COL_HT_SCALING = '//trim(real_str(scale_n(n)))])
+    call begin(fx, c, "er_col_ht", ([character(len=60) :: 'ENERGY_REQ_COL_HT_SCALING = '//trim(real_str(scale_n(n)))]))
     c%T3(:,:,1:2) = 12.0 * fx%US%degC_to_C
     c%T3(:,:,3:5) = 4.0 * fx%US%degC_to_C
-    E(n) = column_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
-    call check_real(error, E(n), pair_energy(fx, 12.0, 35.0, 4.0, 35.0, 1.0, scale_n(n)), rel=.true., thr=1.0e-8, &
+    E(n) = case_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+    call check_real(error, E(n), pair_energy(fx, 2, 12.0, 35.0, 4.0, 35.0, 1.0, scale_n(n)), rel=.true., thr=1.0e-8, &
                     more="two-layer mixing energy with the column height scaling "//trim(real_str(scale_n(n))))
     call finish(fx, c)
   enddo
@@ -312,9 +316,9 @@ subroutine test_unstable(error)
   call begin(fx, c, "er_unstable", [character(len=60) :: 'ENERGY_REQ_COL_HT_SCALING = 0.0'])
   c%T3(:,:,1:2) = 5.0 * fx%US%degC_to_C
   c%T3(:,:,3:5) = 9.0 * fx%US%degC_to_C
-  E = column_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+  E = case_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
   call check(error, E < 0.0, .true., more="mixing dense water over light water releases energy")
-  call check_real(error, E, pair_energy(fx, 5.0, 35.0, 9.0, 35.0, 1.0, 0.0), rel=.true., thr=1.0e-8, &
+  call check_real(error, E, pair_energy(fx, 2, 5.0, 35.0, 9.0, 35.0, 1.0, 0.0), rel=.true., thr=1.0e-8, &
                   more="the energy released by mixing an unstable pair, by hand")
   call finish(fx, c)
 end subroutine test_unstable
@@ -330,94 +334,219 @@ subroutine test_salinity(error)
   call begin(fx, c, "er_salinity", [character(len=60) :: 'ENERGY_REQ_COL_HT_SCALING = 0.0'])
   ! The layers below are saltier, and so denser, than those above, with the same temperature.
   c%S3(:,:,3:5) = 36.0 * fx%US%ppt_to_S
-  E = column_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
-  call check_real(error, E, pair_energy(fx, 10.0, 35.0, 10.0, 36.0, 1.0, 0.0), rel=.true., thr=1.0e-8, &
+  E = case_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+  call check_real(error, E, pair_energy(fx, 2, 10.0, 35.0, 10.0, 36.0, 1.0, 0.0), rel=.true., thr=1.0e-8, &
                   more="salinity step mixing energy by hand")
   call check(error, E > 0.0, .true., more="mixing a salinity stratification needs energy")
   ! Warmer and saltier below, with a salinity increase that balances the density decrease from the warming, so
-  ! the density is uniform: drho = -0.2 dT + 0.8 dS = 0 for dT = 4 dS.
+  ! the density is uniform: drho = -0.2 dT + 0.8 dS = 0 for dT = 4 dS.  The energy of the temperature change then
+  ! cancels that of the salinity change, which is about 5.849 W m-2 as above, so the result is zero apart from
+  ! roundoff.  The size of the roundoff depends on the order of the operations and on whether the compiler fuses
+  ! them into multiply-adds (with FMA contraction it is about 1e-16 W m-2 instead of exactly 0), so the check is
+  ! absolute, with a tolerance far below the size of the two contributions.
   c%T3(:,:,3:5) = 14.0 * fx%US%degC_to_C
-  E = column_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
-  call check_real(error, E, pair_energy(fx, 10.0, 35.0, 14.0, 36.0, 1.0, 0.0), rel=.true., thr=1.0e-8, &
-                  more="mixing of layers with compensating temperature and salinity, by hand")
+  E = case_energy(fx, c, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+  call check_real(error, E, 0.0, thr=1.0e-12, &
+                  more="mixing of layers with compensating temperature and salinity needs no energy [W m-2]")
   call finish(fx, c)
 end subroutine test_salinity
 
-!> The test driver works on every ocean column, with a diffusivity that is given or its internal profile, and
-!! only writes diagnostics, so the thermodynamic state and thicknesses are unchanged.
+!> Diffusion across adjacent interfaces of a column of layers of unequal thickness, in which the coupling at an
+!! interface uses the distance between the centers of the layers next to it, matches a direct tridiagonal solution.
+subroutine test_unequal_layers(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(er_case), target :: c ! The state and structures of the test
+  real :: h_m(5) ! The layer thicknesses [m]
+  real :: T_m(5) ! The layer temperatures [degC]
+  real :: Kd(6) ! The interface diffusivities [m2 s-1]
+  real :: E ! The energy requirement [W m-2]
+
+  call begin(fx, c, "er_unequal", [character(len=60) :: 'ENERGY_REQ_COL_HT_SCALING = 0.0'])
+  h_m(:) = [10.0, 40.0, 150.0, 250.0, 50.0]
+  T_m(:) = [14.0, 11.0, 9.0, 8.0, 5.0]
+  Kd(:) = [0.0, 1.0e-2, 3.0e-3, 1.0e-2, 2.0e-3, 0.0]
+  E = column_energy(fx, c%EOS, c%CS, T_m, Kd, h_m=h_m)
+  call check_real(error, E, tridiag_energy(fx, T_m, Kd, h_m=h_m), rel=.true., thr=1.0e-10, &
+                  more="the energy of mixing layers of unequal thickness from a tridiagonal solution [W m-2]")
+  call check(error, abs(E - tridiag_energy(fx, T_m, Kd)) > 1.0e-2 * abs(E), .true., &
+             more="the energy differs from that of a column of equal layers")
+  call finish(fx, c)
+end subroutine test_unequal_layers
+
+!> With all of the diagnostics of the module requested, a call to the energy requirement calculation that posts
+!! them returns the same energy, bit for bit, as one that does not, for a stable column with mixing at the four
+!! adjacent interior interfaces.  That energy matches a direct tridiagonal solution of the implicit diffusion,
+!! without the column height correction.
+subroutine test_diagnostics(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(er_case), target :: c ! The state and structures of the test
+  real :: T_m(5) ! The layer temperatures [degC]
+  real :: Kd(6) ! The interface diffusivities [m2 s-1]
+  real :: E_post ! The energy requirement from a call that posts the diagnostics [W m-2]
+  real :: E ! The energy requirement from a call that does not post them [W m-2]
+  integer :: k ! A layer index
+
+  call begin(fx, c, "er_diagnostics", [character(len=60) :: 'ENERGY_REQ_COL_HT_SCALING = 0.0'])
+  do k=1,5
+    T_m(k) = 12.0 - 2.0 * real(k)
+    c%T3(:,:,k) = T_m(k) * fx%US%degC_to_C
+  enddo
+  Kd(:) = [0.0, 1.0e-3, 1.0e-3, 1.0e-3, 1.0e-3, 0.0]
+  call check(error, count([c%CS%id_ERt, c%CS%id_ERb, c%CS%id_ERc, c%CS%id_ERh, c%CS%id_Kddt, c%CS%id_Kd, &
+                           c%CS%id_CHCt, c%CS%id_CHCb, c%CS%id_CHCc, c%CS%id_CHCh, c%CS%id_T0, c%CS%id_Tf, &
+                           c%CS%id_S0, c%CS%id_Sf, c%CS%id_N2_0, c%CS%id_N2_f, c%CS%id_h, c%CS%id_zInt] > 0), 18, &
+             more="all 18 diagnostics of the module are requested")
+  call enable_averaging(dt_s, fx%Time, fx%diag)
+  E_post = case_energy(fx, c, Kd, may_print=.true.)
+  call disable_averaging(fx%diag)
+  E = case_energy(fx, c, Kd)
+  call check_real(error, E_post, E, thr=0.0, &
+                  more="posting the diagnostics does not change the energy requirement [W m-2]")
+  call check_real(error, E, tridiag_energy(fx, T_m, Kd), rel=.true., thr=1.0e-10, &
+                  more="the energy of mixing at four adjacent interfaces from a tridiagonal solution [W m-2]")
+  call check(error, E > 0.0, .true., more="a stable column with diffusivity needs energy")
+  call finish(fx, c)
+end subroutine test_diagnostics
+
+!> The test driver, diapyc_energy_req_test, finds the energy requirement of every ocean column, with the diffusivity
+!! that is given scaled by ENERGY_REQ_KH_SCALING, or with its test profile if no diffusivity is given or if
+!! ENERGY_REQ_USE_TEST_PROFILE is true, and posts the diagnostics of the column at the north-east corner of the
+!! computational domain of the root PE.  These are read back from three output times: with a diffusivity of
+!! 1e-3 m2 s-1 that is given and doubled by the scaling, without a diffusivity, and with a diffusivity and the test
+!! profile switched on.  The test profile with uniform layers in a Boussinesq column is
+!!   Kd = s kappa ustar**2 d / (ustar + f d),  with d = z (D - z) / D,
+!! at an interface at depth z in a column of depth D, with ustar = 0.01 m s-1, kappa = 0.41 (the default of
+!! VON_KARMAN_CONST), the Coriolis parameter f = 1e-4 s-1 of the grid of the driver and the scaling s, and it is
+!! zero at the surface and the bottom.  The sum over the interfaces of the top-down energy requirements from the file
+!! is compared with the energy of a direct tridiagonal solution with the expected diffusivity, and the diffusivity
+!! from the file, if it is requested, is compared with the expected one.  The file is written in single precision,
+!! so the values agree to about 1e-7 relative.
 subroutine test_driver(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
   type(er_case), target :: c ! The state and structures of the test
-  real, allocatable :: T0(:,:,:), S0(:,:,:), h0(:,:,:) ! Copies of the state before the calls
-  integer :: k ! A layer index
-  integer :: nz ! The number of layers
+  type(time_type) :: t_post(3) ! The times of the three posts
+  real, allocatable :: T_col(:) ! The layer temperatures [degC]
+  real, allocatable :: Kd_ref(:,:) ! The expected interface diffusivities of the three posts [m2 s-1]
+  real, allocatable :: values(:,:) ! A diagnostic from the file for the three posts [J m-2] or [m2 s-1]
+  real :: PE_ref(3) ! The changes in potential energy of the tridiagonal solutions in a time step [J m-2]
+  real :: PE_sum ! The sum over the interfaces of the energy requirements from the file [J m-2]
+  real :: PE_abs ! The sum over the interfaces of the magnitudes of the energy requirements [J m-2]
+  real :: f_cor(4) ! The Coriolis parameter at the corners of the posted column [s-1]
+  real :: z_int ! The depth of an interface [m]
+  real :: d_int ! The depth of an interface times its height above the bottom over the depth of the column [m]
+  real :: depth ! The depth of the column [m]
+  real, parameter :: Kh_scale = 2.0 ! The value of ENERGY_REQ_KH_SCALING [nondim]
+  real, parameter :: Kd_given = 1.0e-3 ! The diffusivity that is given [m2 s-1]
+  real, parameter :: ustar = 0.01 ! The friction velocity of the test profile [m s-1]
+  real, parameter :: von_Karman = 0.41 ! The von Karman constant [nondim]
+  real, parameter :: f_0 = 1.0e-4 ! The Coriolis parameter of the grid [s-1]
+  character(len=48) :: cases(3) ! Descriptions of the three posts
+  integer :: i, j, k, m, nz ! Indices of the posted column, an interface index, a post index and the number of layers
+  integer :: ncid, ierr ! The netCDF file and an error code
+  logical :: found ! True if a diagnostic is in the file with the expected size
 
-  call begin(fx, c, "er_driver_given", [character(len=60) :: 'F_0 = 1.0e-4', 'ENERGY_REQ_KH_SCALING = 2.0'])
-  nz = fx%GV%ke
-  do k=1,nz ; c%T3(:,:,k) = (12.0 - 2.0 * real(k)) * fx%US%degC_to_C ; enddo
-  c%Kd3(:,:,:) = 1.0e-3 * fx%GV%m2_s_to_HZ_T
-  allocate(T0, S0, h0, mold=c%T3)
-  T0(:,:,:) = c%T3(:,:,:) ; S0(:,:,:) = c%S3(:,:,:) ; h0(:,:,:) = c%h3(:,:,:)
-  call diapyc_energy_req_test(c%h3, dt_s * fx%US%s_to_T, c%tv, fx%G, fx%GV, fx%US, c%CS, c%Kd3)
-  call check_real_array(error, [c%T3(fx%G%isc,fx%G%jsc,:), c%S3(fx%G%isc,fx%G%jsc,:), c%h3(fx%G%isc,fx%G%jsc,:)], &
-                        [T0(fx%G%isc,fx%G%jsc,:), S0(fx%G%isc,fx%G%jsc,:), h0(fx%G%isc,fx%G%jsc,:)], thr=0.0, &
-                        more="the state is unchanged by the test driver with a given diffusivity")
-  call finish(fx, c)
+  cases = [character(len=48) :: "given diffusivity", "test profile without a diffusivity", &
+           "test profile in place of a given diffusivity"]
+  call begin(fx, c, "er_driver", [character(len=60) :: 'ENERGY_REQ_KH_SCALING = 2.0', &
+                                  'ENERGY_REQ_COL_HT_SCALING = 0.0'])
+  nz = fx%GV%ke ; i = fx%G%iec ; j = fx%G%jec
+  call check(error, c%CS%id_ERt > 0, .true., more="the top-down energy requirement is requested")
+  call check(error, fx%G%mask2dT(i,j) > 0.0, .true., more="the posted column is an ocean column")
+  f_cor(:) = [fx%G%CoriolisBu(I-1,J-1), fx%G%CoriolisBu(I,J), fx%G%CoriolisBu(I-1,J), fx%G%CoriolisBu(I,J-1)]
+  f_cor(:) = f_cor(:) * fx%US%s_to_T
+  call check_real_array(error, f_cor, [f_0, f_0, f_0, f_0], thr=1.0e-12*f_0, &
+                        more="the Coriolis parameter at the corners of the posted column [s-1]")
 
-  call begin(fx, c, "er_driver_profile", [character(len=60) :: 'F_0 = 1.0e-4', 'ENERGY_REQ_USE_TEST_PROFILE = True'])
-  do k=1,nz ; c%T3(:,:,k) = (12.0 - 2.0 * real(k)) * fx%US%degC_to_C ; enddo
-  T0(:,:,:) = c%T3(:,:,:)
-  call diapyc_energy_req_test(c%h3, dt_s * fx%US%s_to_T, c%tv, fx%G, fx%GV, fx%US, c%CS, c%Kd3)
-  call check_real_array(error, c%T3(fx%G%isc,fx%G%jsc,:), T0(fx%G%isc,fx%G%jsc,:), thr=0.0, &
-                        more="the state is unchanged by the test driver with its test profile of diffusivity")
-  call finish(fx, c)
+  allocate(T_col(nz), Kd_ref(nz+1,3), values(nz+1,3))
+  do k=1,nz
+    T_col(k) = 12.0 - 2.0 * real(k)
+    c%T3(:,:,k) = T_col(k) * fx%US%degC_to_C
+  enddo
+  c%Kd3(:,:,:) = Kd_given * fx%GV%m2_s_to_HZ_T
 
-  call begin(fx, c, "er_driver_noKd", [character(len=60) :: 'F_0 = 1.0e-4', 'ENERGY_REQ_COL_HT_SCALING = 0.0'])
-  do k=1,nz ; c%T3(:,:,k) = (12.0 - 2.0 * real(k)) * fx%US%degC_to_C ; enddo
-  call diapyc_energy_req_test(c%h3, dt_s * fx%US%s_to_T, c%tv, fx%G, fx%GV, fx%US, c%CS)
-  call check_real_array(error, c%h3(fx%G%isc,fx%G%jsc,:), h0(fx%G%isc,fx%G%jsc,:), thr=0.0, &
-                        more="the thicknesses are unchanged by the test driver with its default profile")
+  ! The expected diffusivities are the given one, scaled, and then the test profile twice.
+  Kd_ref(:,1) = Kh_scale * Kd_given
+  depth = real(nz) * dz_m
+  Kd_ref(:,2) = 0.0
+  do K=2,nz
+    z_int = real(K-1) * dz_m
+    d_int = (z_int * (depth - z_int)) / depth
+    Kd_ref(K,2) = (Kh_scale * (von_Karman * ustar**2) * d_int) / (ustar + f_0 * d_int)
+  enddo
+  Kd_ref(:,3) = Kd_ref(:,2)
+
+  do m=1,3
+    t_post(m) = set_time(86400 * (m + 1)) ! A time that is written as output record m
+    PE_ref(m) = tridiag_energy(fx, T_col, Kd_ref(:,m)) * dt_s
+    if (m == 3) c%CS%use_test_Kh_profile = .true.
+    call enable_averaging(dt_s, t_post(m), fx%diag)
+    if (m == 2) then
+      call diapyc_energy_req_test(c%h3, dt_s * fx%US%s_to_T, c%tv, fx%G, fx%GV, fx%US, c%CS)
+    else
+      call diapyc_energy_req_test(c%h3, dt_s * fx%US%s_to_T, c%tv, fx%G, fx%GV, fx%US, c%CS, c%Kd3)
+    endif
+    call disable_averaging(fx%diag)
+  enddo
+  call diag_mediator_end(t_post(3), fx%diag, end_diag_manager=.true.)
+
+  ierr = nf90_open("unit_test_diags.nc", nf90_nowrite, ncid)
+  call check(error, ierr == nf90_noerr, more="the diagnostic file can be opened")
+  if (ierr == nf90_noerr) then
+    call read_diag_columns(error, ncid, 'EnReqTest_ERt', nz+1, 3, values, found)
+    if (found) then
+      do m=1,3
+        PE_sum = 0.0 ; PE_abs = 0.0
+        do K=1,nz+1
+          PE_sum = PE_sum + values(K,m)
+          PE_abs = PE_abs + abs(values(K,m))
+        enddo
+        call check_real(error, PE_sum, PE_ref(m), thr=1.0e-6*PE_abs, &
+                        more="the sum of EnReqTest_ERt is the tridiagonal energy, "//trim(cases(m))//" [J m-2]")
+      enddo
+    endif
+    if (c%CS%id_Kd > 0) then
+      call read_diag_columns(error, ncid, 'EnReqTest_Kd', nz+1, 3, values, found)
+      if (found) then
+        do m=1,3
+          call check_real_array(error, values(:,m), Kd_ref(:,m), thr=1.0e-6*maxval(Kd_ref(:,m)), &
+                                more="EnReqTest_Kd, "//trim(cases(m))//" [m2 s-1]")
+        enddo
+      endif
+    endif
+    ierr = nf90_close(ncid)
+  endif
   call finish(fx, c)
 end subroutine test_driver
 
-!> With the diagnostics requested, the driver registers and posts the energy requirements, the diffusivity and
-!! the profiles before and after mixing.  The energy requirement of the same column is unchanged by the posting.
-subroutine test_diagnostics(error)
-  use MOM_diag_mediator, only : enable_averaging, disable_averaging
+!> The coupling Kd dt / dz at an interface is limited to 1000 times the thickness of the column, which with five
+!! 100 m layers is reached at Kd = 1000 * 500 m * 100 m / 1800 s, about 2.8e4 m2 s-1.  Below the limit, at
+!! 10 m2 s-1, and ten times above it, the energy of mixing a pair of layers is that of the hand calculation with
+!! the diffusivity that is given or with the limit.  The limit compares a thickness with a vertical distance, so in
+!! a run in which H and Z are rescaled differently it is at a different value in MKS units, and these checks fail
+!! (#83).
+subroutine test_kddt_cap(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
   type(er_case), target :: c ! The state and structures of the test
-  integer :: ids(18) ! The diagnostic ids that are turned off for the second run
-  real :: E1, E2 ! The energy requirements of the same column without and with the diagnostics requested [W m-2]
-  integer :: k, nz ! A layer index and the number of layers
+  real :: Kd_cap ! The diffusivity at which the coupling reaches its limit [m2 s-1]
+  real :: E ! The energy requirement [W m-2]
 
-  call begin(fx, c, "er_diagnostics", [character(len=60) :: 'F_0 = 1.0e-4'])
-  nz = fx%GV%ke
-  do k=1,nz ; c%T3(:,:,k) = (12.0 - 2.0 * real(k)) * fx%US%degC_to_C ; enddo
-  c%Kd3(:,:,:) = 1.0e-3 * fx%GV%m2_s_to_HZ_T
-  call check(error, c%CS%id_ERt > 0, .true., more="the top-down energy requirement is requested")
-  call check(error, c%CS%id_ERb > 0, .true., more="the bottom-up energy requirement is requested")
-  call check(error, c%CS%id_ERc > 0, .true., more="the center-last energy requirement is requested")
-  call check(error, c%CS%id_ERh > 0, .true., more="the halves energy requirement is requested")
-  call check(error, c%CS%id_N2_f > 0, .true., more="the final stratification is requested")
-  call check(error, c%CS%id_zInt > 0, .true., more="the interface heights are requested")
-  call enable_averaging(dt_s * fx%US%s_to_T, fx%Time, fx%diag)
-  call diapyc_energy_req_test(c%h3, dt_s * fx%US%s_to_T, c%tv, fx%G, fx%GV, fx%US, c%CS, c%Kd3)
-  E1 = column_energy(fx, c, [0.0, 1.0e-3, 1.0e-3, 1.0e-3, 1.0e-3, 0.0])
-  call disable_averaging(fx%diag)
-  ids = [c%CS%id_ERt, c%CS%id_ERb, c%CS%id_ERc, c%CS%id_ERh, c%CS%id_Kddt, c%CS%id_Kd, c%CS%id_CHCt, &
-         c%CS%id_CHCb, c%CS%id_CHCc, c%CS%id_CHCh, c%CS%id_T0, c%CS%id_Tf, c%CS%id_S0, c%CS%id_Sf, &
-         c%CS%id_N2_0, c%CS%id_N2_f, c%CS%id_h, c%CS%id_zInt]
-  c%CS%id_ERt = -1 ; c%CS%id_ERb = -1 ; c%CS%id_ERc = -1 ; c%CS%id_ERh = -1 ; c%CS%id_Kddt = -1
-  c%CS%id_Kd = -1 ; c%CS%id_CHCt = -1 ; c%CS%id_CHCb = -1 ; c%CS%id_CHCc = -1 ; c%CS%id_CHCh = -1
-  c%CS%id_T0 = -1 ; c%CS%id_Tf = -1 ; c%CS%id_S0 = -1 ; c%CS%id_Sf = -1 ; c%CS%id_N2_0 = -1
-  c%CS%id_N2_f = -1 ; c%CS%id_h = -1 ; c%CS%id_zInt = -1
-  E2 = column_energy(fx, c, [0.0, 1.0e-3, 1.0e-3, 1.0e-3, 1.0e-3, 0.0])
-  call check_real(error, E2, E1, thr=0.0, more="the energy requirement is unchanged by the diagnostics")
-  call check(error, E1 > 0.0, .true., more="a stable column with diffusivity needs energy")
-  c%CS%id_ERt = ids(1) ; c%CS%id_ERb = ids(2) ; c%CS%id_ERc = ids(3) ; c%CS%id_ERh = ids(4)
+  call begin(fx, c, "er_kddt_cap", [character(len=60) :: 'ENERGY_REQ_COL_HT_SCALING = 0.0'])
+  c%T3(:,:,3:5) = 6.0 * fx%US%degC_to_C
+  Kd_cap = (1.0e3 * (real(fx%GV%ke) * dz_m) * dz_m) / dt_s
+  E = case_energy(fx, c, [0.0, 0.0, 10.0, 0.0, 0.0, 0.0])
+  call check_real(error, E, pair_energy(fx, 2, 10.0, 35.0, 6.0, 35.0, 10.0, 0.0), rel=.true., thr=1.0e-8, &
+                  more="mixing energy below the limit [W m-2]"//issue_kddt_cap)
+  E = case_energy(fx, c, [0.0, 0.0, 10.0*Kd_cap, 0.0, 0.0, 0.0])
+  call check_real(error, E, pair_energy(fx, 2, 10.0, 35.0, 6.0, 35.0, Kd_cap, 0.0), rel=.true., thr=1.0e-8, &
+                  more="mixing energy above the limit is that at the limit [W m-2]"//issue_kddt_cap)
+  call check(error, abs(pair_energy(fx, 2, 10.0, 35.0, 6.0, 35.0, 10.0*Kd_cap, 0.0) - &
+                        pair_energy(fx, 2, 10.0, 35.0, 6.0, 35.0, Kd_cap, 0.0)) > 1.0e-5 * abs(E), .true., &
+             more="the limit changes the energy by more than the tolerance")
   call finish(fx, c)
-end subroutine test_diagnostics
+end subroutine test_kddt_cap
 
 end module MOM_diapyc_energy_req_tests

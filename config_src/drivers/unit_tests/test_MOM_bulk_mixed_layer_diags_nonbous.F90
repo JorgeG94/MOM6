@@ -2,7 +2,8 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
-!> Driver for the unit test of the diagnostics of the bulk mixed layer.
+!> Driver for the unit test of the diagnostics of the bulk mixed layer with the non-Boussinesq energetics on a
+!! non-Boussinesq grid.
 program test_MOM_bulk_mixed_layer_diags_nonbous
 
 use MOM_bulk_mixed_layer_diags_tests, only : collect_tests_nonbous
@@ -17,7 +18,8 @@ call set_test_diagnostics([character(len=60) :: 'ocean_model:h_ML', 'ocean_model
     'ocean_model:PE_detrain', 'ocean_model:PE_detrain2', 'ocean_model:h_miss_ML', 'ocean_model:Hs_used', &
     'ocean_model:Hs_max', 'ocean_model:Hs_min'])
 call test_infra_init()
-call set_test_grid_params([character(len=40) :: 'COORD_CONFIG = "layer_ref"'])
+call set_test_grid_params([character(len=40) :: 'COORD_CONFIG = "layer_ref"', 'BOUSSINESQ = False', &
+                          'SEMI_BOUSSINESQ = False'])
 call run_unit_test_driver(collect_tests_nonbous, "test_MOM_bulk_mixed_layer_diags_nonbous")
 call test_infra_end()
 

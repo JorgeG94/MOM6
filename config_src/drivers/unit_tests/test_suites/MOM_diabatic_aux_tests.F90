@@ -46,9 +46,9 @@ character(len=60), parameter :: eos_lines(8) = [ character(len=60) :: 'EQN_OF_ST
 
 real, pointer :: no_MLD(:,:) => NULL() !< A null mixed layer thickness, which is always passed to the routine that
                        !! applies the fluxes.  Without it, applyBoundaryFluxesInOut in
-                       !! src/parameterizations/vertical/MOM_diabatic_aux.F90 (line 854) evaluates
-                       !! associated(MLD_h) on an argument that is not present, even when the brine plume is not
-                       !! used, as Fortran does not short-circuit "CS%do_brine_plume .and. .not.associated(MLD_h)"
+                       !! src/parameterizations/vertical/MOM_diabatic_aux.F90 evaluates associated(MLD_h) on an
+                       !! argument that is not present, even when the brine plume is not used, as Fortran does
+                       !! not short-circuit "CS%do_brine_plume .and. .not.associated(MLD_h)" (issue #40)
 
 !> The model state that the routines work on
 type :: dia_state
@@ -93,20 +93,23 @@ subroutine collect_tests(tests)
     new_unittest("differential_diffuse_T_S agrees with explicit diffusion for weak mixing", test_diffuse_explicit), &
     new_unittest("adjust_salt restores the minimum salinity and records the deficit", test_adjust_salt), &
     new_unittest("tridiagonal solvers conserve heat and salt and agree with each other", test_tridiag), &
+    new_unittest("triDiagTS with asymmetric entrainment", test_tridiag_asymmetric), &
     new_unittest("find_uv_at_h of uniform and linear velocities", test_uv_at_h), &
     new_unittest("find_uv_at_h with vertical mixing conserves the transport", test_uv_at_h_mixing), &
+    new_unittest("find_uv_at_h with asymmetric entrainment", test_uv_at_h_asymmetric), &
     new_unittest("boundary fluxes: heating of the top layer", test_fluxes_heat), &
     new_unittest("boundary fluxes: heating of a thin top layer spills into the next", test_fluxes_thin_top), &
     new_unittest("boundary fluxes: precipitation and evaporation", test_fluxes_water), &
     new_unittest("boundary fluxes: evaporation limits and grounding", test_fluxes_cfl), &
-    new_unittest("boundary fluxes: groundings are reported and recorded", test_fluxes_grounding), &
+    new_unittest("boundary fluxes: evaporation that the layers cannot supply", test_fluxes_grounding), &
     new_unittest("boundary fluxes: salt fluxes and the extraction limit", test_fluxes_salt), &
     new_unittest("boundary fluxes: runoff and calving with their own heat content", test_fluxes_runoff), &
     new_unittest("boundary fluxes: penetrating shortwave radiation and set_pen_shortwave", test_fluxes_pen_sw), &
     new_unittest("boundary fluxes: mixing energy of heating and precipitation", test_fluxes_energetics), &
     new_unittest("boundary fluxes: river mixing energy", test_fluxes_rivermix), &
     new_unittest("boundary fluxes: buoyancy flux", test_fluxes_buoyancy), &
-    new_unittest("boundary fluxes: brine plume", test_fluxes_brine) ]
+    new_unittest("boundary fluxes: brine plume", test_fluxes_brine), &
+    new_unittest("boundary fluxes: brine plume fraction and mixed layer factor", test_fluxes_brine_factors) ]
 end subroutine collect_tests
 
 ! ----------------------------------------------------------------------------------------------------------------
@@ -143,6 +146,7 @@ subroutine clean_up_state(st)
 
   deallocate(st%tv%T, st%tv%S, st%tv%frazil, st%tv%salt_deficit, st%tv%TempxPmE, st%tv%internal_heat)
   if (associated(st%tv%p_surf)) deallocate(st%tv%p_surf)
+  if (allocated(st%tv%SpV_avg)) deallocate(st%tv%SpV_avg)
 end subroutine clean_up_state
 
 !> The heat content of a column of the state per unit area [Q R Z ~> J m-2] relative to 0 degC
@@ -196,9 +200,11 @@ subroutine init_aux(fx, CS, ePBL)
   type(test_fixture_type), target, intent(inout) :: fx !< The model setup, with the parameters of the test
   type(diabatic_aux_CS),   pointer               :: CS !< The control structure, which is allocated here
   logical,       optional, intent(in)            :: ePBL !< If true, initialize as though ePBL is used
+  logical :: use_ePBL ! If true, initialize as though ePBL is used
 
+  use_ePBL = .false. ; if (present(ePBL)) use_ePBL = ePBL
   nullify(CS)
-  call diabatic_aux_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS, .true., present(ePBL))
+  call diabatic_aux_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS, .true., use_ePBL)
 end subroutine init_aux
 
 ! ----------------------------------------------------------------------------------------------------------------
@@ -273,11 +279,14 @@ subroutine test_init_overrides(error)
 
   ! Without ePBL the ePBL-only parameters are ignored, and the heat content options are read.
   call test_fixture_init(fx, "diaaux_init_noepbl", [character(len=60) :: 'IGNORE_FLUXES_OVER_LAND = True', &
-      'DO_RIVERMIX = True', 'RIVERMIX_DEPTH = 12.5'])
-  call init_aux(fx, CS)
+      'DO_RIVERMIX = True', 'RIVERMIX_DEPTH = 12.5', 'USE_RIVER_HEAT_CONTENT = True', &
+      'USE_CALVING_HEAT_CONTENT = True'])
+  call init_aux(fx, CS, ePBL=.false.)
   call check(error, .not.CS%ignore_fluxes_over_land .and. .not.CS%do_rivermix, &
              more="IGNORE_FLUXES_OVER_LAND and DO_RIVERMIX are ignored without ePBL")
   call check_real(error, CS%rivermix_depth, 0.0, thr=0.0, more="RIVERMIX_DEPTH is zero without ePBL")
+  call check(error, CS%use_river_heat_content, more="USE_RIVER_HEAT_CONTENT is read without ePBL")
+  call check(error, CS%use_calving_heat_content, more="USE_CALVING_HEAT_CONTENT is read without ePBL")
   call diabatic_aux_end(CS)
   call test_fixture_end(fx)
 end subroutine test_init_overrides
@@ -289,7 +298,8 @@ end subroutine test_init_overrides
 !> Frazil forms only where the water is below the freezing point, which is -0.054 S = -1.89 degC here.  Water that
 !! is colder than that is warmed to the freezing point by taking the heat from the layers above, if they are warm
 !! enough, and otherwise the heat is recorded as frazil.  In all cases the column heat content minus the frazil is
-!! unchanged, and land points and layers that are too thin to be cooled are treated as documented.
+!! unchanged, and land points and layers that are too thin to be cooled are treated as documented: a cold massless
+!! layer is brought to the freezing point, and a warm one is not cooled by the frazil that passes through it.
 subroutine test_frazil(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -314,14 +324,20 @@ subroutine test_frazil(error)
   ! Row 2: every layer is cold, and the third layer has no thickness, so it is not cooled but takes no heat.
   st%tv%T(is:is+3,js+1,:) = -3.0 * fx%US%degC_to_C
   st%h(is:is+3,js+1,3) = 0.0
-  do j=js,js+1 ; do i=is,is+3 ; heat0(i-is+1,j-js+1) = col_heat(fx, st, i, j) ; enddo ; enddo
+  ! Row 3: the third layer is massless and warm (5 degC), and the frazil of the two cold layers below it is carried
+  ! up past it.  In column 1 the two warm layers above take up the frazil, and in column 2 the layers above are
+  ! cold as well, so that all of the heat is frazil.  The massless layer is not cooled in either case.
+  st%tv%T(is:is+1,js+2,4:5) = -3.0 * fx%US%degC_to_C
+  st%tv%T(is+1,js+2,1:2) = -3.0 * fx%US%degC_to_C
+  st%h(is:is+1,js+2,3) = 0.0
+  do j=js,js+2 ; do i=is,is+3 ; heat0(i-is+1,j-js+1) = col_heat(fx, st, i, j) ; enddo ; enddo
   do j=js,js+1 ; mask_save(j-js+1) = fx%G%mask2dT(is+3,j) ; fx%G%mask2dT(is+3,j) = 0.0 ; enddo
 
   call make_frazil(st%h, st%tv, fx%G, fx%GV, fx%US, CS)
   do j=js,js+1 ; fx%G%mask2dT(is+3,j) = mask_save(j-js+1) ; enddo
 
   do i=is,is+2
-    do j=js,js+1
+    do j=js,js+2
       call check_real(error, col_heat(fx, st, i, j) - st%tv%frazil(i,j), heat0(i-is+1,j-js+1), &
                       thr=rel_tol*abs(heat0(i-is+1,j-js+1)) + 1.0e-6*fx%US%J_kg_to_Q*fx%US%R_to_kg_m3*fx%US%m_to_Z, &
                       more="column heat minus frazil is unchanged")
@@ -347,6 +363,21 @@ subroutine test_frazil(error)
   call check_real(error, st%tv%frazil(is,js+1) * (fx%US%Q_to_J_kg * fx%US%R_to_kg_m3 * fx%US%Z_to_m), frazil_mks, &
                   thr=1.0e-10*frazil_mks, more="frazil with a massless layer [J m-2]")
   call check_real(error, st%tv%T(is,js+1,3) * fx%US%C_to_degC, Tf, thr=1.0e-12, more="massless layer is at Tf")
+  ! A warm massless layer that the frazil is carried up past keeps its temperature, and the frazil goes on up to the
+  ! layer above it, which is cooled by the 2 x 1.11 degC deficit of the two cold layers below.
+  do i=is,is+1
+    call check_real(error, st%tv%T(i,js+2,3) * fx%US%C_to_degC, 5.0, thr=0.0, &
+                    more="a warm massless layer that frazil is carried past is not cooled")
+    call check_real(error, st%tv%T(i,js+2,4) * fx%US%C_to_degC, Tf, thr=1.0e-12, more="the layer below it is at Tf")
+  enddo
+  call check_real(error, st%tv%T(is,js+2,2) * fx%US%C_to_degC, 5.0 - 2.0*(Tf + 3.0), thr=1.0e-12, &
+                  more="the layer above the massless layer takes the heat of the two cold layers below it")
+  call check_real(error, st%tv%T(is,js+2,1) * fx%US%C_to_degC, 5.0, thr=1.0e-13, more="the top layer is unchanged")
+  call check_real(error, st%tv%frazil(is,js+2), 0.0, thr=1.0e-6 * fx%US%J_kg_to_Q * fx%US%R_to_kg_m3 * fx%US%m_to_Z, &
+                  more="no frazil is left when the layer above the massless layer takes the heat")
+  frazil_mks = Cp_mks * rho0_mks(fx) * (4.0*layer_m) * (Tf + 3.0)
+  call check_real(error, st%tv%frazil(is+1,js+2) * (fx%US%Q_to_J_kg * fx%US%R_to_kg_m3 * fx%US%Z_to_m), frazil_mks, &
+                  thr=1.0e-10*frazil_mks, more="the frazil of four cold layers around a warm massless layer [J m-2]")
   ! Land points are not changed.
   call check_real(error, st%tv%T(is+3,js,2) * fx%US%C_to_degC, -3.0, thr=0.0, more="land temperature is unchanged")
   call check_real(error, st%tv%frazil(is+3,js), 0.0, thr=0.0, more="no frazil over land")
@@ -404,7 +435,8 @@ subroutine test_frazil_reclaim(error)
 end subroutine test_frazil_reclaim
 
 !> With a pressure dependent freezing point the temperature that cold water is warmed to depends on the pressure at
-!! the middle of the layer, including the surface pressure.  This also exercises the halo argument.
+!! the middle of the layer, which is the surface pressure plus the weight of the layers above and of the upper half
+!! of the layer itself.  Points within the halo width are treated as interior points, and points beyond it are not.
 subroutine test_frazil_pressure(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -412,7 +444,8 @@ subroutine test_frazil_pressure(error)
   type(diabatic_aux_CS), pointer :: CS ! The control structure
   real, allocatable :: p_surf(:,:) ! The surface pressure [R L2 T-2 ~> Pa]
   real :: p_mid ! The pressure at the middle of the top layer [Pa]
-  real :: Tf ! The freezing point [degC]
+  real :: Tf, Tf3 ! The freezing points at the middle of the top and third layers [degC]
+  real :: frazil_mks ! The expected frazil [J m-2]
   integer :: is, js
 
   call test_fixture_init(fx, "diaaux_frazil_pressure", [ character(len=60) :: &
@@ -422,16 +455,42 @@ subroutine test_frazil_pressure(error)
   call init_aux(fx, CS)
   call set_up_state(fx, st)
   is = fx%G%isc ; js = fx%G%jsc
+  call check(error, (fx%G%mask2dT(is-1,js) > 0.0) .and. (fx%G%mask2dT(is-2,js) > 0.0), &
+             more="the halo points to the west are ocean points of the reentrant grid")
   allocate(p_surf(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=5.0e6*fx%US%Pa_to_RL2_T2)
   st%tv%T(:,:,:) = 5.0 * fx%US%degC_to_C
+  ! Column 1 has a cold top layer and column 3 a cold third layer.  The halo point next to column 1 is cold and
+  ! within the halo width of 1, and the one beyond it is cold and outside that width.
   st%tv%T(is,js,1) = -5.0 * fx%US%degC_to_C
+  st%tv%T(is+2,js,3) = -5.0 * fx%US%degC_to_C
+  st%tv%T(is-1,js,1) = -5.0 * fx%US%degC_to_C
+  st%tv%T(is-2,js,1) = -5.0 * fx%US%degC_to_C
   call make_frazil(st%h, st%tv, fx%G, fx%GV, fx%US, CS, p_surf=p_surf, halo=1)
   p_mid = 5.0e6 + 0.5 * g_mks(fx) * rho0_mks(fx) * layer_m
   Tf = Tfreeze_slope * S_ref - 7.5e-8 * p_mid
   call check_real(error, st%tv%T(is,js,1) * fx%US%C_to_degC, Tf, thr=1.0e-12, &
                   more="cold surface water is warmed to the freezing point at the mid-layer pressure")
-  call check(error, st%tv%frazil(is,js) > 0.0, more="frazil is formed")
+  frazil_mks = Cp_mks * rho0_mks(fx) * layer_m * (Tf + 5.0)
+  call check_real(error, st%tv%frazil(is,js) * (fx%US%Q_to_J_kg * fx%US%R_to_kg_m3 * fx%US%Z_to_m), frazil_mks, &
+                  thr=1.0e-10*frazil_mks, more="frazil of a cold surface layer [J m-2]")
   call check_real(error, st%tv%T(is+1,js,1) * fx%US%C_to_degC, 5.0, thr=1.0e-13, more="warm water is unchanged")
+  ! The middle of the third layer is 2.5 layers, or 50 m, below the surface.
+  p_mid = 5.0e6 + g_mks(fx) * rho0_mks(fx) * (2.5 * layer_m)
+  Tf3 = Tfreeze_slope * S_ref - 7.5e-8 * p_mid
+  call check_real(error, st%tv%T(is+2,js,3) * fx%US%C_to_degC, Tf3, thr=1.0e-12, &
+                  more="a cold third layer is warmed to the freezing point at its mid-layer pressure")
+  call check_real(error, st%tv%T(is+2,js,2) * fx%US%C_to_degC, 5.0 - (Tf3 + 5.0), thr=1.0e-12, &
+                  more="the layer above the cold third layer takes the heat needed")
+  call check_real(error, st%tv%frazil(is+2,js), 0.0, thr=1.0e-6 * fx%US%J_kg_to_Q * fx%US%R_to_kg_m3 * fx%US%m_to_Z, &
+                  more="no frazil is left when the layer above takes the heat")
+  ! Within the halo the point is treated like an interior point, and beyond the halo it is left alone.
+  call check_real(error, st%tv%T(is-1,js,1) * fx%US%C_to_degC, Tf, thr=1.0e-12, &
+                  more="a cold point within the halo width is warmed to the freezing point")
+  call check_real(error, st%tv%frazil(is-1,js) * (fx%US%Q_to_J_kg * fx%US%R_to_kg_m3 * fx%US%Z_to_m), frazil_mks, &
+                  thr=1.0e-10*frazil_mks, more="frazil is formed within the halo width [J m-2]")
+  call check_real(error, st%tv%T(is-2,js,1) * fx%US%C_to_degC, -5.0, thr=0.0, &
+                  more="a cold point beyond the halo width is left alone")
+  call check_real(error, st%tv%frazil(is-2,js), 0.0, thr=0.0, more="no frazil is formed beyond the halo width")
   call clean_up_state(st)
   call diabatic_aux_end(CS)
   call test_fixture_end(fx)
@@ -519,7 +578,13 @@ subroutine test_diffuse(error)
 end subroutine test_diffuse
 
 !> For a weak diffusivity the implicit solution is the explicit one to first order in the mixing: the change of a
-!! layer is the divergence of the diffusive flux, with T = k**2/2 degC giving a second difference of 1 degC.
+!! layer is the divergence of the diffusive flux, Kd dt / h_k (dT_below / dz_below - dT_above / dz_above), where dz
+!! is the vertical distance between the centers of the layers.  With T = k**2/2 degC and layers 20 m thick in a
+!! Boussinesq model this is Kd dt / 20**2 times the second difference of 1 degC.  In a model that is not Boussinesq
+!! the specific volume of each layer is set from the linear equation of state, so that the vertical extent of a
+!! layer of 20 m Rho0 kg m-2 is 20 Rho0 / rho(k) m, and the interface distances are found from these.  The unit
+!! tests are not built with OpenMP; in an OpenMP build dz_neglect and tv are private and uninitialized in the
+!! loop of differential_diffuse_T_S, so the model that is not Boussinesq stops in thickness_to_dz (issue #219).
 subroutine test_diffuse_explicit(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -527,29 +592,56 @@ subroutine test_diffuse_explicit(error)
   real, allocatable :: T1(:,:,:), S1(:,:,:), Kd_T(:,:,:), Kd_S(:,:,:)
                          ! The final temperature [C ~> degC] and salinity [S ~> ppt], and the
                          ! diffusivities [H Z T-1 ~> m2 s-1 or kg m-1 s-1]
+  real :: T_k(5), S_k(5) ! The initial temperature [degC] and salinity [ppt] of each layer
+  real :: dz_k(5) ! The vertical extent of each layer [m]
   real :: dT_mks ! The expected temperature change [degC]
+  real :: dS_mks ! The expected salinity change [ppt]
   integer :: k, is, js, nz
 
   call test_fixture_init(fx, "diaaux_diffuse_explicit", eos_lines)
   call set_up_state(fx, st)
   is = fx%G%isc ; js = fx%G%jsc ; nz = fx%GV%ke
   do k=1,nz
-    st%tv%T(:,:,k) = 0.5 * real(k)**2 * fx%US%degC_to_C
-    st%tv%S(:,:,k) = (35.0 - 0.25 * real(k)**2) * fx%US%ppt_to_S
+    T_k(k) = 0.5 * real(k)**2 ; S_k(k) = 35.0 - 0.25 * real(k)**2
+    st%tv%T(:,:,k) = T_k(k) * fx%US%degC_to_C
+    st%tv%S(:,:,k) = S_k(k) * fx%US%ppt_to_S
+    dz_k(k) = layer_m
   enddo
+  if (.not.fx%GV%Boussinesq) then
+    allocate(st%tv%SpV_avg(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, nz))
+    do k=1,nz
+      st%tv%SpV_avg(:,:,k) = fx%US%R_to_kg_m3 / rho_lin(T_k(k), S_k(k))
+      dz_k(k) = layer_m * rho0_mks(fx) / rho_lin(T_k(k), S_k(k))
+    enddo
+    st%tv%valid_SpV_halo = min(fx%G%isc - fx%G%isd, fx%G%jsc - fx%G%jsd)
+  endif
   allocate(Kd_T(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, nz+1), source=1.0e-4*fx%GV%m2_s_to_HZ_T)
   allocate(Kd_S(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, nz+1), source=2.0e-4*fx%GV%m2_s_to_HZ_T)
   T1 = st%tv%T ; S1 = st%tv%S
   call differential_diffuse_T_S(st%h, T1, S1, Kd_T, Kd_S, st%tv, 100.0*fx%US%s_to_T, fx%G, fx%GV)
-  ! dT = Kd dt / dz**2 * (second difference) = 1e-4 * 100 / 20**2 * 1 degC
-  dT_mks = 1.0e-4 * 100.0 / layer_m**2
-  call check_real(error, (T1(is,js,3) - st%tv%T(is,js,3)) * fx%US%C_to_degC, dT_mks, thr=1.0e-3*dT_mks, &
+  ! In a Boussinesq model, dT = Kd dt / dz**2 * (second difference) = 1e-4 * 100 / 20**2 * 1 degC.
+  dT_mks = (1.0e-4 * 100.0 / layer_m) * ((T_k(4) - T_k(3)) / (0.5*(dz_k(3) + dz_k(4))) - &
+                                         (T_k(3) - T_k(2)) / (0.5*(dz_k(2) + dz_k(3))))
+  dS_mks = (2.0e-4 * 100.0 / layer_m) * ((S_k(4) - S_k(3)) / (0.5*(dz_k(3) + dz_k(4))) - &
+                                         (S_k(3) - S_k(2)) / (0.5*(dz_k(2) + dz_k(3))))
+  if (fx%GV%Boussinesq) &
+    call check_real(error, dT_mks, 1.0e-4 * 100.0 / layer_m**2, thr=1.0e-12*dT_mks, &
+                    more="the expected change is Kd dt / dz**2 times the second difference [degC]")
+  call check_real(error, (T1(is,js,3) - st%tv%T(is,js,3)) * fx%US%C_to_degC, dT_mks, thr=1.0e-3*abs(dT_mks), &
                   more="temperature change of an interior layer is the explicit diffusion tendency [degC]")
-  call check_real(error, (S1(is,js,3) - st%tv%S(is,js,3)) * fx%US%S_to_ppt, -2.0*dT_mks*0.5, thr=1.0e-3*dT_mks, &
+  call check_real(error, (S1(is,js,3) - st%tv%S(is,js,3)) * fx%US%S_to_ppt, dS_mks, thr=1.0e-3*abs(dS_mks), &
                   more="salinity change of an interior layer is the explicit diffusion tendency [ppt]")
   call clean_up_state(st)
   call test_fixture_end(fx)
 end subroutine test_diffuse_explicit
+
+!> The density of water with the linear equation of state of the tests [kg m-3]
+real function rho_lin(T, S)
+  real, intent(in) :: T !< The temperature [degC]
+  real, intent(in) :: S !< The salinity [ppt]
+
+  rho_lin = (1000.0 - 0.2*T) + 0.8*S
+end function rho_lin
 
 !> Where the salinity is below the minimum, salt is moved down from the layers above (which are not changed if
 !! they have enough) and any salt that cannot be found in the column is recorded as a deficit, so that the change in
@@ -679,6 +771,103 @@ subroutine test_tridiag(error)
   call clean_up_state(st)
   call test_fixture_end(fx)
 end subroutine test_tridiag
+
+!> The new thicknesses that go with entrainment from above (ea) and below (eb), with the layer thicknesses before
+!! the entrainment, hold: layer k gains ea(k) from layer k-1 and eb(k) from layer k+1, and loses eb(k-1) to layer
+!! k-1 and ea(k+1) to layer k+1, so h_new(k) = hold(k) + ea(k) + eb(k) - eb(k-1) - ea(k+1).  The entrainment of
+!! the top layer from above and of the bottom layer from below are taken to be zero.
+subroutine entrained_thickness(nz, hold, ea, eb, h_new)
+  integer, intent(in)  :: nz        !< The number of layers
+  real,    intent(in)  :: hold(nz)  !< The thicknesses before entrainment [H ~> m or kg m-2]
+  real,    intent(in)  :: ea(nz)    !< The entrainment from the layer above [H ~> m or kg m-2]
+  real,    intent(in)  :: eb(nz)    !< The entrainment from the layer below [H ~> m or kg m-2]
+  real,    intent(out) :: h_new(nz) !< The thicknesses after entrainment [H ~> m or kg m-2]
+  integer :: k
+
+  do k=1,nz
+    h_new(k) = hold(k)
+    if (k > 1) h_new(k) = (h_new(k) + ea(k)) - eb(k-1)
+    if (k < nz) h_new(k) = (h_new(k) + eb(k)) - ea(k+1)
+  enddo
+end subroutine entrained_thickness
+
+!> With entrainment that is not the same in both directions across an interface, the layer thicknesses change, and
+!! triDiagTS conserves the heat and salt of a column with the new thicknesses.  With entrainment only from above
+!! into the second layer, or only from below into the top layer, the layer that entrains becomes the
+!! thickness-weighted mean of its own water and the water it entrains, and the other layers do not change.
+subroutine test_tridiag_asymmetric(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(dia_state), target :: st ! The state
+  real, allocatable :: ea(:,:,:), eb(:,:,:) ! Entrainment from above and below [H ~> m or kg m-2]
+  real, allocatable :: T0(:,:,:), S0(:,:,:), T1(:,:,:), S1(:,:,:)
+                         ! The initial and final temperature [C ~> degC] and salinity [S ~> ppt]
+  real :: h_new(5) ! The thicknesses after entrainment [H ~> m or kg m-2]
+  real :: heat_new, heat_old ! The column heat contents after and before entrainment [C H ~> degC m or degC kg m-2]
+  real :: salt_new, salt_old ! The column salt contents after and before entrainment [S H ~> ppt m or ppt kg m-2]
+  real :: e_m ! The entrainment in the cases with a single exchange [m]
+  integer :: i, j, k, is, ie, js, je, nz
+
+  call test_fixture_init(fx, "diaaux_tridiag_asym", eos_lines)
+  call set_up_state(fx, st)
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec ; nz = fx%GV%ke
+  call set_profiles(fx, st)
+  T0 = st%tv%T ; S0 = st%tv%S
+  allocate(ea(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, nz), source=0.0)
+  allocate(eb(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, nz), source=0.0)
+  e_m = 5.0
+
+  ! The second layer entrains 5 m from the top layer, and nothing moves upward.
+  ea(:,:,2) = e_m * fx%GV%m_to_H
+  T1 = T0 ; S1 = S0
+  call triDiagTS(fx%G, fx%GV, is, ie, js, je, st%h, ea, eb, T1, S1)
+  call check_real(error, T1(is,js,2) * fx%US%C_to_degC, &
+                  (layer_m * T0(is,js,2) + e_m * T0(is,js,1)) * fx%US%C_to_degC / (layer_m + e_m), thr=1.0e-12, &
+                  more="the second layer mixes with the water it entrains from above [degC]")
+  call check_real(error, S1(is,js,2) * fx%US%S_to_ppt, &
+                  (layer_m * S0(is,js,2) + e_m * S0(is,js,1)) * fx%US%S_to_ppt / (layer_m + e_m), thr=1.0e-12, &
+                  more="the second layer mixes with the salt it entrains from above [ppt]")
+  do k=1,nz ; if (k /= 2) then
+    call check_real(error, T1(is,js,k) * fx%US%C_to_degC, T0(is,js,k) * fx%US%C_to_degC, thr=1.0e-12, &
+                    more="layers that entrain nothing keep their temperature [degC]")
+  endif ; enddo
+
+  ! The top layer entrains 5 m from the second layer, and nothing moves downward.
+  ea(:,:,:) = 0.0 ; eb(:,:,1) = e_m * fx%GV%m_to_H
+  T1 = T0 ; S1 = S0
+  call triDiagTS(fx%G, fx%GV, is, ie, js, je, st%h, ea, eb, T1, S1)
+  call check_real(error, T1(is,js,1) * fx%US%C_to_degC, &
+                  (layer_m * T0(is,js,1) + e_m * T0(is,js,2)) * fx%US%C_to_degC / (layer_m + e_m), thr=1.0e-12, &
+                  more="the top layer mixes with the water it entrains from below [degC]")
+  do k=2,nz
+    call check_real(error, T1(is,js,k) * fx%US%C_to_degC, T0(is,js,k) * fx%US%C_to_degC, thr=1.0e-12, &
+                    more="layers that entrain nothing keep their temperature [degC]")
+  enddo
+
+  ! Layers of different thicknesses with different entrainment in each direction across every interface
+  do k=1,nz ; st%h(:,:,k) = (5.0 + 5.0*real(k)) * fx%GV%m_to_H ; enddo
+  ea(:,:,:) = 0.0 ; eb(:,:,:) = 0.0
+  ea(:,:,2) = 3.0 * fx%GV%m_to_H ; ea(:,:,3) = 1.0 * fx%GV%m_to_H
+  ea(:,:,4) = 4.0 * fx%GV%m_to_H ; ea(:,:,5) = 2.0 * fx%GV%m_to_H
+  eb(:,:,1) = 2.0 * fx%GV%m_to_H ; eb(:,:,2) = 5.0 * fx%GV%m_to_H
+  eb(:,:,3) = 1.5 * fx%GV%m_to_H ; eb(:,:,4) = 0.5 * fx%GV%m_to_H
+  T1 = T0 ; S1 = S0
+  call triDiagTS(fx%G, fx%GV, is, ie, js, je, st%h, ea, eb, T1, S1)
+  do j=js,je ; do i=is,ie
+    call entrained_thickness(nz, st%h(i,j,:), ea(i,j,:), eb(i,j,:), h_new)
+    heat_new = 0.0 ; heat_old = 0.0 ; salt_new = 0.0 ; salt_old = 0.0
+    do k=1,nz
+      heat_new = heat_new + h_new(k) * T1(i,j,k) ; heat_old = heat_old + st%h(i,j,k) * T0(i,j,k)
+      salt_new = salt_new + h_new(k) * S1(i,j,k) ; salt_old = salt_old + st%h(i,j,k) * S0(i,j,k)
+    enddo
+    call check_real(error, heat_new, heat_old, thr=rel_tol*abs(heat_old), &
+                    more="triDiagTS conserves heat with the new thicknesses of asymmetric entrainment")
+    call check_real(error, salt_new, salt_old, thr=rel_tol*abs(salt_old), &
+                    more="triDiagTS conserves salt with the new thicknesses of asymmetric entrainment")
+  enddo ; enddo
+  call clean_up_state(st)
+  call test_fixture_end(fx)
+end subroutine test_tridiag_asymmetric
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Velocities at tracer points
@@ -810,6 +999,92 @@ subroutine test_uv_at_h_mixing(error)
   call test_fixture_end(fx)
 end subroutine test_uv_at_h_mixing
 
+!> With entrainment that is not the same in both directions across an interface, the velocities at tracer points
+!! conserve the transport with the new thicknesses, h_new(k) = h(k) + ea(k) + eb(k) - eb(k-1) - ea(k+1), and a
+!! layer that entrains only from above, or only from below, has the thickness-weighted mean of its own velocity and
+!! that of the water it entrains.
+subroutine test_uv_at_h_asymmetric(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(dia_state), target :: st ! The state
+  real, allocatable :: u(:,:,:), v(:,:,:) ! The velocities on the faces [L T-1 ~> m s-1]
+  real, allocatable :: u_h(:,:,:), v_h(:,:,:) ! The velocities at tracer points [L T-1 ~> m s-1]
+  real, allocatable :: u_0(:,:,:), v_0(:,:,:) ! The velocities at tracer points without mixing [L T-1 ~> m s-1]
+  real, allocatable :: ea(:,:,:), eb(:,:,:) ! Entrainment from above and below [H ~> m or kg m-2]
+  real :: h_new(5) ! The thicknesses after entrainment [H ~> m or kg m-2]
+  real :: trans_u, trans_u0, trans_v, trans_v0 ! Transports with and without mixing [H L T-1 ~> m2 s-1 or kg m-1 s-1]
+  real :: e_m ! The entrainment in the cases with a single exchange [m]
+  integer :: i, j, k, is, ie, js, je, nz
+
+  call test_fixture_init(fx, "diaaux_uv_at_h_asym", eos_lines)
+  call set_up_state(fx, st)
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec ; nz = fx%GV%ke
+  allocate(u(fx%G%IsdB:fx%G%IedB, fx%G%jsd:fx%G%jed, nz), source=0.0)
+  allocate(v(fx%G%isd:fx%G%ied, fx%G%JsdB:fx%G%JedB, nz), source=0.0)
+  allocate(u_h(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, nz), source=0.0)
+  allocate(v_h(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, nz), source=0.0)
+  allocate(u_0(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, nz), source=0.0)
+  allocate(v_0(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, nz), source=0.0)
+  allocate(ea(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, nz), source=0.0)
+  allocate(eb(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, nz), source=0.0)
+  do k=1,nz
+    u(:,:,k) = (0.1*real(k) + 0.01*real(k)**2) * fx%US%m_s_to_L_T
+    v(:,:,k) = (-0.2 + 0.05*real(k)) * fx%US%m_s_to_L_T
+  enddo
+  call find_uv_at_h(u, v, st%h, u_0, v_0, fx%G, fx%GV, fx%US)
+  e_m = 5.0
+
+  ! The second layer entrains 5 m from the top layer, and nothing moves upward.
+  ea(:,:,2) = e_m * fx%GV%m_to_H
+  call find_uv_at_h(u, v, st%h, u_h, v_h, fx%G, fx%GV, fx%US, ea, eb)
+  call check_real(error, u_h(is,js,2) * fx%US%L_T_to_m_s, &
+                  (layer_m * u_0(is,js,2) + e_m * u_0(is,js,1)) * fx%US%L_T_to_m_s / (layer_m + e_m), thr=1.0e-12, &
+                  more="u in a layer that entrains from above is the mean of its own and the entrained u [m s-1]")
+  call check_real(error, v_h(is,js+1,2) * fx%US%L_T_to_m_s, &
+                  (layer_m * v_0(is,js+1,2) + e_m * v_0(is,js+1,1)) * fx%US%L_T_to_m_s / (layer_m + e_m), &
+                  thr=1.0e-12, &
+                  more="v in a layer that entrains from above is the mean of its own and the entrained v [m s-1]")
+  do k=1,nz ; if (k /= 2) then
+    call check_real(error, u_h(is,js,k) * fx%US%L_T_to_m_s, u_0(is,js,k) * fx%US%L_T_to_m_s, thr=1.0e-12, &
+                    more="u is unchanged in layers that entrain nothing [m s-1]")
+  endif ; enddo
+
+  ! The top layer entrains 5 m from the second layer, and nothing moves downward.
+  ea(:,:,:) = 0.0 ; eb(:,:,1) = e_m * fx%GV%m_to_H
+  call find_uv_at_h(u, v, st%h, u_h, v_h, fx%G, fx%GV, fx%US, ea, eb)
+  call check_real(error, u_h(is,js,1) * fx%US%L_T_to_m_s, &
+                  (layer_m * u_0(is,js,1) + e_m * u_0(is,js,2)) * fx%US%L_T_to_m_s / (layer_m + e_m), thr=1.0e-12, &
+                  more="u in a layer that entrains from below is the mean of its own and the entrained u [m s-1]")
+  do k=2,nz
+    call check_real(error, u_h(is,js,k) * fx%US%L_T_to_m_s, u_0(is,js,k) * fx%US%L_T_to_m_s, thr=1.0e-12, &
+                    more="u is unchanged in layers that entrain nothing [m s-1]")
+  enddo
+
+  ! Layers of different thicknesses with different entrainment in each direction across every interface
+  do k=1,nz ; st%h(:,:,k) = (5.0 + 5.0*real(k)) * fx%GV%m_to_H ; enddo
+  call find_uv_at_h(u, v, st%h, u_0, v_0, fx%G, fx%GV, fx%US)
+  ea(:,:,:) = 0.0 ; eb(:,:,:) = 0.0
+  ea(:,:,2) = 3.0 * fx%GV%m_to_H ; ea(:,:,3) = 1.0 * fx%GV%m_to_H
+  ea(:,:,4) = 4.0 * fx%GV%m_to_H ; ea(:,:,5) = 2.0 * fx%GV%m_to_H
+  eb(:,:,1) = 2.0 * fx%GV%m_to_H ; eb(:,:,2) = 5.0 * fx%GV%m_to_H
+  eb(:,:,3) = 1.5 * fx%GV%m_to_H ; eb(:,:,4) = 0.5 * fx%GV%m_to_H
+  call find_uv_at_h(u, v, st%h, u_h, v_h, fx%G, fx%GV, fx%US, ea, eb)
+  do j=js,je ; do i=is,ie
+    call entrained_thickness(nz, st%h(i,j,:), ea(i,j,:), eb(i,j,:), h_new)
+    trans_u = 0.0 ; trans_u0 = 0.0 ; trans_v = 0.0 ; trans_v0 = 0.0
+    do k=1,nz
+      trans_u = trans_u + h_new(k) * u_h(i,j,k) ; trans_u0 = trans_u0 + st%h(i,j,k) * u_0(i,j,k)
+      trans_v = trans_v + h_new(k) * v_h(i,j,k) ; trans_v0 = trans_v0 + st%h(i,j,k) * v_0(i,j,k)
+    enddo
+    call check_real(error, trans_u, trans_u0, thr=rel_tol*abs(trans_u0), &
+                    more="asymmetric entrainment conserves the u transport with the new thicknesses")
+    call check_real(error, trans_v, trans_v0, thr=rel_tol*abs(trans_v0), &
+                    more="asymmetric entrainment conserves the v transport with the new thicknesses")
+  enddo ; enddo
+  call clean_up_state(st)
+  call test_fixture_end(fx)
+end subroutine test_uv_at_h_asymmetric
+
 ! ----------------------------------------------------------------------------------------------------------------
 !  Surface fluxes
 ! ----------------------------------------------------------------------------------------------------------------
@@ -822,11 +1097,7 @@ subroutine set_up_fluxes(fx, fs, ePBL)
 
   call set_up_state(fx, fs%st)
   call allocate_forcing_type(fx%G, fs%fluxes, water=.true., heat=.true., salt=.true.)
-  if (present(ePBL)) then
-    call init_aux(fx, fs%CS, ePBL=ePBL)
-  else
-    call init_aux(fx, fs%CS)
-  endif
+  call init_aux(fx, fs%CS, ePBL)
   call opacity_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, fs%OCS, fs%optics)
 end subroutine set_up_fluxes
 
@@ -863,6 +1134,17 @@ real function heating_degC_m(fx, Q_W_m2)
 
   heating_degC_m = Q_W_m2 * dt_s / (Cp_mks * rho0_mks(fx))
 end function heating_degC_m
+
+!> The thickness of the mass of salt that a salt flux brings into the ocean in a time step [m].  Without the
+!! Boussinesq approximation extractFluxes1d adds the mass of the salt to the water that enters the top layer, as
+!! though it had no salt, while the salt is added separately, but a Boussinesq model does not add the mass of salt.
+real function salt_mass_m(fx, F_kg_m2_s)
+  type(test_fixture_type), intent(in) :: fx !< The model setup
+  real,                    intent(in) :: F_kg_m2_s !< The salt flux [kg m-2 s-1]
+
+  salt_mass_m = 0.0
+  if (.not.fx%GV%Boussinesq) salt_mass_m = F_kg_m2_s * dt_s / rho0_mks(fx)
+end function salt_mass_m
 
 !> Heating of the top layer by a surface heat flux with no penetrating shortwave radiation warms only that layer, by
 !! the flux times the time step divided by its heat capacity.  Zero fluxes change nothing.
@@ -1077,47 +1359,83 @@ subroutine test_fluxes_cfl(error)
   call test_fixture_end(fx)
 end subroutine test_fluxes_cfl
 
-!> When fluxes over land are not ignored, evaporation that exceeds what the layers can supply in every column is
-!! reported as a number of groundings (more of them than the five that are listed in the warnings).  The layers lose
-!! their CFL limit, and the surplus that was not removed is recorded as the mass created in each column.
+!> When fluxes over land are not ignored, evaporation that exceeds what the layers can supply is reported as mass
+!! created in a warning for each column (up to five of them, and then a count of the rest).  These warnings are
+!! written to the log but are not checked here.  Each layer loses its CFL limit, and the surplus that could not be
+!! removed is not applied.  The surplus is recorded in the created_H diagnostic, which is checked in
+!! test_flux_diags, as the diagnostic is only registered in the program that runs that test.
 subroutine test_fluxes_grounding(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(flux_setup), target :: fs ! The state, fluxes and control structure
-  integer :: i, j, k, is, ie, js, je
+  real :: surplus(4,3) ! The evaporation in each column that the layers cannot supply [m]
 
   call test_fixture_init(fx, "diaaux_flux_ground", [ eos_lines, optics_lines ])
   call set_up_fluxes(fx, fs, ePBL=.true.)
-  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
-  call check(error, (ie-is+1)*(je-js+1) > 5, more="the grid has more columns than the listed groundings")
   call check(error, .not.fs%CS%ignore_fluxes_over_land, more="fluxes over land are not ignored")
-  fs%fluxes%evap(:,:) = -15.0 * rho0_mks(fx) / dt_s * fx%US%kg_m3_to_R * fx%US%m_to_Z * fx%US%T_to_s
+  call set_grounding_evap(fx, fs, surplus)
   call apply_fluxes(fx, fs, 0, .false., 0.1, 0.001)
-  do j=js,je ; do i=is,ie
-    do k=1,5
-      call check_real(error, fs%st%h(i,j,k) * fx%GV%H_to_m, 18.0, thr=1.0e-11, &
-                      more="each layer loses its CFL limit when the layers cannot supply the evaporation [m]")
-    enddo
-  enddo ; enddo
-  if (fs%CS%id_createdH > 0) then
-    call check_real(error, fs%CS%createdH(is,js) * fx%GV%H_to_m * fx%US%s_to_T, 5.0 / dt_s, thr=1.0e-9/dt_s, &
-                    more="the surplus of 5 m is recorded as created mass [m s-1]")
-    call check_real(error, fs%CS%createdH(ie,je) * fx%GV%H_to_m * fx%US%s_to_T, 5.0 / dt_s, thr=1.0e-9/dt_s, &
-                    more="the surplus is recorded in the last column [m s-1]")
-  endif
+  call check_grounding_thicknesses(error, fx, fs)
   call tear_down_fluxes(fs)
   call test_fixture_end(fx)
 end subroutine test_fluxes_grounding
 
+!> Set evaporation that removes 5 m from the first column and 10 m plus a surplus of (i - is) + 4 (j - js) m,
+!! which the layers cannot supply at a CFL limit of 0.1, from the other columns, with no other fluxes.
+subroutine set_grounding_evap(fx, fs, surplus)
+  type(test_fixture_type), intent(in)    :: fx !< The model setup
+  type(flux_setup),        intent(inout) :: fs !< The setup, whose fluxes are set
+  real,                    intent(out)   :: surplus(4,3) !< The evaporation in each column that the layers
+                                                         !! cannot supply [m]
+  real :: unit_flux ! A conversion from kg m-2 s-1 to the internal flux units [R Z T-1 kg-1 m2 s]
+  integer :: i, j, is, ie, js, je
+
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
+  unit_flux = fx%US%kg_m3_to_R * fx%US%m_to_Z * fx%US%T_to_s
+  do j=js,je ; do i=is,ie
+    surplus(i-is+1,j-js+1) = real((i-is) + 4*(j-js))
+    fs%fluxes%evap(i,j) = -(10.0 + surplus(i-is+1,j-js+1)) * rho0_mks(fx) / dt_s * unit_flux
+  enddo ; enddo
+  surplus(1,1) = 0.0
+  fs%fluxes%evap(is,js) = -5.0 * rho0_mks(fx) / dt_s * unit_flux
+end subroutine set_grounding_evap
+
+!> Check the layer thicknesses after the evaporation of set_grounding_evap has been applied to layers that were
+!! each layer_m thick: the first column loses 2 m, 2 m and 1 m from its top three layers, and in the other columns,
+!! where the layers cannot supply the evaporation, each layer loses its CFL limit of 2 m.
+subroutine check_grounding_thicknesses(error, fx, fs)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  type(test_fixture_type),       intent(in)    :: fx !< The model setup
+  type(flux_setup),              intent(in)    :: fs !< The setup
+  real :: expected_h(5) ! The expected layer thicknesses of the first column [m]
+  integer :: i, j, k, is, ie, js, je
+
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
+  call check(error, (ie-is+1)*(je-js+1) > 6, more="the grid has more groundings than the five that are listed")
+  expected_h(:) = [18.0, 18.0, 19.0, 20.0, 20.0]
+  do k=1,5
+    call check_real(error, fs%st%h(is,js,k) * fx%GV%H_to_m, expected_h(k), thr=1.0e-11, &
+                    more="a column that can supply the evaporation loses it from the top layers [m]")
+  enddo
+  do j=js,je ; do i=is,ie ; if ((i /= is) .or. (j /= js)) then
+    do k=1,5
+      call check_real(error, fs%st%h(i,j,k) * fx%GV%H_to_m, 18.0, thr=1.0e-11, &
+                      more="each layer loses its CFL limit when the layers cannot supply the evaporation [m]")
+    enddo
+  endif ; enddo ; enddo
+end subroutine check_grounding_thicknesses
+
 !> A salt flux into the ocean raises the salinity of the top layer by the flux over the layer thickness.  A flux
 !! that removes salt cannot remove more than SALT_EXTRACTION_LIMIT of the salt of a layer, and what is left is taken
-!! from the layers below.
+!! from the layers below.  Without the Boussinesq approximation the mass of the salt is also added to or removed
+!! from the top layer.
 subroutine test_fluxes_salt(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(flux_setup), target :: fs ! The state, fluxes and control structure
   real :: F_neg ! The salt flux that removes 1.4 times the salt of the top layer [R Z T-1 ~> kg m-2 s-1]
   real :: salt0 ! The initial salt of the first column [S H ~> ppt m or ppt kg m-2]
+  real :: m_in, m_out ! The thicknesses of the salt that enters the first column and leaves the second [m]
   integer :: k, is, js
 
   call test_fixture_init(fx, "diaaux_flux_salt", [ eos_lines, optics_lines, [ character(len=60) :: &
@@ -1129,10 +1447,14 @@ subroutine test_fluxes_salt(error)
   F_neg = -1.4 * (fs%st%h(is,js,1) * fs%st%tv%S(is,js,1)) / &
           ((1000.0 * fx%US%ppt_to_S) * (dt_s * fx%US%s_to_T) * fx%GV%RZ_to_H)
   fs%fluxes%salt_flux(is+1,:) = F_neg
+  m_in = salt_mass_m(fx, 1.0e-4)
+  m_out = -salt_mass_m(fx, F_neg * fx%US%RZ_T_to_kg_m2s)
   call apply_fluxes(fx, fs, 0, .false., 0.1, 0.001)
-  call check_real(error, (fs%st%tv%S(is,js,1) - S_ref * fx%US%ppt_to_S) * fx%US%S_to_ppt, &
-                  1000.0 * 1.0e-4 * dt_s / (rho0_mks(fx) * layer_m), thr=1.0e-11, &
+  call check_real(error, fs%st%tv%S(is,js,1) * fx%US%S_to_ppt, &
+                  (S_ref * layer_m + 1000.0 * 1.0e-4 * dt_s / rho0_mks(fx)) / (layer_m + m_in), thr=1.0e-11, &
                   more="a salt flux raises the salinity of the top layer by F dt / (rho0 h) [ppt]")
+  call check_real(error, fs%st%h(is,js,1) * fx%GV%H_to_m, layer_m + m_in, thr=1.0e-12, &
+                  more="the top layer gains the mass of the salt only without the Boussinesq approximation [m]")
   do k=2,fx%GV%ke
     call check_real(error, fs%st%tv%S(is,js,k) * fx%US%S_to_ppt, S_ref, thr=1.0e-13, &
                     more="deeper layers do not change with a salt input")
@@ -1140,8 +1462,8 @@ subroutine test_fluxes_salt(error)
   call check_real(error, (col_salt(fx, fs%st, is, js) - salt0) * fx%US%S_to_ppt * fx%GV%H_to_m, &
                   1000.0 * 1.0e-4 * dt_s / rho0_mks(fx), thr=1.0e-11, &
                   more="the column salt increases by the salt flux times the time step [ppt m]")
-  call check_real(error, fs%st%tv%S(is+1,js,1) * fx%US%S_to_ppt, 0.5 * S_ref, thr=1.0e-10, &
-                  more="the top layer loses at most half of its salt")
+  call check_real(error, fs%st%tv%S(is+1,js,1) * fx%US%S_to_ppt, 0.5 * S_ref * layer_m / (layer_m - m_out), &
+                  thr=1.0e-10, more="the top layer loses at most half of its salt")
   call check_real(error, fs%st%tv%S(is+1,js,2) * fx%US%S_to_ppt, 0.5 * S_ref, thr=1.0e-10, &
                   more="the second layer loses half of its salt")
   call check_real(error, fs%st%tv%S(is+1,js,3) * fx%US%S_to_ppt, 0.6 * S_ref, thr=1.0e-10, &
@@ -1311,7 +1633,8 @@ subroutine test_fluxes_energetics(error)
 end subroutine test_fluxes_energetics
 
 !> Where there is river runoff and DO_RIVERMIX is true, the energy for mixing the runoff down to RIVERMIX_DEPTH is
-!! added to the energy requirement of the top layer.
+!! added to the energy requirement of the top layer, which without the river mixing is that of mixing the added
+!! water through the layer.
 subroutine test_fluxes_rivermix(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1319,6 +1642,8 @@ subroutine test_fluxes_rivermix(error)
   type(optics_type), pointer :: optics_p ! A pointer to the optics
   real, allocatable :: cTKE(:,:,:), dSV_dT(:,:,:), dSV_dS(:,:,:)
                          ! The energetics [R Z3 T-2 ~> J m-2] and specific volume derivatives
+  real, allocatable :: T0(:,:,:), S0(:,:,:) ! The initial temperature [C ~> degC] and salinity [S ~> ppt]
+  real :: cTKE_mix ! The energy requirement of the top layer with river mixing [J m-2]
   real :: rho1, dSVdS, dh, river, mass, runoff
   integer :: is, js
 
@@ -1332,8 +1657,10 @@ subroutine test_fluxes_rivermix(error)
   allocate(dSV_dT(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), source=0.0)
   allocate(dSV_dS(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), source=0.0)
   optics_p => fs%optics
+  T0 = fs%st%tv%T ; S0 = fs%st%tv%S
   call applyBoundaryFluxesInOut(fs%CS, fx%G, fx%GV, fx%US, dt_s*fx%US%s_to_T, fs%fluxes, optics_p, 0, fs%st%h, &
                                 fs%st%tv, .false., 0.1, 0.001*fx%GV%m_to_H, cTKE, dSV_dT, dSV_dS, MLD_h=no_MLD)
+  cTKE_mix = cTKE(is,js,1) * (fx%US%R_to_kg_m3 * fx%US%Z_to_m**3 * fx%US%s_to_T**2)
   rho1 = 1000.0 - 0.2*12.0 + 0.8*S_ref
   dSVdS = -0.8 / rho1**2
   dh = runoff * dt_s / rho0_mks(fx)
@@ -1341,23 +1668,40 @@ subroutine test_fluxes_rivermix(error)
   ! the water that is added to the layer is as for any water that is added at the surface, here with no heating.
   river = -0.5 * 10.0 * dt_s * g_mks(fx) * rho0_mks(fx) * dSVdS * runoff * S_ref
   mass = 0.5 * g_mks(fx) * rho0_mks(fx)**2 * (layer_m * dh) * (S_ref * dSVdS)
-  call check_real(error, cTKE(is,js,1) * (fx%US%R_to_kg_m3 * fx%US%Z_to_m**3 * fx%US%s_to_T**2), river + mass, &
+  call check_real(error, cTKE_mix, river + mass, &
                   thr=1.0e-9*abs(river + mass), more="river mixing energy and the energy of the added water [J m-2]")
-  call check(error, river > 0.0, more="the river mixing energy is positive")
+
+  ! The same fluxes without the river mixing need only the energy to mix the added water, so the difference is
+  ! the river mixing energy.
+  fs%CS%do_rivermix = .false.
+  fs%st%tv%T(:,:,:) = T0(:,:,:) ; fs%st%tv%S(:,:,:) = S0(:,:,:) ; fs%st%h(:,:,:) = layer_m * fx%GV%m_to_H
+  call applyBoundaryFluxesInOut(fs%CS, fx%G, fx%GV, fx%US, dt_s*fx%US%s_to_T, fs%fluxes, optics_p, 0, fs%st%h, &
+                                fs%st%tv, .false., 0.1, 0.001*fx%GV%m_to_H, cTKE, dSV_dT, dSV_dS, MLD_h=no_MLD)
+  call check_real(error, cTKE(is,js,1) * (fx%US%R_to_kg_m3 * fx%US%Z_to_m**3 * fx%US%s_to_T**2), mass, &
+                  thr=1.0e-9*abs(mass), more="without river mixing only the added water is mixed [J m-2]")
+  call check_real(error, cTKE_mix - cTKE(is,js,1) * (fx%US%R_to_kg_m3 * fx%US%Z_to_m**3 * fx%US%s_to_T**2), river, &
+                  thr=1.0e-9*abs(river + mass), more="the river mixing adds the energy to mix the runoff down [J m-2]")
   call tear_down_fluxes(fs)
   call test_fixture_end(fx)
 end subroutine test_fluxes_rivermix
 
-!> The surface buoyancy flux of heating and fresh water in a Boussinesq model is
-!! (g/rho0) (dRho/dS S P / rho0 ... ) as for a linear equation of state: the heat flux Q gives
-!! -(g/rho0) (dRho/dT) Q / (rho0 Cp) and a freshwater flux P gives (g/rho0) (dRho/dS) S P / rho0.
+!> The surface buoyancy flux of a heat flux Q and a freshwater flux P with the linear equation of state is
+!! g (dSV/dT Q / Cp - dSV/dS S P), with the surface salinity S after the dilution by P, and dSV/dT = 0.2 / rho**2 and
+!! dSV/dS = -0.8 / rho**2.  In a Boussinesq model rho is the reference density, and in a model that is not
+!! Boussinesq it is the density of the surface water after the fluxes are applied, with its temperature raised by
+!! the heating of the top layer, which has been thickened by the precipitation.  The unit tests are not built
+!! with OpenMP; in an OpenMP build netPen_rate is a shared work array of the j-loop of applyBoundaryFluxesInOut, so
+!! this flux can take the shortwave of another row when the forcing varies with j (issue #220).
 subroutine test_fluxes_buoyancy(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(flux_setup), target :: fs ! The state, fluxes and control structure
   type(optics_type), pointer :: optics_p ! A pointer to the optics
   real, allocatable :: B(:,:) ! The surface buoyancy flux [Z2 T-3 ~> m2 s-3]
-  real :: B_exp, S1, dh
+  real :: B_exp ! The expected buoyancy flux [m2 s-3]
+  real :: S1, T1 ! The salinity [ppt] and temperature [degC] of the top layer after the fluxes are applied
+  real :: dh ! The thickness of the precipitation [m]
+  real :: rho_ref ! The density that is used for the buoyancy flux [kg m-3]
   integer :: is, js
 
   call test_fixture_init(fx, "diaaux_flux_buoyancy", [ eos_lines, optics_lines ])
@@ -1372,17 +1716,27 @@ subroutine test_fluxes_buoyancy(error)
                                 fs%st%tv, .false., 0.1, 0.001*fx%GV%m_to_H, SkinBuoyFlux=B, MLD_h=no_MLD)
   dh = 0.1 * dt_s / rho0_mks(fx)
   S1 = S_ref * layer_m / (layer_m + dh)
-  B_exp = (g_mks(fx) / rho0_mks(fx)) * (0.8 * S1 * 0.1 / rho0_mks(fx) + 0.2 * 100.0 / (rho0_mks(fx) * Cp_mks))
+  T1 = 12.0 + heating_degC_m(fx, 100.0) / (layer_m + dh)
+  call check_real(error, fs%st%tv%T(is,js,1) * fx%US%C_to_degC, T1, thr=1.0e-12, &
+                  more="the top layer is warmed after it is thickened by the precipitation [degC]")
+  if (fx%GV%Boussinesq .or. fx%GV%semi_Boussinesq) then
+    rho_ref = rho0_mks(fx)
+  else
+    rho_ref = rho_lin(T1, S1)
+  endif
+  B_exp = (g_mks(fx) / rho_ref**2) * (0.8 * S1 * 0.1 + 0.2 * 100.0 / Cp_mks)
   call check_real(error, B(is,js) * (fx%US%Z_to_m**2 * fx%US%s_to_T**3), B_exp, thr=1.0e-9*B_exp, &
                   more="surface buoyancy flux of heating and precipitation [m2 s-3]")
-  call check(error, B_exp > 0.0, more="heating and fresh water make the buoyancy flux positive (stabilizing)")
+  call check(error, B(is,js) > 0.0, more="heating and fresh water make the buoyancy flux positive (stabilizing)")
   call tear_down_fluxes(fs)
   call test_fixture_end(fx)
 end subroutine test_fluxes_buoyancy
 
 !> The salt that is rejected as brine is not added at the surface but is distributed over the layers with a profile
 !! that goes as the (n+1)th power of depth within the plume depth (here the mixed layer depth), and the rest goes into
-!! the layer below the plume.  The salt of the column then increases by the salt flux times the time step.
+!! the layer that contains the plume depth.  The salt of the column then increases by the salt flux times the time
+!! step.  Without the Boussinesq approximation the mass of the salt, but none of the salt, is added to the top layer
+!! first, so that the plume profile starts from a thicker top layer.
 subroutine test_fluxes_brine(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1392,6 +1746,7 @@ subroutine test_fluxes_brine(error)
   real :: added ! The salt added to a column [ppt m]
   real :: salt0(3) ! The initial salt content of the columns [S H ~> ppt m or ppt kg m-2]
   real :: f1, f2, f3 ! The fractions of the salt that go into each of the first three layers [nondim]
+  real :: h1 ! The thickness of the top layer after the mass of the salt is added [m]
   integer :: i, is, js
 
   call test_fixture_init(fx, "diaaux_flux_brine", [ eos_lines, optics_lines, [ character(len=60) :: &
@@ -1416,8 +1771,9 @@ subroutine test_fluxes_brine(error)
   enddo
   call check_real(error, (col_salt(fx, fs%st, is+2, js) - salt0(3)), 0.0, thr=1.0e-10*salt0(3), &
                   more="a column with no rejected salt keeps its salt")
-  f1 = (20.0/45.0)**6 ; f2 = (40.0/45.0)**6 - f1 ; f3 = 1.0 - (40.0/45.0)**6
-  call check_real(error, (fs%st%tv%S(is,js,1) - S_ref*fx%US%ppt_to_S) * fx%US%S_to_ppt, added * f1 / layer_m, &
+  h1 = layer_m + salt_mass_m(fx, 1.0e-4)
+  f1 = (h1/45.0)**6 ; f2 = ((h1 + layer_m)/45.0)**6 - f1 ; f3 = 1.0 - ((h1 + layer_m)/45.0)**6
+  call check_real(error, fs%st%tv%S(is,js,1) * fx%US%S_to_ppt, (S_ref * layer_m + added * f1) / h1, &
                   thr=1.0e-10*added, more="brine in the first layer follows the plume profile [ppt]")
   call check_real(error, (fs%st%tv%S(is,js,2) - S_ref*fx%US%ppt_to_S) * fx%US%S_to_ppt, added * f2 / layer_m, &
                   thr=1.0e-10*added, more="brine in the second layer follows the plume profile [ppt]")
@@ -1425,11 +1781,92 @@ subroutine test_fluxes_brine(error)
                   thr=1.0e-10*added, more="the rest of the brine goes into the layer that spans the plume depth [ppt]")
   call check_real(error, (fs%st%tv%S(is,js,4) - S_ref*fx%US%ppt_to_S) * fx%US%S_to_ppt, 0.0, thr=1.0e-12, &
                   more="no brine goes below the plume depth")
-  call check_real(error, (fs%st%tv%S(is+1,js,1) - S_ref*fx%US%ppt_to_S) * fx%US%S_to_ppt, added / layer_m, &
+  call check_real(error, fs%st%tv%S(is+1,js,1) * fx%US%S_to_ppt, (S_ref * layer_m + added) / h1, &
                   thr=1.0e-10*added, more="with no mixed layer all of the brine goes into the top layer [ppt]")
   call tear_down_fluxes(fs)
   call test_fixture_end(fx)
 end subroutine test_fluxes_brine
+
+!> Apply a salt flux of 1e-4 kg m-2 s-1 that is all rejected as brine in the first column, under a mixed layer that
+!! is 45 m deep, with the brine plume parameters of a test, and return the salt that is added to the column [ppt m],
+!! the salt flux times the time step that it is expected to be [ppt m], the changes in salinity of the top three
+!! layers of the first column [ppt], and the thickness of the mass of the salt that is added to the top layer [m].
+subroutine apply_brine(fx, fs, name, lines, added, added_exp, dS, m_salt)
+  type(test_fixture_type), target, intent(inout) :: fx !< The model setup
+  type(flux_setup),        target, intent(inout) :: fs !< The state, fluxes and control structure
+  character(len=*),        intent(in)    :: name     !< A name for the test
+  character(len=*),        intent(in)    :: lines(:) !< The brine plume parameters of the test
+  real,                    intent(out)   :: added    !< The change in the salt of the column [ppt m]
+  real,                    intent(out)   :: added_exp !< The salt flux times the time step [ppt m]
+  real,                    intent(out)   :: dS(3)    !< The changes in salinity of the top three layers [ppt]
+  real,                    intent(out)   :: m_salt   !< The thickness of the mass of salt that is added [m]
+  type(optics_type), pointer :: optics_p ! A pointer to the optics
+  real, pointer :: MLD(:,:) => NULL() ! The mixed layer thickness [H ~> m or kg m-2]
+  real :: salt0 ! The initial salt content of the column [S H ~> ppt m or ppt kg m-2]
+  integer :: is, js
+
+  call test_fixture_init(fx, name, [ eos_lines, optics_lines, [ character(len=60) :: 'DO_BRINE_PLUME = True' ], &
+                                     [ character(len=60) :: lines ] ])
+  call set_up_fluxes(fx, fs)
+  is = fx%G%isc ; js = fx%G%jsc
+  allocate(fs%fluxes%salt_left_behind(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  allocate(MLD(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=45.0*fx%GV%m_to_H)
+  fs%fluxes%salt_left_behind(is,:) = 1.0e-4 * fx%US%kg_m3_to_R * fx%US%m_to_Z * fx%US%T_to_s
+  fs%fluxes%salt_flux(is,:) = fs%fluxes%salt_left_behind(is,:)
+  salt0 = col_salt(fx, fs%st, is, js)
+  optics_p => fs%optics
+  call applyBoundaryFluxesInOut(fs%CS, fx%G, fx%GV, fx%US, dt_s*fx%US%s_to_T, fs%fluxes, optics_p, 0, fs%st%h, &
+                                fs%st%tv, .false., 0.1, 0.001*fx%GV%m_to_H, MLD_h=MLD)
+  added = (col_salt(fx, fs%st, is, js) - salt0) * fx%US%S_to_ppt * fx%GV%H_to_m
+  added_exp = 1000.0 * 1.0e-4 * dt_s / rho0_mks(fx)
+  m_salt = salt_mass_m(fx, 1.0e-4)
+  dS(1:3) = (fs%st%tv%S(is,js,1:3) - S_ref*fx%US%ppt_to_S) * fx%US%S_to_ppt
+  deallocate(MLD)
+  call tear_down_fluxes(fs)
+  call test_fixture_end(fx)
+end subroutine apply_brine
+
+!> With BRINE_PLUME_FRACTION = 0.5 half of the rejected salt is added at the surface, as other salt fluxes are, and
+!! the other half is spread by the plume, so the salt of the column still increases by the whole salt flux.  With
+!! BRINE_PLUME_MLD_FAC = 0.5 the plume depth is half of the 45 m mixed layer, 22.5 m, so the top layer gets the
+!! fraction (20/22.5)**6 of the brine and the rest goes into the second layer, which contains the plume depth.
+!! Without the Boussinesq approximation the top layer is first thickened by the mass of the salt.
+subroutine test_fluxes_brine_factors(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(flux_setup), target :: fs ! The state, fluxes and control structure
+  real :: added ! The salt added to the column [ppt m]
+  real :: added_exp ! The expected salt added to the column [ppt m]
+  real :: dS(3) ! The changes in salinity of the top three layers [ppt]
+  real :: m_salt ! The thickness of the mass of salt that is added to the top layer [m]
+  real :: f1, f2, f3 ! The fractions of the plume salt that go into each of the first three layers [nondim]
+  real :: h1 ! The thickness of the top layer after the mass of the salt is added [m]
+
+  call apply_brine(fx, fs, "diaaux_brine_fraction", ([ character(len=60) :: 'BRINE_PLUME_FRACTION = 0.5' ]), &
+                   added, added_exp, dS, m_salt)
+  call check_real(error, added, added_exp, thr=1.0e-10*added_exp, &
+                  more="with half of the brine in the plume the column salt increases by the whole salt flux [ppt m]")
+  h1 = layer_m + m_salt
+  f1 = (h1/45.0)**6 ; f2 = ((h1 + layer_m)/45.0)**6 - f1 ; f3 = 1.0 - ((h1 + layer_m)/45.0)**6
+  call check_real(error, dS(1), (S_ref * layer_m + (0.5*added_exp + 0.5*added_exp*f1)) / h1 - S_ref, &
+                  thr=1.0e-10*added_exp, &
+                  more="the top layer gets the half of the salt at the surface and its share of the plume [ppt]")
+  call check_real(error, dS(2), 0.5*added_exp*f2 / layer_m, thr=1.0e-10*added_exp, &
+                  more="the second layer gets its share of half of the salt [ppt]")
+  call check_real(error, dS(3), 0.5*added_exp*f3 / layer_m, thr=1.0e-10*added_exp, &
+                  more="the third layer gets the rest of half of the salt [ppt]")
+
+  call apply_brine(fx, fs, "diaaux_brine_mld_fac", ([ character(len=60) :: 'BRINE_PLUME_MLD_FAC = 0.5' ]), &
+                   added, added_exp, dS, m_salt)
+  call check_real(error, added, added_exp, thr=1.0e-10*added_exp, &
+                  more="with a shallower plume the column salt increases by the salt flux [ppt m]")
+  f1 = (h1/22.5)**6
+  call check_real(error, dS(1), (S_ref * layer_m + added_exp*f1) / h1 - S_ref, thr=1.0e-10*added_exp, &
+                  more="the top layer gets the fraction (20/22.5)**6 of the brine [ppt]")
+  call check_real(error, dS(2), added_exp*(1.0 - f1) / layer_m, thr=1.0e-10*added_exp, &
+                  more="the rest of the brine goes into the second layer, which contains the plume depth [ppt]")
+  call check_real(error, dS(3), 0.0, thr=1.0e-12, more="no brine goes below the plume depth [ppt]")
+end subroutine test_fluxes_brine_factors
 
 !> The diagnostics of the shortwave heating, brine plume and mass creation are registered, and are those that
 !! follow from the fluxes.  The heating of the layers by penetrating shortwave radiation is the exponential absorption
@@ -1438,6 +1875,8 @@ end subroutine test_fluxes_brine
 !! 0.4 of the shortwave flux (the longwave flux is not included).  The distribution of the brine over the layers has a
 !! sum that is the rejected salt, and the ratio of the amounts in the first two layers is that of the profile of
 !! the plume, (20/45)**6 to (40/45)**6 - (20/45)**6.  The temperatures and salinities do not depend on the diagnostics.
+!! No mass is created by these fluxes, while evaporation that the layers cannot supply is recorded as created mass in
+!! created_H, a different amount in each column, with none in a column that can supply its evaporation.
 subroutine test_flux_diags(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1450,7 +1889,9 @@ subroutine test_flux_diags(error)
   real :: absorb(5), flux, e_top, e_bot, salt0, f1, f2 ! The absorbed heat [W m-2], flux at a layer top [W m-2],
                          ! absorption profile values [nondim], and initial salt content [S H ~> ppt m] and brine
                          ! fractions [nondim]
-  integer :: k, is, js
+  real :: surplus(4,3) ! The evaporation in each column that the layers cannot supply [m]
+  integer :: id_createdH ! The diagnostic ID of created_H
+  integer :: i, j, k, is, js
 
   call test_fixture_init(fx, "diaaux_diags", [ eos_lines, optics_lines, [ character(len=60) :: &
       'DO_BRINE_PLUME = True' ] ])
@@ -1501,6 +1942,7 @@ subroutine test_flux_diags(error)
   call disable_averaging(fx%diag)
 
   ! The same calculation with the diagnostics off
+  id_createdH = fs%CS%id_createdH
   fs%CS%id_penSW_diag = -1 ; fs%CS%id_penSWflux_diag = -1 ; fs%CS%id_nonpenSW_diag = -1
   fs%CS%id_createdH = -1 ; fs%CS%id_brine_input = -1
   fs%st%tv%T(:,:,:) = T0(:,:,:) ; fs%st%tv%S(:,:,:) = S0(:,:,:) ; fs%st%h(:,:,:) = layer_m * fx%GV%m_to_H
@@ -1510,6 +1952,33 @@ subroutine test_flux_diags(error)
                     more="the temperatures do not depend on the diagnostics")
   call check_real(error, sum(abs(fs%st%tv%S - S_on)), 0.0, thr=0.0, &
                     more="the salinities do not depend on the diagnostics")
+
+  ! Evaporation that the layers cannot supply, with no other fluxes, and created_H requested again
+  fs%CS%id_createdH = id_createdH
+  fs%st%tv%T(:,:,:) = T0(:,:,:) ; fs%st%tv%S(:,:,:) = S0(:,:,:) ; fs%st%h(:,:,:) = layer_m * fx%GV%m_to_H
+  fs%fluxes%sw(:,:) = 0.0 ; fs%fluxes%lw(:,:) = 0.0
+  fs%fluxes%salt_left_behind(:,:) = 0.0 ; fs%fluxes%salt_flux(:,:) = 0.0
+  call set_grounding_evap(fx, fs, surplus)
+  call enable_averaging(dt_s*fx%US%s_to_T, fx%Time, fx%diag)
+  call applyBoundaryFluxesInOut(fs%CS, fx%G, fx%GV, fx%US, dt_s*fx%US%s_to_T, fs%fluxes, optics_p, 0, fs%st%h, &
+                                fs%st%tv, .false., 0.1, 0.001*fx%GV%m_to_H, MLD_h=MLD)
+  call disable_averaging(fx%diag)
+  call check_grounding_thicknesses(error, fx, fs)
+  call check_real(error, fs%CS%createdH(is,js), 0.0, thr=0.0, &
+                  more="no mass is created in a column that can supply its evaporation")
+  do j=js,fx%G%jec ; do i=is,fx%G%iec ; if ((i /= is) .or. (j /= js)) then
+    call check_real(error, fs%CS%createdH(i,j) * fx%GV%H_to_m * fx%US%s_to_T, surplus(i-is+1,j-js+1) / dt_s, &
+                    thr=1.0e-9/dt_s, more="the surplus evaporation of each column is recorded as created mass [m s-1]")
+  endif ; enddo ; enddo
+  ! The created mass is that of the latest call only: evaporation that the layers can supply creates none.
+  fs%st%tv%T(:,:,:) = T0(:,:,:) ; fs%st%tv%S(:,:,:) = S0(:,:,:) ; fs%st%h(:,:,:) = layer_m * fx%GV%m_to_H
+  fs%fluxes%evap(:,:) = fs%fluxes%evap(is,js)
+  call enable_averaging(dt_s*fx%US%s_to_T, fx%Time, fx%diag)
+  call applyBoundaryFluxesInOut(fs%CS, fx%G, fx%GV, fx%US, dt_s*fx%US%s_to_T, fs%fluxes, optics_p, 0, fs%st%h, &
+                                fs%st%tv, .false., 0.1, 0.001*fx%GV%m_to_H, MLD_h=MLD)
+  call disable_averaging(fx%diag)
+  call check_real(error, maxval(abs(fs%CS%createdH(is:fx%G%iec,js:fx%G%jec))), 0.0, thr=0.0, &
+                  more="the created mass of an earlier call is not carried over")
   call tear_down_fluxes(fs)
   call test_fixture_end(fx)
 end subroutine test_flux_diags

@@ -175,9 +175,9 @@ subroutine test_ideal_age_land(error)
 
   do n=1,2
     real_bl = (n == 2)
-    call pkg_setup(p, "flow_age_land", [character(len=60) :: 'USE_IDEAL_AGE_TRACER = True', &
+    call pkg_setup(p, "flow_age_land", ([character(len=60) :: 'USE_IDEAL_AGE_TRACER = True', &
                    'DO_IDEAL_VINTAGE = True', 'DO_IDEAL_AGE_DATED = True', 'DO_BL_RESIDENCE = True', &
-                   merge('USE_REAL_BL_DEPTH = True ', 'USE_REAL_BL_DEPTH = False', real_bl)])
+                   merge('USE_REAL_BL_DEPTH = True ', 'USE_REAL_BL_DEPTH = False', real_bl)]))
     il = p%fx%G%isc + 1 ; jl = p%fx%G%jsc + 1 ; io = p%fx%G%isc + 2 ; jo = p%fx%G%jsc
     mask_old = p%fx%G%mask2dT
     p%fx%G%mask2dT(il,jl) = 0.0

@@ -579,9 +579,10 @@ jobs:
 
       - name: Generate unit test coverage
         run: |
-          cd .testing && make -j1 \
+          cd .testing && make -j1 -k \
           $(for f in build/unit/test_*; do echo "-o $f"; done) \
-          run.cov.unit
+          run.cov.unit \
+          || { echo "Failing unit test programs:" ; ls work/unit/*.out.failed ; false ; }
 
       - name: Report coverage to CI
         run: |

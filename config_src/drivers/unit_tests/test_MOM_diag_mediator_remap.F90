@@ -24,7 +24,8 @@ call set_test_diagnostics([character(len=60) :: &
     'ocean_model_z:dz_extu_xyave', 'ocean_model_z:dz_extv_xyave', &
     'ocean_model_z:dz_Ti_xyave', 'ocean_model_z:dz_Cui_xyave', 'ocean_model_z:dz_Cvi_xyave', &
     'ocean_model_z:dz_ext_xyave', 'ocean_model_sigma:ds_TLp', &
-    'ocean_model_sigma:ds_Ti', 'ocean_model_sigma:ds_ext'])
+    'ocean_model_sigma:ds_Ti', 'ocean_model_sigma:ds_ext', 'ocean_model_z:dz_TLz', &
+    'ocean_model_sigma:ds_TLz', 'ocean_model_z:dz_TLz_xyave'])
 call set_remap_requests(remap=.true., dsamp=.false.)
 call test_infra_init()
 call run_unit_test_driver(collect_tests, "test_MOM_diag_mediator_remap")

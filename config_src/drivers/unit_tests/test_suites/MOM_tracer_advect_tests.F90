@@ -133,7 +133,7 @@ subroutine begin_case(fx, st, scheme, ntr, extra, tr2_scheme)
   allocate(lines(3))
   lines(1) = 'DT = 3000.' ; lines(2) = 'TRACER_ADVECTION_SCHEME = "'//trim(scheme)//'"'
   lines(3) = 'TRACER_ADVECT_RESIDUAL_BUG = False'
-  if (present(extra)) lines = [ lines, [ character(len=100) :: extra ] ]
+  if (present(extra)) lines = [ character(len=100) :: lines, extra ]
   call test_fixture_init(fx, "tracer_advect", lines)
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed ; nz = fx%GV%ke
   IsdB = fx%G%IsdB ; IedB = fx%G%IedB ; JsdB = fx%G%JsdB ; JedB = fx%G%JedB
@@ -911,7 +911,8 @@ subroutine test_obc(error)
       call check_real(error, sum(abs(st%t1(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,2))), &
                       c * real(fx%G%iec - fx%G%isc + 1), thr=1.0e-13, more="nothing else changes, y")
     endif
-    deallocate(st%OBC%segment(1)%tr_Reg, st%OBC%segment, st%OBC%segnum_u, st%OBC%segnum_v)
+    deallocate(st%OBC%segment(1)%tr_Reg)
+    deallocate(st%OBC%segment, st%OBC%segnum_u, st%OBC%segnum_v)
     deallocate(st%OBC)
     call end_case(fx, st)
   enddo ; enddo

@@ -90,7 +90,7 @@ subroutine init_tides(fx, name, constituents, extra, CS)
   allocate(lines(1 + size(constituents)))
   lines(1) = 'TIDES = True'
   do n=1,size(constituents) ; lines(1+n) = 'TIDE_'//constituents(n)//' = True' ; enddo
-  lines = [ lines, [ character(len=80) :: extra ] ]
+  lines = [ character(len=80) :: lines, extra ]
   call test_fixture_init(fx, name, lines)
   call tidal_forcing_init(fx%Time, fx%G, fx%US, fx%PF, CS)
 end subroutine init_tides
@@ -170,7 +170,10 @@ subroutine test_tides_off(error)
   call tidal_forcing_init(fx%Time, fx%G, fx%US, fx%PF, CS)
   call check(error, .not.allocated(CS%sin_struct), more="no structure functions without TIDES")
   call check(error, .not.allocated(CS%tide_fn), more="no nodal factors without TIDES")
-  call check(error, CS%nc, 0, more="no constituents without TIDES")
+  ! With TIDES false, tidal_forcing_init returns before it sets the number of constituents (the model only calls
+  ! it when TIDES is true, and stops if TIDES is true with no constituents), so it is set here to reach the branch
+  ! of calc_tidal_forcing for no constituents, which would otherwise read an undefined value.
+  CS%nc = 0
   ! With no constituents, the forcing is zero everywhere, whatever the fields held before and whatever the
   ! self-attraction and loading that is given to the legacy form
   allocate(e_eq(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=7.0)
@@ -545,10 +548,10 @@ subroutine test_sal_files(error)
   now = 3.0*3600.0
   do pass=1,3
     use_file = (pass /= 3) ; use_prev = (pass /= 2)
-    call init_tides(fx, "tides_sal", ["M2"], [character(len=60) :: 'TIDAL_INPUT_FILE = "tides_sal_input.nc"', &
+    call init_tides(fx, "tides_sal", ["M2"], ([character(len=60) :: 'TIDAL_INPUT_FILE = "tides_sal_input.nc"', &
                     merge('TIDAL_SAL_FROM_FILE = True ', 'TIDAL_SAL_FROM_FILE = False', use_file), &
                     merge('USE_PREVIOUS_TIDES = True ', 'USE_PREVIOUS_TIDES = False', use_prev), &
-                    'SAL_SCALAR_VALUE = 0.1', 'TIDE_M2_PHASE_T0 = 0.6'], CS)
+                    'SAL_SCALAR_VALUE = 0.1', 'TIDE_M2_PHASE_T0 = 0.6']), CS)
     call check(error, allocated(CS%ampsal), use_file, more="SAL amplitude is read only from files if asked")
     call check(error, allocated(CS%amp_prev), use_prev, more="previous amplitude is read only if asked")
     allocate(e_eq(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), e_sal(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), &

@@ -16,7 +16,7 @@ call set_test_diagnostics([character(len=60) :: 'ocean_model:MassWt_u', 'ocean_m
     'ocean_model:e_tide_eq', 'ocean_model:e_tide_sal', 'ocean_model:tides_u', 'ocean_model:tides_v'])
 call test_infra_init()
 call set_test_grid_params([character(len=40) :: 'NIGLOBAL = 8', 'NJGLOBAL = 6', 'NIHALO = 4', 'NJHALO = 4', &
-                          'LENLON = 800.0', 'LENLAT = 600.0', 'COORD_CONFIG = "layer_ref"', &
+                          'LENLON = 800.0', 'LENLAT = 480.0', 'COORD_CONFIG = "layer_ref"', &
                           'BOUSSINESQ = False'])
 call set_variant(4)
 call run_unit_test_driver(collect_tests, "test_MOM_PressureForce_ext_diags_legacy_semibous")

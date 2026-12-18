@@ -82,6 +82,7 @@ subroutine collect_tests(tests)
     new_unittest("momentum budget with wind stress, bottom drag and Rayleigh drag", test_momentum), &
     new_unittest("viscosity reduces the shear and strong viscosity mixes the column", test_shear), &
     new_unittest("viscous remnant is the response to a unit velocity", test_remnant), &
+    new_unittest("vanishingly thin layers with strong coupling across them", test_thin_layers), &
     new_unittest("coupling coefficients for uniform layers", test_coupling_uniform), &
     new_unittest("the same coefficients are found for u and v", test_uv_symmetry), &
     new_unittest("extra bottom boundary layer viscosity", test_extra_bbl), &
@@ -136,7 +137,7 @@ subroutine vf_setup(fx, st, name, lines, fpmix, accel)
   all_lines = [ character(len=100) :: lines ]
   do n=1,size(default_lines)
     if (.not.sets_key(lines, default_lines(n)(1:index(default_lines(n), ' ')-1))) &
-      all_lines = [ all_lines, [ character(len=100) :: default_lines(n) ] ]
+      all_lines = [ character(len=100) :: all_lines, default_lines(n) ]
   enddo
   call test_fixture_init(fx, name, all_lines)
   allocate(st%ntrunc)
@@ -177,18 +178,27 @@ subroutine vf_finish(fx, st)
   st = blank
 end subroutine vf_finish
 
-!> Set the layer thicknesses (in m, the same everywhere) and the velocities (in m s-1, the same everywhere)
-subroutine vf_fill(fx, st, hm, uprof, vprof)
+!> Set the layer thicknesses (in m) and the velocities (in m s-1, the same everywhere).  The thicknesses are the
+!! same everywhere, or are multiplied by the factor hfac of each tracer point if vary is present and true.
+subroutine vf_fill(fx, st, hm, uprof, vprof, vary)
   type(test_fixture_type), intent(in)    :: fx    !< The model setup
   type(vf_state),          intent(inout) :: st    !< The state
   real,                    intent(in)    :: hm(:) !< The layer thicknesses [m]
   real,          optional, intent(in)    :: uprof(:) !< The zonal velocity in each layer [m s-1]
   real,          optional, intent(in)    :: vprof(:) !< The meridional velocity in each layer [m s-1]
-  integer :: k
+  logical,       optional, intent(in)    :: vary  !< If true, vary the thicknesses from one point to another
+  ! Local variables
+  real :: fac ! The factor by which the thicknesses at a point are multiplied [nondim]
+  logical :: do_vary ! True if the thicknesses vary from one point to another
+  integer :: i, j, k
 
+  do_vary = .false. ; if (present(vary)) do_vary = vary
   do k=1,fx%GV%ke
-    st%h(:,:,k) = hm(k) * fx%GV%m_to_H
-    st%dz(:,:,k) = hm(k) * fx%US%m_to_Z
+    do j=lbound(st%h,2),ubound(st%h,2) ; do i=lbound(st%h,1),ubound(st%h,1)
+      fac = 1.0 ; if (do_vary) fac = hfac(fx, i, j)
+      st%h(i,j,k) = (hm(k) * fac) * fx%GV%m_to_H
+      st%dz(i,j,k) = (hm(k) * fac) * fx%US%m_to_Z
+    enddo ; enddo
     if (present(uprof)) st%u(:,:,k) = uprof(k) * fx%US%m_s_to_L_T
     if (present(vprof)) st%v(:,:,k) = vprof(k) * fx%US%m_s_to_L_T
   enddo
@@ -220,23 +230,85 @@ subroutine vf_run(fx, st, dts, bot)
   endif
 end subroutine vf_run
 
-!> Set the coupling coefficients (in m s-1) and effective thicknesses (in m) at all of the velocity points
-subroutine vf_set_a(fx, st, hm, am)
+!> Set the coupling coefficients (in m s-1) and effective thicknesses (in m) at all of the velocity points.  These
+!! are the same everywhere, or if vary is present and true, the thicknesses are multiplied by the factor hfac and
+!! the coupling coefficients by the factor afac of each velocity point, so that a solver that uses the values of a
+!! neighbouring point gives a different answer.
+subroutine vf_set_a(fx, st, hm, am, vary)
   type(test_fixture_type), intent(in)    :: fx    !< The model setup
   type(vf_state),          intent(inout) :: st    !< The state
   real,                    intent(in)    :: hm(:) !< The effective layer thicknesses [m]
   real,                    intent(in)    :: am(:) !< The coupling coefficients at the interfaces, with the
                                                   !! first being that at the surface [m s-1]
-  integer :: k
+  logical,       optional, intent(in)    :: vary  !< If true, vary the thicknesses and coupling coefficients
+                                                  !! from one velocity point to another
+  ! Local variables
+  real :: fh, fa ! The factors by which the thicknesses and coupling coefficients are multiplied [nondim]
+  logical :: do_vary ! True if the values vary from one point to another
+  integer :: i, j, k
 
-  do k=1,fx%GV%ke
-    st%CS%h_u(:,:,k) = hm(k) * fx%GV%m_to_H ; st%CS%h_v(:,:,k) = hm(k) * fx%GV%m_to_H
-  enddo
-  do k=1,fx%GV%ke+1
-    st%CS%a_u(:,:,k) = am(k) * (fx%GV%m_to_H * fx%US%T_to_s)
-    st%CS%a_v(:,:,k) = am(k) * (fx%GV%m_to_H * fx%US%T_to_s)
-  enddo
+  do_vary = .false. ; if (present(vary)) do_vary = vary
+  do j=lbound(st%CS%h_u,2),ubound(st%CS%h_u,2) ; do i=lbound(st%CS%h_u,1),ubound(st%CS%h_u,1)
+    fh = 1.0 ; fa = 1.0
+    if (do_vary) then ; fh = hfac(fx, i, j) ; fa = afac(fx, i, j) ; endif
+    do k=1,fx%GV%ke ; st%CS%h_u(i,j,k) = (hm(k) * fh) * fx%GV%m_to_H ; enddo
+    do k=1,fx%GV%ke+1 ; st%CS%a_u(i,j,k) = (am(k) * fa) * (fx%GV%m_to_H * fx%US%T_to_s) ; enddo
+  enddo ; enddo
+  do j=lbound(st%CS%h_v,2),ubound(st%CS%h_v,2) ; do i=lbound(st%CS%h_v,1),ubound(st%CS%h_v,1)
+    fh = 1.0 ; fa = 1.0
+    if (do_vary) then ; fh = hfac(fx, i, j) ; fa = afac(fx, i, j) ; endif
+    do k=1,fx%GV%ke ; st%CS%h_v(i,j,k) = (hm(k) * fh) * fx%GV%m_to_H ; enddo
+    do k=1,fx%GV%ke+1 ; st%CS%a_v(i,j,k) = (am(k) * fa) * (fx%GV%m_to_H * fx%US%T_to_s) ; enddo
+  enddo ; enddo
 end subroutine vf_set_a
+
+!> The global i-index of a point with the local i-index i, wrapped into the global domain, which is zonally
+!! reentrant, so that values that are set from it in the halos are the same as at the points they copy
+integer function global_i(fx, i)
+  type(test_fixture_type), intent(in) :: fx !< The model setup
+  integer,                 intent(in) :: i  !< The local i-index of the point
+
+  global_i = modulo(i + fx%G%idg_offset - fx%G%isg, fx%G%ieg - fx%G%isg + 1) + fx%G%isg
+end function global_i
+
+!> The factor by which vf_fill and vf_set_a multiply the thicknesses at the point with local indices (i,j) when
+!! they vary from one point to another.  It is a function of the global indices, so that it does not depend on the
+!! domain decomposition [nondim]
+real function hfac(fx, i, j)
+  type(test_fixture_type), intent(in) :: fx !< The model setup
+  integer,                 intent(in) :: i  !< The local i-index of the point
+  integer,                 intent(in) :: j  !< The local j-index of the point
+
+  hfac = 1.0 + (0.1*real(global_i(fx, i)) + 0.03*real(j + fx%G%jdg_offset))
+end function hfac
+
+!> The factor by which vf_set_a multiplies the coupling coefficients at the velocity point with local indices (i,j)
+!! when they vary from one point to another.  It changes with i and j at different rates from hfac, so that the
+!! ratio of the coupling to the thickness also varies [nondim]
+real function afac(fx, i, j)
+  type(test_fixture_type), intent(in) :: fx !< The model setup
+  integer,                 intent(in) :: i  !< The local i-index of the point
+  integer,                 intent(in) :: j  !< The local j-index of the point
+
+  afac = 1.0 + (0.04*real(global_i(fx, i)) + 0.11*real(j + fx%G%jdg_offset))
+end function afac
+
+!> The solution of the implicit viscous system in MKS units at the velocity point with local indices (i,j), for
+!! the thicknesses and coupling coefficients that vf_set_a sets there when they vary from one point to another
+subroutine ref_point(fx, i, j, hm, am, rm, F, uold, unew)
+  type(test_fixture_type), intent(in) :: fx   !< The model setup
+  integer, intent(in)  :: i       !< The local i-index of the velocity point
+  integer, intent(in)  :: j       !< The local j-index of the velocity point
+  real,    intent(in)  :: hm(:)   !< The layer thicknesses before they are varied [m]
+  real,    intent(in)  :: am(:)   !< The coupling coefficients before they are varied, with the surface value
+                                  !! first [m s-1]
+  real,    intent(in)  :: rm(:)   !< The Rayleigh drag velocities [m s-1]
+  real,    intent(in)  :: F       !< The surface stress times the time step over the density [m2 s-1 s]
+  real,    intent(in)  :: uold(:) !< The velocities before viscosity [m s-1]
+  real,    intent(out) :: unew(:) !< The velocities after viscosity [m s-1]
+
+  call ref_solve(hm * hfac(fx, i, j), am * afac(fx, i, j), rm, dt_s, F, uold, unew)
+end subroutine ref_point
 
 !> The function that is 1 at the bottom and goes to 0 far above the bottom boundary layer
 real function botfn(z)
@@ -276,31 +348,81 @@ subroutine ref_solve(hm, am, rm, dts, F, uold, unew)
   enddo
 end subroutine ref_solve
 
-!> The largest difference between the zonal velocities at the open u-points and the profile uexp, in MKS units
-real function max_dev_u(fx, st, uexp)
+!> The largest difference between the zonal velocities at the open u-points and the profile uexp, in MKS units,
+!! or if hm and am are present, the largest difference from the solution of ref_point at each point
+real function max_dev_u(fx, st, uexp, hm, am, rm, F)
   type(test_fixture_type), intent(in) :: fx      !< The model setup
   type(vf_state),          intent(in) :: st      !< The state
-  real,                    intent(in) :: uexp(:) !< The expected velocity in each layer [m s-1]
+  real,                    intent(in) :: uexp(:) !< The expected velocity in each layer, or with hm and am the
+                                                 !! velocity in each layer before viscosity [m s-1]
+  real,          optional, intent(in) :: hm(:)   !< The layer thicknesses before they are varied [m]
+  real,          optional, intent(in) :: am(:)   !< The coupling coefficients before they are varied [m s-1]
+  real,          optional, intent(in) :: rm(:)   !< The Rayleigh drag velocities, zero if absent [m s-1]
+  real,          optional, intent(in) :: F       !< The surface stress times the time step over the density,
+                                                 !! zero if absent [m2 s-1 s]
+  ! Local variables
+  real :: ue(size(uexp)) ! The expected velocities at a point [m s-1]
   integer :: i, j, k
 
   max_dev_u = 0.0
-  do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%IscB,fx%G%IecB
-    if (fx%G%mask2dCu(i,j) > 0.5) max_dev_u = max(max_dev_u, abs(st%u(i,j,k)*fx%US%L_T_to_m_s - uexp(k)))
-  enddo ; enddo ; enddo
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%IscB,fx%G%IecB ; if (fx%G%mask2dCu(i,j) > 0.5) then
+    call expected_profile(fx, i, j, uexp, ue, hm, am, rm, F)
+    do k=1,fx%GV%ke
+      max_dev_u = max(max_dev_u, abs(st%u(i,j,k)*fx%US%L_T_to_m_s - ue(k)))
+    enddo
+  endif ; enddo ; enddo
 end function max_dev_u
 
-!> The largest difference between the meridional velocities at the open v-points and the profile vexp, in MKS units
-real function max_dev_v(fx, st, vexp)
+!> The same as max_dev_u for the meridional velocities at the open v-points
+real function max_dev_v(fx, st, vexp, hm, am, rm, F)
   type(test_fixture_type), intent(in) :: fx      !< The model setup
   type(vf_state),          intent(in) :: st      !< The state
-  real,                    intent(in) :: vexp(:) !< The expected velocity in each layer [m s-1]
+  real,                    intent(in) :: vexp(:) !< The expected velocity in each layer, or with hm and am the
+                                                 !! velocity in each layer before viscosity [m s-1]
+  real,          optional, intent(in) :: hm(:)   !< The layer thicknesses before they are varied [m]
+  real,          optional, intent(in) :: am(:)   !< The coupling coefficients before they are varied [m s-1]
+  real,          optional, intent(in) :: rm(:)   !< The Rayleigh drag velocities, zero if absent [m s-1]
+  real,          optional, intent(in) :: F       !< The surface stress times the time step over the density,
+                                                 !! zero if absent [m2 s-1 s]
+  ! Local variables
+  real :: ve(size(vexp)) ! The expected velocities at a point [m s-1]
   integer :: i, j, k
 
   max_dev_v = 0.0
-  do k=1,fx%GV%ke ; do j=fx%G%JscB,fx%G%JecB ; do i=fx%G%isc,fx%G%iec
-    if (fx%G%mask2dCv(i,j) > 0.5) max_dev_v = max(max_dev_v, abs(st%v(i,j,k)*fx%US%L_T_to_m_s - vexp(k)))
-  enddo ; enddo ; enddo
+  do j=fx%G%JscB,fx%G%JecB ; do i=fx%G%isc,fx%G%iec ; if (fx%G%mask2dCv(i,j) > 0.5) then
+    call expected_profile(fx, i, j, vexp, ve, hm, am, rm, F)
+    do k=1,fx%GV%ke
+      max_dev_v = max(max_dev_v, abs(st%v(i,j,k)*fx%US%L_T_to_m_s - ve(k)))
+    enddo
+  endif ; enddo ; enddo
 end function max_dev_v
+
+!> The expected velocities at a point for max_dev_u and max_dev_v: the given profile, or if hm and am are present
+!! the solution of ref_point at that point starting from the given profile
+subroutine expected_profile(fx, i, j, prof, expect, hm, am, rm, F)
+  type(test_fixture_type), intent(in)  :: fx        !< The model setup
+  integer,                 intent(in)  :: i         !< The local i-index of the velocity point
+  integer,                 intent(in)  :: j         !< The local j-index of the velocity point
+  real,                    intent(in)  :: prof(:)   !< The expected velocities, or the velocities before
+                                                    !! viscosity if hm and am are present [m s-1]
+  real,                    intent(out) :: expect(:) !< The expected velocities at the point [m s-1]
+  real,          optional, intent(in)  :: hm(:)     !< The layer thicknesses before they are varied [m]
+  real,          optional, intent(in)  :: am(:)     !< The coupling coefficients before they are varied [m s-1]
+  real,          optional, intent(in)  :: rm(:)     !< The Rayleigh drag velocities, zero if absent [m s-1]
+  real,          optional, intent(in)  :: F         !< The surface stress times the time step over the density,
+                                                    !! zero if absent [m2 s-1 s]
+  ! Local variables
+  real :: ray(size(prof)) ! The Rayleigh drag velocities [m s-1]
+  real :: stress ! The surface stress times the time step over the density [m2 s-1 s]
+
+  if (present(hm) .and. present(am)) then
+    ray(:) = 0.0 ; if (present(rm)) ray(:) = rm(:)
+    stress = 0.0 ; if (present(F)) stress = F
+    call ref_point(fx, i, j, hm, am, ray, stress, prof, expect)
+  else
+    expect(:) = prof(:)
+  endif
+end subroutine expected_profile
 
 !> The largest difference between the coupling coefficients at the open u-points in the interior and the
 !! expected values, in MKS units, relative to the largest expected value
@@ -470,17 +592,51 @@ subroutine test_uniform(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx
   type(vf_state) :: st
-  real :: up(5), vp(5)
+  real :: up(5), vp(5)   ! The initial zonal and meridional velocities [m s-1]
+  real :: hm(5)          ! The layer thicknesses [m]
+  real :: au(6), av(6)   ! The coupling coefficients at u- and v-points that the model finds [m s-1]
+  real :: un(5), vn(5)   ! The expected velocities with bottom drag [m s-1]
+  real :: rm(5)          ! The Rayleigh drag velocities, which are zero [m s-1]
+  real :: pu, pv, p0u, p0v ! The column momenta after and before the viscous step [m2 s-1]
+  integer :: i, j, k
 
-  up = 0.37 ; vp = -0.21
+  up = 0.37 ; vp = -0.21 ; rm = 0.0
+  hm = [100., 300., 50., 400., 150.]
   call vf_setup(fx, st, "vf_uniform", [ character(len=60) :: 'KV = 1.0e-2' ])
-  call vf_fill(fx, st, [100., 300., 50., 400., 150.], up, vp)
+  call vf_fill(fx, st, hm, up, vp)
   call vf_coef(fx, st, dt_s)
   call check(error, minval(st%CS%a_u(fx%G%isc,fx%G%jsc,2:6)) > 0.0, .true., more="the viscous coupling is not zero")
   st%CS%a_u(:,:,6) = 0.0 ; st%CS%a_v(:,:,6) = 0.0
   call vf_run(fx, st, dt_s)
   call check_real(error, max_dev_u(fx, st, up), 0.0, thr=1.0e-12, more="uniform u is not changed")
   call check_real(error, max_dev_v(fx, st, vp), 0.0, thr=1.0e-12, more="uniform v is not changed")
+
+  ! With the coupling to the sea floor that vertvisc_coef finds, Kv / (dz / 2), the column is decelerated, and the
+  ! solution is the tridiagonal one with the coupling coefficients of the model.
+  call vf_fill(fx, st, hm, up, vp)
+  call vf_coef(fx, st, dt_s)
+  i = fx%G%isc ; j = fx%G%jsc
+  do k=1,6
+    au(k) = st%CS%a_u(i,j,k) * fx%US%s_to_T / fx%GV%m_to_H
+    av(k) = st%CS%a_v(i,j,k) * fx%US%s_to_T / fx%GV%m_to_H
+  enddo
+  call check_real(error, au(6), 1.0e-2 / (0.5 * hm(5)), rel=.true., thr=1.0e-9, &
+                  more="the coupling to the sea floor is Kv / (dz / 2)")
+  call vf_run(fx, st, dt_s)
+  call ref_solve(hm, au, rm, dt_s, 0.0, up, un)
+  call ref_solve(hm, av, rm, dt_s, 0.0, vp, vn)
+  call check_real(error, max_dev_u(fx, st, un), 0.0, thr=1.0e-12, more="u with bottom drag is the tridiagonal solution")
+  call check_real(error, max_dev_v(fx, st, vn), 0.0, thr=1.0e-12, more="v with bottom drag is the tridiagonal solution")
+  pu = 0.0 ; pv = 0.0 ; p0u = 0.0 ; p0v = 0.0
+  do k=1,5
+    pu = pu + hm(k) * (st%u(i,j,k) * fx%US%L_T_to_m_s) ; p0u = p0u + hm(k) * up(k)
+    pv = pv + hm(k) * (st%v(i,j,k) * fx%US%L_T_to_m_s) ; p0v = p0v + hm(k) * vp(k)
+  enddo
+  ! The lowest layer is slowed by about 2e-4 m s-1 for u, and the column momentum by about 0.03 m2 s-1.
+  call check(error, (pu < p0u - 1.0e-3) .and. (st%u(i,j,5) * fx%US%L_T_to_m_s < up(5) - 1.0e-5), .true., &
+             more="the column momentum of u is reduced, and the lowest layer is slowed by more than 1e-5 m s-1")
+  call check(error, (pv > p0v + 1.0e-3) .and. (st%v(i,j,5) * fx%US%L_T_to_m_s > vp(5) + 1.0e-5), .true., &
+             more="the column momentum of v is reduced, and the lowest layer is slowed by more than 1e-5 m s-1")
   call vf_finish(fx, st)
 end subroutine test_uniform
 
@@ -489,7 +645,8 @@ subroutine test_solve(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx
   type(vf_state) :: st
-  real :: hm(5), am(6), rm(5), uo(5), vo(5), un(5), vn(5), tau_x, tau_y, F
+  real :: hm(5), am(6), rm(5), uo(5), vo(5), un(5), tau_x, tau_y, F
+  real :: u_ip(5), u_jp(5) ! The expected zonal velocities at the next points in i and in j [m s-1]
   integer :: k
 
   hm = [50., 120., 300., 10., 80.] ; am = [0., 3.0e-3, 1.0e-3, 5.0e-3, 2.0e-4, 4.0e-3]
@@ -504,16 +661,23 @@ subroutine test_solve(error)
     st%visc%Ray_v(:,:,k) = rm(k) * (fx%GV%m_to_H * fx%US%T_to_s)
   enddo
   call vf_fill(fx, st, hm, uo, vo)
-  call vf_set_a(fx, st, hm, am)
+  ! The thicknesses and coupling coefficients differ from one velocity point to another, so that a solver that
+  ! uses the values of a neighbouring point does not agree with the solution at each point.
+  call vf_set_a(fx, st, hm, am, vary=.true.)
   st%forces%taux(:,:) = tau_x * fx%US%Pa_to_RLZ_T2 ; st%forces%tauy(:,:) = tau_y * fx%US%Pa_to_RLZ_T2
   call vf_run(fx, st, dt_s)
   F = dt_s * tau_x / rho_ref(fx)
-  call ref_solve(hm, am, rm, dt_s, F, uo, un)
-  call check_real(error, max_dev_u(fx, st, un), 0.0, thr=1.0e-11, more="u agrees with the tridiagonal solution")
-  F = dt_s * tau_y / rho_ref(fx)
-  call ref_solve(hm, am, rm, dt_s, F, vo, vn)
-  call check_real(error, max_dev_v(fx, st, vn), 0.0, thr=1.0e-11, more="v agrees with the tridiagonal solution")
+  call check_real(error, max_dev_u(fx, st, uo, hm, am, rm, F), 0.0, thr=1.0e-11, &
+                  more="u agrees with the tridiagonal solution at each point")
+  call ref_point(fx, fx%G%isc, fx%G%jsc, hm, am, rm, F, uo, un)
+  call ref_point(fx, fx%G%isc+1, fx%G%jsc, hm, am, rm, F, uo, u_ip)
+  call ref_point(fx, fx%G%isc, fx%G%jsc+1, hm, am, rm, F, uo, u_jp)
   call check(error, maxval(abs(un - uo)) > 1.0e-2, .true., more="the solution is not trivially the initial state")
+  call check(error, min(maxval(abs(un - u_ip)), maxval(abs(un - u_jp))) > 1.0e-4, .true., &
+             more="the solutions at the neighbouring points in i and j differ by far more than the tolerance")
+  F = dt_s * tau_y / rho_ref(fx)
+  call check_real(error, max_dev_v(fx, st, vo, hm, am, rm, F), 0.0, thr=1.0e-11, &
+                  more="v agrees with the tridiagonal solution at each point")
   call vf_finish(fx, st)
 end subroutine test_solve
 
@@ -523,26 +687,40 @@ subroutine test_two_layers(error)
   type(test_fixture_type) :: fx
   type(vf_state) :: st
   real :: hm(5), am(6), uo(5), ue(5), h1, h2, s, F, det
+  real :: u1, u2   ! The velocities of the two coupled layers found by the model [m s-1]
+  real :: dev      ! The largest difference from the closed form solution [m s-1]
+  real :: err_mom  ! The largest difference between the change in momentum and the stress [m2 s-1 s]
+  integer :: i, j, k
   real, parameter :: tau = 0.2, A = 2.0e-3
 
   hm = [100., 300., 200., 200., 200.] ; am = [0., A, 0., 0., 0., 0.]
   uo = [0.6, -0.1, 0.2, -0.3, 0.4]
   call vf_setup(fx, st, "vf_two", [ character(len=60) :: 'KV = 1.0e-3' ])
   call vf_fill(fx, st, hm, uo)
-  call vf_set_a(fx, st, hm, am)
+  call vf_set_a(fx, st, hm, am, vary=.true.)
   st%forces%taux(:,:) = tau * fx%US%Pa_to_RLZ_T2
   call vf_run(fx, st, dt_s)
   ! With the coupling s = dt A across the one interface, the layers obey
   !   (h1 + s) u1 - s u2 = h1 u1o + F  and  -s u1 + (h2 + s) u2 = h2 u2o, which is solved by Cramer's rule.
-  h1 = hm(1) ; h2 = hm(2) ; s = dt_s * A ; F = dt_s * tau / rho_ref(fx)
-  det = (h1 + s) * (h2 + s) - s**2
-  ue = uo
-  ue(1) = ((h1*uo(1) + F) * (h2 + s) + s * h2 * uo(2)) / det
-  ue(2) = ((h1 + s) * h2 * uo(2) + s * (h1*uo(1) + F)) / det
-  call check_real(error, max_dev_u(fx, st, ue), 0.0, thr=1.0e-11, &
-       more="the two coupled layers agree with Cramer's rule")
-  call check_real(error, ue(3) - uo(3), 0.0, thr=0.0, more="(the uncoupled layers have no change)")
-  call check_real(error, (h1*(ue(1)-uo(1)) + h2*(ue(2)-uo(2))), F, rel=.true., thr=1.0e-12, &
+  ! The thicknesses and the coupling are those that vf_set_a sets at each point, and the uncoupled layers 3 to 5
+  ! are expected to be unchanged.
+  F = dt_s * tau / rho_ref(fx)
+  dev = 0.0 ; err_mom = 0.0
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%IscB,fx%G%IecB ; if (fx%G%mask2dCu(i,j) > 0.5) then
+    h1 = hm(1) * hfac(fx, i, j) ; h2 = hm(2) * hfac(fx, i, j) ; s = dt_s * (A * afac(fx, i, j))
+    det = (h1 + s) * (h2 + s) - s**2
+    ue = uo
+    ue(1) = ((h1*uo(1) + F) * (h2 + s) + s * h2 * uo(2)) / det
+    ue(2) = ((h1 + s) * h2 * uo(2) + s * (h1*uo(1) + F)) / det
+    do k=1,5 ; dev = max(dev, abs(st%u(i,j,k)*fx%US%L_T_to_m_s - ue(k))) ; enddo
+    ! The momentum of the two coupled layers that the model finds changes by the stress.
+    u1 = st%u(i,j,1) * fx%US%L_T_to_m_s ; u2 = st%u(i,j,2) * fx%US%L_T_to_m_s
+    err_mom = max(err_mom, abs((h1 * (u1 - uo(1)) + h2 * (u2 - uo(2))) - F))
+  endif ; enddo ; enddo
+  call check_real(error, dev, 0.0, thr=1.0e-11, more="the two coupled layers agree with Cramer's rule at each point")
+  ! The largest relative error in this budget that was measured with gfortran is 2.3e-13, from the rounding of
+  ! the velocities of the thick layers, and the tolerance is 100 times that.
+  call check_real(error, err_mom / F, 0.0, thr=2.0e-11, &
                   more="the momentum of the coupled layers changes by the stress")
   call vf_finish(fx, st)
 end subroutine test_two_layers
@@ -563,7 +741,9 @@ subroutine test_momentum(error)
   allocate(u0, mold=st%u) ; allocate(v0, mold=st%v)
   scale = tau * fx%US%Pa_to_RLZ_T2
   do pass=1,2
-    call vf_fill(fx, st, [100., 300., 50., 400., 150.], up, vp)
+    ! The thicknesses vary from one point to another, so the effective thicknesses and coupling coefficients that
+    ! vertvisc_coef finds do too, and the budget at each point uses the thicknesses of that point.
+    call vf_fill(fx, st, [100., 300., 50., 400., 150.], up, vp, vary=.true.)
     st%forces%taux(:,:) = scale ; st%forces%tauy(:,:) = -0.5 * scale
     if (pass == 2) then
       allocate(st%visc%Ray_u(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,5), source=1.0e-4*fx%GV%m_to_H*fx%US%T_to_s)
@@ -588,6 +768,10 @@ subroutine test_momentum(error)
     call check(error, maxval(abs(st%taux_bot(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec))) > 0.1*scale, .true., &
                more="the bottom stress is not trivially zero")
   enddo
+  i = fx%G%isc ; j = fx%G%jsc
+  call check(error, (abs(st%CS%h_u(i+1,j,1) - st%CS%h_u(i,j,1)) > 0.05 * st%CS%h_u(i,j,1)) .and. &
+             (abs(st%CS%h_u(i,j+1,1) - st%CS%h_u(i,j,1)) > 0.01 * st%CS%h_u(i,j,1)), .true., &
+             more="the thicknesses at u-points vary in i and j")
   call vf_finish(fx, st)
 end subroutine test_momentum
 
@@ -634,13 +818,17 @@ subroutine test_remnant(error)
   type(vf_state) :: st
   real, allocatable :: ru(:,:,:), rv(:,:,:)
   real :: hm(5), am(6), rm(5), dev, bot_exp
+  real :: dev_ref ! The largest difference between the remnant and the tridiagonal solution [nondim]
+  real :: rexp(5) ! The expected remnant in each layer at a point [nondim]
   integer :: i, j, k
   real, parameter :: A = 4.0e-3
 
   hm = [50., 120., 300., 10., 80.] ; am = [0., 3.0e-3, 1.0e-3, 5.0e-3, 2.0e-4, 4.0e-3]
   rm = [0., 1.0e-4, 0., 2.0e-4, 5.0e-5]
   call vf_setup(fx, st, "vf_remnant", [ character(len=60) :: 'KV = 1.0e-3', 'DEBUG = True' ])
+  ! The remnants are only set at the open points, but DEBUG = True checksums them everywhere, so they start at 0.
   allocate(ru, mold=st%u) ; allocate(rv, mold=st%v)
+  ru(:,:,:) = 0.0 ; rv(:,:,:) = 0.0
   allocate(st%visc%Ray_u(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,5), &
            st%visc%Ray_v(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,5))
   do k=1,5
@@ -648,37 +836,134 @@ subroutine test_remnant(error)
     st%visc%Ray_v(:,:,k) = rm(k) * (fx%GV%m_to_H * fx%US%T_to_s)
   enddo
   call vf_fill(fx, st, hm, [(1.0, k=1,5)], [(1.0, k=1,5)])
-  call vf_set_a(fx, st, hm, am)
+  ! The thicknesses and coupling coefficients differ from one velocity point to another.
+  call vf_set_a(fx, st, hm, am, vary=.true.)
   call vertvisc_remnant(st%visc, ru, rv, dt_s*fx%US%s_to_T, fx%G, fx%GV, fx%US, st%CS)
   call vf_run(fx, st, dt_s)
-  dev = 0.0
-  do k=1,5 ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%IscB,fx%G%IecB ; if (fx%G%mask2dCu(i,j) > 0.5) then
-    dev = max(dev, abs(ru(i,j,k) - st%u(i,j,k)*fx%US%L_T_to_m_s))
-  endif ; enddo ; enddo ; enddo
+  dev = 0.0 ; dev_ref = 0.0
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%IscB,fx%G%IecB ; if (fx%G%mask2dCu(i,j) > 0.5) then
+    call ref_point(fx, i, j, hm, am, rm, 0.0, [(1.0, k=1,5)], rexp)
+    do k=1,5
+      dev = max(dev, abs(ru(i,j,k) - st%u(i,j,k)*fx%US%L_T_to_m_s))
+      dev_ref = max(dev_ref, abs(ru(i,j,k) - rexp(k)))
+    enddo
+  endif ; enddo ; enddo
   call check_real(error, dev, 0.0, thr=1.0e-12, more="u remnant equals the solution for a unit u and no stress")
-  dev = 0.0
-  do k=1,5 ; do j=fx%G%JscB,fx%G%JecB ; do i=fx%G%isc,fx%G%iec ; if (fx%G%mask2dCv(i,j) > 0.5) then
-    dev = max(dev, abs(rv(i,j,k) - st%v(i,j,k)*fx%US%L_T_to_m_s))
-  endif ; enddo ; enddo ; enddo
+  call check_real(error, dev_ref, 0.0, thr=1.0e-12, more="u remnant agrees with the tridiagonal solution at each point")
+  dev = 0.0 ; dev_ref = 0.0
+  do j=fx%G%JscB,fx%G%JecB ; do i=fx%G%isc,fx%G%iec ; if (fx%G%mask2dCv(i,j) > 0.5) then
+    call ref_point(fx, i, j, hm, am, rm, 0.0, [(1.0, k=1,5)], rexp)
+    do k=1,5
+      dev = max(dev, abs(rv(i,j,k) - st%v(i,j,k)*fx%US%L_T_to_m_s))
+      dev_ref = max(dev_ref, abs(rv(i,j,k) - rexp(k)))
+    enddo
+  endif ; enddo ; enddo
   call check_real(error, dev, 0.0, thr=1.0e-12, more="v remnant equals the solution for a unit v and no stress")
+  call check_real(error, dev_ref, 0.0, thr=1.0e-12, more="v remnant agrees with the tridiagonal solution at each point")
   call check(error, (minval(ru(fx%G%isc,fx%G%jsc,:)) > 0.0) .and. (maxval(ru(fx%G%isc,fx%G%jsc,:)) <= 1.0), .true., &
              more="the remnant is between 0 and 1")
 
   ! Without viscosity or drag the whole of a barotropic acceleration remains in each layer.
   deallocate(st%visc%Ray_u, st%visc%Ray_v)
-  call vf_set_a(fx, st, hm, [0., 0., 0., 0., 0., 0.])
+  call vf_set_a(fx, st, hm, [0., 0., 0., 0., 0., 0.], vary=.true.)
   call vertvisc_remnant(st%visc, ru, rv, dt_s*fx%US%s_to_T, fx%G, fx%GV, fx%US, st%CS)
   call check_real(error, maxval(abs(ru(fx%G%isc,fx%G%jsc,:) - 1.0)), 0.0, thr=1.0e-14, more="remnant is 1 with no drag")
 
-  ! With drag only on the bottom interface, only the bottom layer loses momentum, by a factor h / (h + dt a).
-  call vf_set_a(fx, st, hm, [0., 0., 0., 0., 0., A])
+  ! With drag only on the bottom interface, only the bottom layer loses momentum, by a factor h / (h + dt a), with
+  ! the thickness and drag of the point.
+  call vf_set_a(fx, st, hm, [0., 0., 0., 0., 0., A], vary=.true.)
   call vertvisc_remnant(st%visc, ru, rv, dt_s*fx%US%s_to_T, fx%G, fx%GV, fx%US, st%CS)
-  bot_exp = hm(5) / (hm(5) + dt_s * A)
-  call check_real(error, ru(fx%G%isc,fx%G%jsc,5), bot_exp, rel=.true., thr=1.0e-12, more="remnant of the bottom layer")
-  call check_real(error, maxval(abs(ru(fx%G%isc,fx%G%jsc,1:4) - 1.0)), 0.0, thr=1.0e-13, &
+  i = fx%G%isc ; j = fx%G%jsc
+  bot_exp = (hm(5) * hfac(fx, i, j)) / (hm(5) * hfac(fx, i, j) + dt_s * (A * afac(fx, i, j)))
+  call check_real(error, ru(i,j,5), bot_exp, rel=.true., thr=1.0e-12, more="remnant of the bottom layer")
+  call check_real(error, maxval(abs(ru(i,j,1:4) - 1.0)), 0.0, thr=1.0e-13, &
                   more="remnant of the layers above the bottom drag")
   call vf_finish(fx, st)
 end subroutine test_remnant
+
+!> Test a column with two layers of 1e-10 m between thick ones, with strong coupling across them.  This is the case
+!! for which the elimination in vertvisc is written in the form of Schopf and Loughe (1995), which has no
+!! subtractions, rather than as the Thomas algorithm that ref_solve uses, whose pivots lose precision here.  The
+!! oracle is therefore not ref_solve but the momentum budget of each column, in which the change in the momentum
+!! equals the surface stress minus the bottom stress, and that the velocity of each thin layer is the mean of the
+!! velocities of the layers above and below it, weighted by the coupling coefficients across the interfaces.
+subroutine test_thin_layers(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx
+  type(vf_state) :: st
+  real, allocatable :: u0(:,:,:), v0(:,:,:) ! The velocities before the viscous step [L T-1 ~> m s-1]
+  real :: hm(5)   ! The layer thicknesses before they are varied [m]
+  real :: am(6)   ! The coupling coefficients across the interfaces before they are varied [m s-1]
+  real :: uo(5), vo(5) ! The initial velocities [m s-1]
+  real :: dm      ! The change in the momentum of a column [H L T-1 ~> m2 s-1 or kg m-1 s-1]
+  real :: wmean   ! The coupling-weighted mean velocity of the layers on either side of a layer [L T-1 ~> m s-1]
+  real :: err_u, err_v ! The largest errors in the momentum budget [R L Z T-2 ~> Pa]
+  real :: err_thin ! The largest difference between a thin layer's velocity and wmean [m s-1]
+  real :: scale   ! The wind stress [R L Z T-2 ~> Pa]
+  real :: mom_thr(2), thin_thr(2) ! The tolerances of the momentum budget [nondim] and the thin layers [m s-1]
+  integer :: i, j, k, pass
+  real, parameter :: tau = 0.1 ! The zonal wind stress [Pa]
+
+  hm = [100., 1.0e-10, 1.0e-10, 200., 150.]
+  uo = [0.4, -0.6, 0.9, -0.2, 0.1] ; vo = [-0.3, 0.5, -0.8, 0.25, -0.05]
+  ! The tolerances are about 100 times the largest values measured with gfortran in the Boussinesq, non-Boussinesq
+  ! and rescaled programs.  The relative errors in the momentum budget were 4.5e-13 in the first case and 2.6e-13
+  ! in the second, from rounding.  The thin layers differ from the weighted means of their neighbours by 3.0e-15
+  ! m s-1 in the first case, which is the expected h du / (dt (a_K + a_K+1)) from their thickness, and by 4.2e-17
+  ! m s-1 in the second, which is rounding.  ref_solve, a plain Thomas sweep, differs from the model by 1.2e-5 m s-1
+  ! in the second case, and the relative error of the Thomas algorithm in this momentum budget is 2e-5 to 4e-4,
+  ! depending on the thicknesses and coupling coefficients of the column.
+  mom_thr = [5.0e-11, 3.0e-11] ; thin_thr = [3.0e-13, 5.0e-15]
+  call vf_setup(fx, st, "vf_thin", [ character(len=60) :: 'KV = 1.0e-3' ])
+  allocate(u0, mold=st%u) ; allocate(v0, mold=st%v)
+  scale = tau * fx%US%Pa_to_RLZ_T2
+  do pass=1,2
+    if (pass == 1) then
+      ! Strong coupling across the thin layers, which mixes the thick layers above and below them.
+      am = [0., 0.5, 50.0, 0.2, 1.0e-3, 2.0e-3]
+    else
+      ! Very strong coupling between the two thin layers, which are weakly coupled to the thick layers.  The pivot
+      ! of the Thomas algorithm for the second thin layer is then a difference of numbers of about dt a_3 = 6e11 m
+      ! that leaves about dt (a_2 + a_4) = 1.2 m, so it loses about 12 of its 16 significant digits.
+      am = [0., 1.0e-3, 1.0e9, 1.0e-3, 1.0e-3, 2.0e-3]
+    endif
+    call vf_fill(fx, st, hm, uo, vo)
+    call vf_set_a(fx, st, hm, am, vary=.true.)
+    st%forces%taux(:,:) = scale ; st%forces%tauy(:,:) = -0.5 * scale
+    u0(:,:,:) = st%u(:,:,:) ; v0(:,:,:) = st%v(:,:,:)
+    call vf_run(fx, st, dt_s, bot=.true.)
+    err_u = 0.0 ; err_v = 0.0 ; err_thin = 0.0
+    do j=fx%G%jsc,fx%G%jec ; do i=fx%G%IscB,fx%G%IecB ; if (fx%G%mask2dCu(i,j) > 0.5) then
+      dm = 0.0
+      do k=1,5 ; dm = dm + st%CS%h_u(i,j,k) * (st%u(i,j,k) - u0(i,j,k)) ; enddo
+      err_u = max(err_u, abs(dm * fx%GV%H_to_RZ * fx%US%T_to_s / dt_s - (st%forces%taux(i,j) - st%taux_bot(i,j))))
+      do k=2,3
+        wmean = (st%CS%a_u(i,j,k) * st%u(i,j,k-1) + st%CS%a_u(i,j,k+1) * st%u(i,j,k+1)) / &
+                (st%CS%a_u(i,j,k) + st%CS%a_u(i,j,k+1))
+        err_thin = max(err_thin, abs(st%u(i,j,k) - wmean) * fx%US%L_T_to_m_s)
+      enddo
+    endif ; enddo ; enddo
+    do j=fx%G%JscB,fx%G%JecB ; do i=fx%G%isc,fx%G%iec ; if (fx%G%mask2dCv(i,j) > 0.5) then
+      dm = 0.0
+      do k=1,5 ; dm = dm + st%CS%h_v(i,j,k) * (st%v(i,j,k) - v0(i,j,k)) ; enddo
+      err_v = max(err_v, abs(dm * fx%GV%H_to_RZ * fx%US%T_to_s / dt_s - (st%forces%tauy(i,j) - st%tauy_bot(i,j))))
+      do k=2,3
+        wmean = (st%CS%a_v(i,j,k) * st%v(i,j,k-1) + st%CS%a_v(i,j,k+1) * st%v(i,j,k+1)) / &
+                (st%CS%a_v(i,j,k) + st%CS%a_v(i,j,k+1))
+        err_thin = max(err_thin, abs(st%v(i,j,k) - wmean) * fx%US%L_T_to_m_s)
+      enddo
+    endif ; enddo ; enddo
+    call check_real(error, err_u / scale, 0.0, thr=mom_thr(pass), &
+                    more="thin layers: u momentum: change = surface stress - bottom stress")
+    call check_real(error, err_v / scale, 0.0, thr=mom_thr(pass), &
+                    more="thin layers: v momentum: change = surface stress - bottom stress")
+    call check_real(error, err_thin, 0.0, thr=thin_thr(pass), &
+                    more="thin layers take the coupling-weighted mean velocity of the layers on either side")
+    call check(error, maxval(abs(st%taux_bot(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec))) > 0.01*scale, .true., &
+               more="thin layers: the bottom stress is not trivially zero")
+  enddo
+  call vf_finish(fx, st)
+end subroutine test_thin_layers
 
 !> Test the coupling coefficients for layers of uniform thickness, which are Kv / dz between the layers and
 !! Kv / (dz / 2) between the bottom layer and the sea floor
@@ -704,21 +989,34 @@ subroutine test_coupling_uniform(error)
   call vf_finish(fx, st)
 end subroutine test_coupling_uniform
 
-!> Test that the same coupling coefficients are found for u and v in an isotropic setup with a bottom boundary layer
+!> Test that the same coupling coefficients are found for u and v in an isotropic setup with a bottom boundary layer.
+!! The thicknesses increase to the east and to the north at the same rate, so the coefficients at the u-point and
+!! the v-point at (isc,jsc) agree only if they are found from h(isc+1,jsc) and h(isc,jsc+1) respectively.
 subroutine test_uv_symmetry(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx
   type(vf_state) :: st
-  integer :: i, j
+  real :: hm(5) ! The layer thicknesses at the test point [m]
+  real :: sc    ! The thickness of a layer at a point [m]
+  integer :: i, j, k, ii, jj
 
+  hm = [50., 150., 250., 350., 200.]
   call vf_setup(fx, st, "vf_uvsym", [ character(len=60) :: 'KV = 1.0e-3', 'KV_EXTRA_BBL = 0.01', 'HBBL = 120.0', &
                                        'KV_ML_INVZ2 = 0.05' ])
-  call vf_fill(fx, st, [50., 150., 250., 350., 200.])
-  call vf_coef(fx, st, dt_s)
   i = fx%G%isc ; j = fx%G%jsc
+  do k=1,5 ; do jj=fx%G%jsd,fx%G%jed ; do ii=fx%G%isd,fx%G%ied
+    sc = hm(k) * (1.0 + (0.15*real(ii-i) + 0.15*real(jj-j)))
+    st%h(ii,jj,k) = sc * fx%GV%m_to_H ; st%dz(ii,jj,k) = sc * fx%US%m_to_Z
+  enddo ; enddo ; enddo
+  ! The velocities and the friction velocity are zero, so there is no upwinding and no law of the wall.
+  call vf_coef(fx, st, dt_s)
   call check_real_array(error, st%CS%a_u(i,j,:), st%CS%a_v(i,j,:), thr=1.0e-12*maxval(st%CS%a_u(i,j,:)), &
                         more="a_u and a_v agree")
   call check_real_array(error, st%CS%h_u(i,j,:), st%CS%h_v(i,j,:), thr=0.0, more="h_u and h_v agree")
+  call check_real(error, st%CS%h_u(i,j,1) / fx%GV%m_to_H, 0.5 * (hm(1) + 1.15*hm(1)), rel=.true., thr=1.0e-12, &
+                  more="the thickness of the top layer at the u-point is the mean of those on either side")
+  call check(error, maxval(abs(st%CS%a_u(i,j,:) - st%CS%a_u(i+1,j,:))) > 0.01 * maxval(st%CS%a_u(i,j,:)), .true., &
+             more="the coupling coefficients vary from one point to the next")
   call vf_finish(fx, st)
 end subroutine test_uv_symmetry
 
@@ -912,7 +1210,7 @@ subroutine check_ml_coupling(error, name, extra, use_ml, use_floor, ustar, hml, 
   real, parameter :: vk = 0.41
 
   kv = 1.0e-4 ; dzm = 40.0
-  call vf_setup(fx, st, name, [ character(len=60) :: 'KV = 1.0e-4', 'HMIX_FIXED = 100.0', extra ])
+  call vf_setup(fx, st, name, ([ character(len=60) :: 'KV = 1.0e-4', 'HMIX_FIXED = 100.0', extra ]))
   call vf_fill(fx, st, [(dzm, K=1,5)])
   st%forces%ustar(:,:) = ustar * (fx%US%m_to_Z * fx%US%T_to_s)
   if (nint > 3) then ! A dynamic mixed layer, which is 3.5 layers thick
@@ -1001,8 +1299,7 @@ subroutine test_dynamic_ml(error)
 end subroutine test_dynamic_ml
 
 !> The thicknesses at a velocity point that the viscosity uses for thicknesses that increase from the first to the
-!! second
-!! column, upwinded near the bottom, in MKS units, and the sum of the thicknesses found on the way
+!! second column, upwinded near the bottom, in MKS units
 subroutine ref_hvel(hL, hR, usgn, harmonic, bl_scale, hbbl, hv)
   real,    intent(in)  :: hL(:)     !< The layer thicknesses in the first column [m]
   real,    intent(in)  :: hR(:)     !< The layer thicknesses in the second column [m]
@@ -1057,7 +1354,7 @@ subroutine check_hvel(error, name, extra, harmonic, bl_scale, hbbl, label)
   integer :: i, j, k, n, ii, jj
   real, parameter :: u0 = 0.1
 
-  call vf_setup(fx, st, name, [ character(len=60) :: 'KV = 1.0e-3', extra ])
+  call vf_setup(fx, st, name, ([ character(len=60) :: 'KV = 1.0e-3', extra ]))
   i = fx%G%isc ; j = fx%G%jsc
   do k=1,5
     do jj=fx%G%jsd,fx%G%jed ; do ii=fx%G%isd,fx%G%ied
@@ -1380,8 +1677,7 @@ subroutine check_shelf_hvel(error, name, usgn, label)
   call vf_coef(fx, st, dt_s)
   call ref_hvel(hL, hR, usgn, .false., 0.0, 150.0, hv)
   ! Under the shelf, the thicknesses are the smaller of those and the thicknesses upwinded from the top, with the
-  ! distance
-  ! from the top of the thinner column, if the velocity is from the thinner column.
+  ! distance from the top of the thinner column, if the velocity is from the thinner column.
   topL = sum(hL) ; topR = sum(hR)
   zh = 0.0 ; cL = 0.0 ; cR = 0.0
   do k=1,5
@@ -1504,6 +1800,31 @@ subroutine test_cfl_ramp(error)
   call vf_finish(fx, st)
 end subroutine test_cfl_ramp
 
+!> The increments of the velocity in each layer of uniform thickness hm_uni from the nonlocal boundary layer stress
+!! of vertFPmix, for a boundary layer thickness at the velocity point, in MKS units.  The derivative of the shape
+!! function is 1 + sigma (2 a2 + 3 a3 sigma) above sigma = 0.35 and 2 G_m (sigma - 1) / (1 - 0.35)^2 below it,
+!! where sigma is the depth of the layer center over the boundary layer thickness, and 0 for sigma >= 1.
+subroutine fpmix_ref(hb, tau, cemp, rho0, inc)
+  real, intent(in)  :: hb     !< The boundary layer thickness at the velocity point [m]
+  real, intent(in)  :: tau    !< The wind stress [Pa]
+  real, intent(in)  :: cemp   !< The empirical coefficient of the nonlocal stress [nondim]
+  real, intent(in)  :: rho0   !< The mean density [kg m-3]
+  real, intent(out) :: inc(:) !< The increments of the velocity in each layer [m s-1]
+  ! Local variables
+  real :: sig ! The depth of a layer center over the boundary layer thickness [nondim]
+  real :: dG  ! The derivative of the shape function [nondim]
+  integer :: k
+  real, parameter :: a2 = -2.1637, a3 = 0.5831, sig_m = 0.35, G_m = 0.11 ! Shape parameters [nondim]
+
+  do k=1,size(inc)
+    sig = (real(k) - 0.5) * hm_uni / hb
+    dG = 0.0
+    if (sig < sig_m) dG = 1.0 + sig * (2.0*a2 + 3.0*a3*sig)
+    if ((sig >= sig_m) .and. (sig < 1.0)) dG = 2.0 * G_m * (sig - 1.0) / (1.0 - sig_m)**2
+    inc(k) = dt_s * cemp * (tau / rho0) * dG / hb
+  enddo
+end subroutine fpmix_ref
+
 !> Test the nonlocal boundary layer stress increments of vertFPmix, which are spread over the boundary layer using
 !! the shape function of the K-Profile Parameterization
 subroutine test_fpmix(error)
@@ -1512,14 +1833,32 @@ subroutine test_fpmix(error)
   type(vf_state) :: st
   type(wave_parameters_CS), pointer :: Waves => NULL()
   real, allocatable :: hbl(:,:), uo(:,:,:), vo(:,:,:), ui(:,:,:), vi(:,:,:)
-  real :: sig, dG(5), inc_u(5), inc_v(5), dev_u, dev_v, rho0, hb
+  real, allocatable :: hbl_m(:,:) ! The boundary layer thickness at tracer points [m]
+  real :: inc(5)  ! The expected increments of the velocity at a point [m s-1]
+  real :: dev_u, dev_v ! The largest differences between the increments and the expected values [m s-1]
+  real :: big_u, big_v ! The largest expected increments [m s-1]
+  real :: below   ! The sum of the magnitudes of the increments below the boundary layer [m s-1]
+  real :: rho0    ! The mean density [kg m-3]
+  real :: hb      ! The boundary layer thickness at a velocity point [m]
+  integer :: n_in(2), n_out(2) ! The numbers of velocity points with the third layer inside and outside of the
+                               ! boundary layer, for u and v
   integer :: k, i, j
-  real, parameter :: tau = 0.2, cemp = 0.8, a2 = -2.1637, a3 = 0.5831, sig_m = 0.35, G_m = 0.11
+  real, parameter :: tau = 0.2, cemp = 0.8
 
   call vf_setup(fx, st, "vf_fpmix", [ character(len=60) :: 'KV = 1.0e-3' ])
   call vf_fill(fx, st, [(hm_uni, k=1,5)], [(0.0, k=1,5)], [(0.0, k=1,5)])
   call vf_coef(fx, st, dt_s)
-  allocate(hbl(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=350.0 * fx%GV%m_to_H)
+  ! The boundary layer thickness increases by 50 m per point in i and 20 m per point in j, using the global indices
+  ! (wrapped in the zonally reentrant domain, so that the halo update in vertFPmix does not change it).  It is
+  ! between 425 m and 615 m at the open u-points and between 460 m and 630 m at the open v-points, so the centers
+  ! of the layers at 100 m and 300 m are always in the boundary layer, the one at 500 m is at some points and not
+  ! at others, and the one at 700 m never is.  All the tracer points next to an open velocity point are ocean, so
+  ! the land mask weights in the averaging to the velocity points are all 1.
+  allocate(hbl(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), hbl_m(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed))
+  do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    hbl_m(i,j) = 380.0 + (50.0*real(global_i(fx, i)) + 20.0*real(j + fx%G%jdg_offset))
+    hbl(i,j) = hbl_m(i,j) * fx%GV%m_to_H
+  enddo ; enddo
   allocate(uo, mold=st%u) ; allocate(vo, mold=st%v) ; allocate(ui, mold=st%u) ; allocate(vi, mold=st%v)
   allocate(st%forces%omega_w2x(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.3)
   allocate(Waves)
@@ -1532,32 +1871,38 @@ subroutine test_fpmix(error)
   uo(:,:,:) = st%u(:,:,:) ; vo(:,:,:) = st%v(:,:,:)
   ui(:,:,:) = uo(:,:,:) ; vi(:,:,:) = vo(:,:,:)
   st%forces%taux(:,:) = tau * fx%US%Pa_to_RLZ_T2 ; st%forces%tauy(:,:) = -0.5 * tau * fx%US%Pa_to_RLZ_T2
-
-  ! The layer centers are at 100 and 300 m, within the boundary layer of 350 m, and the one at 500 m is not.  The
-  ! derivative of the shape function is 1 + sigma (2 a2 + 3 a3 sigma) above sigma = 0.35 and
-  ! 2 G_m (sigma - 1) / (1 - 0.35)^2 below it.
-  hb = 350.0
-  do k=1,5
-    sig = (real(k) - 0.5) * hm_uni / hb
-    dG(k) = 0.0
-    if (sig < sig_m) dG(k) = 1.0 + sig * (2.0*a2 + 3.0*a3*sig)
-    if ((sig >= sig_m) .and. (sig < 1.0)) dG(k) = 2.0 * G_m * (sig - 1.0) / (1.0 - sig_m)**2
-  enddo
   rho0 = fx%GV%Rho0 * fx%US%R_to_kg_m3
-  inc_u = dt_s * cemp * (tau / rho0) * dG / hb
-  inc_v = dt_s * cemp * (-0.5 * tau / rho0) * dG / hb
   call vertFPmix(ui, vi, uo, vo, hbl, st%h, st%forces, dt_s*fx%US%s_to_T, .false., cemp, fx%G, fx%GV, fx%US, st%CS, &
                  st%OBC, Waves)
-  i = fx%G%isc ; j = fx%G%jsc
-  dev_u = maxval(abs((ui(i,j,:) - uo(i,j,:)) * fx%US%L_T_to_m_s - inc_u))
-  dev_v = maxval(abs((vi(i,j,:) - vo(i,j,:)) * fx%US%L_T_to_m_s - inc_v))
-  call check_real(error, dev_u / maxval(abs(inc_u)), 0.0, thr=1.0e-9, more="u increments from the nonlocal stress")
-  call check_real(error, dev_v / maxval(abs(inc_v)), 0.0, thr=1.0e-9, more="v increments from the nonlocal stress")
-  call check(error, (inc_u(1) < 0.0) .and. (inc_u(2) < 0.0) .and. (dG(3) == 0.0), .true., &
-             more="the increments are nonzero in the two layers in the boundary layer and zero below it")
-  call check_real(error, abs(ui(i,j,3) - uo(i,j,3)) + abs(ui(i,j,4) - uo(i,j,4)) + abs(ui(i,j,5) - uo(i,j,5)), &
-                  0.0, thr=0.0, &
-                  more="no increment below the boundary layer")
+
+  ! The boundary layer thickness at a velocity point is the mean of those at the tracer points on either side.
+  dev_u = 0.0 ; big_u = 0.0 ; below = 0.0 ; n_in(:) = 0 ; n_out(:) = 0
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%IscB,fx%G%IecB ; if (fx%G%mask2dCu(i,j) > 0.5) then
+    hb = 0.5 * (hbl_m(i,j) + hbl_m(i+1,j))
+    call fpmix_ref(hb, tau, cemp, rho0, inc)
+    if (inc(3) == 0.0) then ; n_out(1) = n_out(1) + 1 ; else ; n_in(1) = n_in(1) + 1 ; endif
+    do k=1,5
+      dev_u = max(dev_u, abs((ui(i,j,k) - uo(i,j,k)) * fx%US%L_T_to_m_s - inc(k)))
+      big_u = max(big_u, abs(inc(k)))
+      if (inc(k) == 0.0) below = below + abs(ui(i,j,k) - uo(i,j,k))
+    enddo
+  endif ; enddo ; enddo
+  dev_v = 0.0 ; big_v = 0.0
+  do j=fx%G%JscB,fx%G%JecB ; do i=fx%G%isc,fx%G%iec ; if (fx%G%mask2dCv(i,j) > 0.5) then
+    hb = 0.5 * (hbl_m(i,j) + hbl_m(i,j+1))
+    call fpmix_ref(hb, -0.5 * tau, cemp, rho0, inc)
+    if (inc(3) == 0.0) then ; n_out(2) = n_out(2) + 1 ; else ; n_in(2) = n_in(2) + 1 ; endif
+    do k=1,5
+      dev_v = max(dev_v, abs((vi(i,j,k) - vo(i,j,k)) * fx%US%L_T_to_m_s - inc(k)))
+      big_v = max(big_v, abs(inc(k)))
+      if (inc(k) == 0.0) below = below + abs(vi(i,j,k) - vo(i,j,k))
+    enddo
+  endif ; enddo ; enddo
+  call check_real(error, dev_u / big_u, 0.0, thr=1.0e-9, more="u increments from the nonlocal stress at each point")
+  call check_real(error, dev_v / big_v, 0.0, thr=1.0e-9, more="v increments from the nonlocal stress at each point")
+  call check_real(error, below, 0.0, thr=0.0, more="no increment below the boundary layer")
+  call check(error, minval(n_in) > 0 .and. minval(n_out) > 0, .true., &
+             more="the third layer is in the boundary layer at some u- and v-points and not at others")
 
   ! With no stress there are no increments, and with the diagnostics of the post-processing the velocities are the same.
   st%forces%taux(:,:) = 0.0 ; st%forces%tauy(:,:) = 0.0
@@ -1685,8 +2030,8 @@ subroutine test_trunc_file(error)
   call remove_files([character(len=40) :: 'MOM_vert_friction_u_trunc.txt', 'MOM_vert_friction_v_trunc.txt'])
   call set_calendar_type(NOLEAP) ! The report of a truncation gives the date
   call vf_setup(fx, st, "vf_tfile", [ character(len=60) :: 'KV = 1.0e-3', 'CFL_TRUNCATE = 0.5', 'CFL_REPORT = 0.4', &
-                'U_TRUNC_FILE = MOM_vert_friction_u_trunc.txt', 'V_TRUNC_FILE = MOM_vert_friction_v_trunc.txt' ], &
-                accel=.true.)
+                'VEL_UNDERFLOW = 1.0e-6', 'U_TRUNC_FILE = MOM_vert_friction_u_trunc.txt', &
+                'V_TRUNC_FILE = MOM_vert_friction_v_trunc.txt' ], accel=.true.)
   ni = fx%G%iec - fx%G%isc + 1 ; nj = fx%G%jec - fx%G%jsc + 1
   vmax = 0.5 * (fx%G%areaT(fx%G%isc,fx%G%jsc) / fx%G%dy_Cu(fx%G%isc,fx%G%jsc)) * fx%US%L_to_m / dt_long
   vt = 0.9 * vmax
@@ -1695,11 +2040,15 @@ subroutine test_trunc_file(error)
   call vf_coef(fx, st, dt_long)
   call vertvisc_limit_vel(st%u, st%v, st%h, st%ADp, st%CDp, st%forces, st%visc, dt_long*fx%US%s_to_T, fx%G, fx%GV, &
                           fx%US, st%CS)
-  ue = [10.0, 45.0, -vt, 1.0e-7, 30.0]
+  ! The velocity of 1e-7 m s-1, which is below VEL_UNDERFLOW, is set to zero in the scan that finds the columns to
+  ! write, which is separate from the underflow in test_truncation without the files.
+  ue = [10.0, 45.0, -vt, 0.0, 30.0]
   call check_real(error, max_dev_u(fx, st, ue), 0.0, thr=1.0e-9, &
-       more="u is truncated the same way when columns are written")
+       more="u is truncated and underflows the same way when columns are written")
   call check_real(error, max_dev_v(fx, st, ue), 0.0, thr=1.0e-9, &
-       more="v is truncated the same way when columns are written")
+       more="v is truncated and underflows the same way when columns are written")
+  call check_real(error, abs(st%u(fx%G%isc,fx%G%jsc,4)) + abs(st%v(fx%G%isc,fx%G%jsc,4)), 0.0, thr=0.0, &
+       more="the velocities below VEL_UNDERFLOW are exactly zero")
   n_open = 0
   do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
     if (fx%G%mask2dCu(i,j) > 0.5) n_open = n_open + 1

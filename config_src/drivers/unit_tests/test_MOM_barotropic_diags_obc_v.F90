@@ -2,7 +2,7 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
-!> Driver for the unit test of the diagnostics of the barotropic solver at open boundaries.
+!> Driver for the unit tests of the diagnostics of the barotropic solver at open boundaries on meridional faces.
 program test_MOM_barotropic_diags_obc_v
 
 use MOM_barotropic_diags_tests, only : collect_tests => collect_obc_v_tests
@@ -12,7 +12,7 @@ use MOM_testdrive_utils, only : run_unit_test_driver
 implicit none
 
 call set_test_diagnostics([character(len=60) :: 'ocean_model:SSH_v_OBC', 'ocean_model:vbt_OBC', &
-    'ocean_model:eta_bt', 'ocean_model:vhbt', 'ocean_model:vbt'])
+    'ocean_model:eta_bt', 'ocean_model:vhbt', 'ocean_model:vbtav'])
 call test_infra_init()
 call set_test_grid_params([character(len=40) :: 'NIGLOBAL = 8', 'NJGLOBAL = 6', 'NIHALO = 4', 'NJHALO = 4', &
                           'LENLON = 800.0', 'LENLAT = 600.0'])

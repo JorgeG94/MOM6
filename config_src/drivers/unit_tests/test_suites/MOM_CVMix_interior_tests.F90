@@ -60,10 +60,12 @@ subroutine collect_tests(tests)
     new_unittest("PP81 shear mixing has the documented dependence on the Richardson number", test_shear_pp81), &
     new_unittest("smoothing a uniform Richardson number changes nothing, and vanished layers are filled", &
         test_shear_smoothing), &
+    new_unittest("the 1-2-1 filter of the Richardson number is not recursive (bug #77)", test_shear_smooth_spike), &
     new_unittest("shear mixing gives identical columns and skips land", test_shear_uniform_land), &
     new_unittest("convection init reads and rescales the parameters", test_conv_init), &
     new_unittest("convection mixes only statically unstable interfaces, below the boundary layer", test_conv_step), &
     new_unittest("convection weights the mixing when a buoyancy threshold is set", test_conv_weights), &
+    new_unittest("convection does not skip land points", test_conv_land), &
     new_unittest("double diffusion init reads and rescales the parameters", test_ddiff_init), &
     new_unittest("salt fingering needs the right signs and a density ratio below the critical value", &
         test_ddiff_finger), &
@@ -84,6 +86,7 @@ subroutine collect_nonbous_tests(tests)
     new_unittest("convection init reads and rescales the parameters", test_conv_init), &
     new_unittest("convection mixes only statically unstable interfaces, below the boundary layer", test_conv_step), &
     new_unittest("convection weights the mixing when a buoyancy threshold is set", test_conv_weights), &
+    new_unittest("convection does not skip land points", test_conv_land), &
     new_unittest("double diffusion init reads and rescales the parameters", test_ddiff_init), &
     new_unittest("salt fingering needs the right signs and a density ratio below the critical value", &
         test_ddiff_finger), &
@@ -97,7 +100,8 @@ end subroutine collect_nonbous_tests
 subroutine collect_diag_tests(tests)
   type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
 
-  tests = [ new_unittest("shear and convection diagnostics are registered, filled and posted", test_diagnostics) ]
+  tests = [ new_unittest("shear and convection diagnostics get ids, and the arrays they post are filled", &
+                         test_diagnostics) ]
 end subroutine collect_diag_tests
 
 !> The LMD94 interior diffusivity, nu0 (1 - (Ri/Ri0)^2)^p for Ri below Ri0 and nu0 for negative Ri [m2 s-1]
@@ -124,7 +128,9 @@ real function ri_to_dTdk(Ri)
   ri_to_dTdk = Ri * du_mks**2 * Rho0_mks / (g_mks * 0.2 * dz_m)
 end function ri_to_dTdk
 
-!> Set up the thermodynamic state of a test, with the same column at every point
+!> Set up the thermodynamic state of a test, with the same column at every point.  In a model that is not
+!! Boussinesq the specific volume of each layer is set from the linear equation of state, so that the vertical
+!! distances across layers are found from it, as in a model run, and are 10 Rho0 / rho(k) m.
 subroutine make_state(fx, name, lines, st, T, S, h_m, u)
   type(test_fixture_type), intent(inout) :: fx !< The model setup
   character(len=*),        intent(in)    :: name !< A name for the test
@@ -137,7 +143,7 @@ subroutine make_state(fx, name, lines, st, T, S, h_m, u)
   ! Local variables
   integer :: k, isd, ied, jsd, jed
 
-  call test_fixture_init(fx, name, [character(len=80) :: 'EQN_OF_STATE = "LINEAR"', lines])
+  call test_fixture_init(fx, name, ([character(len=80) :: 'EQN_OF_STATE = "LINEAR"', lines]))
   call EOS_init(fx%PF, st%EOS, fx%US)
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed
   if (allocated(st%T3)) deallocate(st%T3, st%S3, st%h3, st%u3, st%v3)
@@ -152,6 +158,15 @@ subroutine make_state(fx, name, lines, st, T, S, h_m, u)
   enddo
   st%tv%eqn_of_state => st%EOS
   st%tv%T => st%T3 ; st%tv%S => st%S3
+  if (allocated(st%tv%SpV_avg)) deallocate(st%tv%SpV_avg)
+  st%tv%valid_SpV_halo = -1
+  if (.not.fx%GV%Boussinesq) then
+    allocate(st%tv%SpV_avg(isd:ied,jsd:jed,nz))
+    do k=1,nz
+      st%tv%SpV_avg(:,:,k) = fx%US%R_to_kg_m3 / ((1000.0 - 0.2 * T(k)) + 0.8 * S(k))
+    enddo
+    st%tv%valid_SpV_halo = min(fx%G%isc - isd, fx%G%jsc - jsd)
+  endif
 end subroutine make_state
 
 !> Calculate the shear mixing of a column of the given gradient Richardson number, and return the diffusivity and
@@ -215,9 +230,10 @@ subroutine test_shear_init(error)
   call check(error, CS%n_smooth_ri, 0, more="no smoothing of the Richardson number by default")
   call check(error, all([CS%id_N2, CS%id_S2, CS%id_ri_grad, CS%id_kd, CS%id_kv] <= 0), .true., &
              more="no diagnostics are requested")
+  call CVMix_shear_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
 
-  nullify(CS)
   call make_state(fx, "shear_overrides", [character(len=80) :: 'USE_PP81 = True', 'NU_ZERO = 0.01', 'RI_ZERO = 0.7', &
                   'PRANDTL_CVMIX_SHEAR = 2.0', 'KPP_EXP = 2.0', 'N_SMOOTH_RI = 2'], st, T, S)
   used = CVMix_shear_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS)
@@ -230,12 +246,14 @@ subroutine test_shear_init(error)
   call check_real(error, CS%KPP_exp, 2.0, more="KPP_EXP [nondim]", thr=1.0e-15)
   call check(error, CS%n_smooth_ri, 2, more="N_SMOOTH_RI")
   call check(error, allocated(CS%ri_grad_orig), .true., more="the original Richardson number is stored when smoothing")
-  ! A second initialization with an associated control structure warns and leaves it as it is.
+  ! A second initialization with an associated control structure warns and leaves it as it is.  It returns before
+  ! its result is set, so the value of used is undefined here and is not checked.
   first => CS
   used = CVMix_shear_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS)
   call check(error, associated(CS, first), .true., more="a second shear init keeps the control structure")
   call check(error, CS%n_smooth_ri, 2, more="a second shear init leaves the parameters")
   call CVMix_shear_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
 end subroutine test_shear_init
 
@@ -282,8 +300,10 @@ subroutine test_shear_lmd94(error)
     call check_real(error, kd(i,j,nz+1), expect, more="LMD94 diffusivity at the bottom copies the one above [m2 s-1]", &
                     thr=1.0e-9 * 5.0e-3)
     call CVMix_shear_end(CS)
+    deallocate(CS)
     call test_fixture_end(fx)
   enddo
+  ! This checks the test helper lmd_kd, not MOM6 code.
   call check(error, lmd_kd(0.8, 5.0e-3, 0.8, 3.0) == 0.0 .and. lmd_kd(0.05, 5.0e-3, 0.8, 3.0) > lmd_kd(0.5, 5.0e-3, &
              0.8, 3.0), .true., more="the diffusivity falls to zero at the critical Richardson number")
 
@@ -296,12 +316,15 @@ subroutine test_shear_lmd94(error)
   call check_real_array(error, kv(i,j,2:nz), [(2.5 * expect, k=2,nz)], more="viscosity is Prandtl times diffusivity", &
                         thr=1.0e-9 * 2.5e-2)
   call CVMix_shear_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
 end subroutine test_shear_lmd94
 
 !> The LMD94 diffusivity of a column with a different stratification at each interface, with the gradient Richardson
 !! number found by hand from the buoyancy frequency, N2 = g (rho(k) - rho(k-1)) / (rho_ref dz), where rho_ref is the
-!! Boussinesq reference density or, in a model that is not Boussinesq, the mean of the densities of the two layers.
+!! Boussinesq reference density or, in a model that is not Boussinesq, the mean of the densities of the two layers,
+!! and dz is the mean of the vertical extents of the two layers, 10 m or, in a model that is not Boussinesq,
+!! 10 Rho0 / rho(k) m.
 subroutine test_shear_varying(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -310,18 +333,22 @@ subroutine test_shear_varying(error)
   real, allocatable :: kd(:,:,:), kv(:,:,:) ! The results [m2 s-1]
   real, parameter :: T_col(nz) = [20.0, 19.97, 19.85, 19.8, 19.2] ! The layer temperatures [degC]
   real :: rho(nz) ! The layer densities [kg m-3]
-  real :: rho_ref, N2, Ri, expect ! The reference density [kg m-3], buoyancy frequency [s-2], Richardson number
-                                    ! [nondim] and expected diffusivity [m2 s-1]
+  real :: dz_lay(nz) ! The vertical extents of the layers [m]
+  real :: rho_ref, dz_int ! The reference density [kg m-3] and the distance across an interface [m]
+  real :: N2, Ri, expect ! The buoyancy frequency [s-2], Richardson number [nondim] and expected diffusivity [m2 s-1]
   integer :: i, j, k
 
   call run_shear(fx, "shear_varying", [character(len=80) :: 'USE_LMD94 = True'], CS, st, 0.0, kd, kv, T_col=T_col)
   i = fx%G%isc ; j = fx%G%jsc
-  rho(:) = 1000.0 - 0.2 * T_col(:) + 0.8 * 35.0
+  rho(:) = (1000.0 - 0.2 * T_col(:)) + 0.8 * 35.0
+  dz_lay(:) = dz_m
+  if (.not.fx%GV%Boussinesq) dz_lay(:) = (dz_m * Rho0_mks) / rho(:)
   do k=2,nz
     rho_ref = Rho0_mks
     if (.not.(fx%GV%Boussinesq .or. fx%GV%semi_Boussinesq)) rho_ref = 0.5 * (rho(k-1) + rho(k))
-    N2 = g_mks * (rho(k) - rho(k-1)) / (rho_ref * dz_m)
-    Ri = N2 / ((du_mks / dz_m)**2)
+    dz_int = 0.5 * (dz_lay(k-1) + dz_lay(k))
+    N2 = g_mks * (rho(k) - rho(k-1)) / (rho_ref * dz_int)
+    Ri = N2 / ((du_mks / dz_int)**2)
     expect = lmd_kd(Ri, 5.0e-3, 0.8, 3.0)
     call check_real(error, kd(i,j,k), expect, thr=1.0e-8 * 5.0e-3, &
                     more="LMD94 diffusivity from the buoyancy frequency of each interface [m2 s-1]")
@@ -330,6 +357,7 @@ subroutine test_shear_varying(error)
   enddo
   call check(error, kd(i,j,3) < kd(i,j,2) .or. kd(i,j,3) == 0.0, .true., more="the diffusivities are not all equal")
   call CVMix_shear_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
 end subroutine test_shear_varying
 
@@ -358,6 +386,8 @@ subroutine test_shear_unstable(error)
                         more="unstable column has the maximum diffusivity everywhere", thr=1.0e-9 * 5.0e-3)
   call check_real_array(error, kv(i,j,:) * fx%GV%HZ_T_to_m2_s, [(5.0e-3, k=1,nz+1)], &
                         more="unstable column has the maximum viscosity everywhere", thr=1.0e-9 * 5.0e-3)
+  call CVMix_shear_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
 
   ! No shear and stable stratification: Ri is huge so there is no mixing, except at the surface where Ri is set to 0
@@ -372,11 +402,15 @@ subroutine test_shear_unstable(error)
                   thr=1.0e-9 * 5.0e-3)
   call check_real_array(error, kd_stable(2:nz+1), [(0.0, k=2,nz+1)], more="no mixing in a stable unsheared column", &
                         thr=1.0e-30)
+  call CVMix_shear_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
 end subroutine test_shear_unstable
 
 !> The PP81 diffusivity and viscosity of a column with a uniform Richardson number, using the CVMix defaults, are
-!! nu = nu0 / (1 + 5 Ri)^2 and kappa = nu / (1 + 5 Ri), with nu0 = 0.01 m2 s-1.
+!! nu = nu0 / (1 + 5 Ri)^2 and kappa = nu / (1 + 5 Ri), with nu0 = 0.01 m2 s-1.  The shear parameters that MOM6
+!! reads (NU_ZERO, RI_ZERO, PRANDTL_CVMIX_SHEAR and KPP_EXP) are passed to CVMix as those of LMD94 only, so they
+!! do not change the PP81 results (#184).
 subroutine test_shear_pp81(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -400,12 +434,31 @@ subroutine test_shear_pp81(error)
                     thr=1.0e-9 * 1.0e-2)
     call check(error, kd(i,j,3) < kv(i,j,3), .true., more="PP81 diffusivity is smaller than viscosity when Ri > 0")
     call CVMix_shear_end(CS)
+    deallocate(CS)
     call test_fixture_end(fx)
   enddo
+
+  ! With PP81, CVMix_shear_init passes NU_ZERO, RI_ZERO, PRANDTL_CVMIX_SHEAR and KPP_EXP to cvmix_init_shear as
+  ! the KPP_* (LMD94) arguments, which CVMix ignores for its PP scheme, and it passes no PP_* arguments, so PP81
+  ! always uses the CVMix defaults (#184).  This records that with other values of them the result is still that
+  ! of the formula above, with nu0 = 0.01 m2 s-1.
+  call run_shear(fx, "shear_pp81_params", [character(len=80) :: 'USE_PP81 = True', 'NU_ZERO = 0.02', &
+                 'RI_ZERO = 0.3', 'PRANDTL_CVMIX_SHEAR = 3.0', 'KPP_EXP = 1.0'], CS, st, 0.5, kd, kv)
+  call check_real(error, CS%Nu_Zero * fx%US%Z2_T_to_m2_s, 2.0e-2, more="NU_ZERO is read [m2 s-1]", thr=1.0e-15)
+  nu = 1.0e-2 / (1.0 + 5.0 * 0.5)**2
+  kap = nu / (1.0 + 5.0 * 0.5)
+  call check_real_array(error, kv(i,j,2:nz), [(nu, k=2,nz)], thr=1.0e-9 * 1.0e-2, &
+                        more="PP81 viscosity uses nu0 = 0.01 m2 s-1 whatever NU_ZERO is (#184)")
+  call check_real_array(error, kd(i,j,2:nz), [(kap, k=2,nz)], thr=1.0e-9 * 1.0e-2, &
+                        more="PP81 diffusivity uses nu0 = 0.01 m2 s-1 whatever NU_ZERO is (#184)")
+  call CVMix_shear_end(CS)
+  deallocate(CS)
+  call test_fixture_end(fx)
 end subroutine test_shear_pp81
 
 !> A uniform Richardson number is unchanged by the 1-2-1 smoothing, whatever the number of passes, and the
-!! Richardson number is filled across vanished layers before it is smoothed.
+!! Richardson number at the top interface of a vanished layer is filled from the interface above before it is
+!! smoothed.
 subroutine test_shear_smoothing(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -413,50 +466,80 @@ subroutine test_shear_smoothing(error)
   type(CVMix_shear_cs), pointer :: CS => NULL() ! The shear control structure
   real, allocatable :: kd0(:,:,:), kv0(:,:,:), kd1(:,:,:), kv1(:,:,:) ! The results [m2 s-1]
   real :: hcol(nz) ! The thickness of the layers [m]
-  real :: Tspike(nz) ! The temperature of the layers of a column with a spike in the Richardson number [degC]
   integer :: n, i, j
 
   call run_shear(fx, "shear_nosmooth", [character(len=80) :: 'USE_LMD94 = True'], CS, st, 0.3, kd0, kv0)
   i = fx%G%isc ; j = fx%G%jsc
   call CVMix_shear_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
   do n=1,3
-    call run_shear(fx, "shear_smooth", [character(len=80) :: 'USE_LMD94 = True', &
-                   'N_SMOOTH_RI = '//to_string(n)], CS, st, 0.3, kd1, kv1)
+    call run_shear(fx, "shear_smooth", ([character(len=80) :: 'USE_LMD94 = True', &
+                   'N_SMOOTH_RI = '//to_string(n)]), CS, st, 0.3, kd1, kv1)
     call check_real_array(error, kd1(i,j,:), kd0(i,j,:), more="smoothing a uniform Richardson number, diffusivity", &
                           thr=1.0e-9 * 5.0e-3)
     call check_real_array(error, kv1(i,j,:), kv0(i,j,:), more="smoothing a uniform Richardson number, viscosity", &
                           thr=1.0e-9 * 5.0e-3)
     call CVMix_shear_end(CS)
+    deallocate(CS)
     call test_fixture_end(fx)
   enddo
 
   ! A vanished layer halves the distance across the two interfaces next to it, so without smoothing the
-  ! Richardson number there is half that of the other interfaces, and with smoothing it is raised by the fill
+  ! Richardson number at both of them is half that of the other interfaces: Ri = [0, 0.3, 0.15, 0.15, 0.3, 0.3].
   hcol = [10.0, 10.0, 0.0, 10.0, 10.0]
   call run_shear(fx, "shear_vanished0", [character(len=80) :: 'USE_LMD94 = True'], CS, st, 0.3, kd0, kv0, h_m=hcol)
   call check_real(error, kd0(i,j,3), lmd_kd(0.15, 5.0e-3, 0.8, 3.0), &
-                  more="without smoothing the Richardson number across a vanished layer is halved [m2 s-1]", &
+                  more="without smoothing the Richardson number above a vanished layer is halved [m2 s-1]", &
+                  thr=1.0e-9 * 5.0e-3)
+  call check_real(error, kd0(i,j,4), lmd_kd(0.15, 5.0e-3, 0.8, 3.0), &
+                  more="without smoothing the Richardson number below a vanished layer is halved [m2 s-1]", &
                   thr=1.0e-9 * 5.0e-3)
   call CVMix_shear_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
+  ! Before smoothing, the Richardson number of the interface above it, Ri(k-1), is copied into interface k when layer
+  ! k has vanished.  That is the top interface of the vanished layer only, so the column becomes
+  ! Ri = [0, 0.3, 0.3, 0.15, 0.3, 0.3], and one pass of the filter gives Ri(3) = 0.075 + 0.15 + 0.0375 = 0.2625.
+  ! The smoothed value at interface 4 also depends on bug #77 (0.215625 now, 0.225 with a non-recursive filter), so
+  ! it is not checked here; the spike test checks the filter.
   call run_shear(fx, "shear_vanished1", [character(len=80) :: 'USE_LMD94 = True', 'N_SMOOTH_RI = 1'], CS, st, 0.3, &
                  kd1, kv1, h_m=hcol)
-  call check(error, kd1(i,j,3) < kd0(i,j,3), .true., more="the filled and smoothed Richardson number is larger")
-  call check(error, all(kd1(i,j,:) >= 0.0) .and. all(kd1(i,j,:) <= 5.0e-3), .true., &
-             more="the smoothed diffusivity stays between zero and the maximum")
+  call check_real(error, kd1(i,j,3), lmd_kd(0.2625, 5.0e-3, 0.8, 3.0), &
+                  more="the Richardson number above a vanished layer is filled from above and smoothed [m2 s-1]", &
+                  thr=1.0e-9 * 5.0e-3)
+  call check_real(error, kd1(i,j,2), lmd_kd(0.3, 5.0e-3, 0.8, 3.0), &
+                  more="the first interior interface is neither filled nor smoothed [m2 s-1]", thr=1.0e-9 * 5.0e-3)
   call CVMix_shear_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
+end subroutine test_shear_smoothing
 
-  ! A spike of the Richardson number at interface 3, where the other interfaces have Ri = 0, is not changed by a
-  ! uniform column, so it shows the stencil of the filter: the new value at interface 3 is 0.25*0 + 0.5*0.4 + 0.25*0.
+!> A spike of the Richardson number at interface 3, where the other interfaces have Ri = 0, is not changed by a
+!! uniform column, so it shows the stencil of the 1-2-1 filter: one pass gives Ri = [0, 0, 0.2, 0.1, 0, 0].
+!!
+!! Known bug #77: calculate_CVMix_shear takes the part of the filter from the interface above from the value that
+!! has just been smoothed (dummy = 0.25 * Ri_grad(k)) in place of the value before this pass (Ri_grad_prev(k)), so
+!! the filter is recursive and one pass gives Ri = [0, 0, 0.2, 0.05, 0.0125, 0.0125].  The checks at interfaces 4
+!! and 5 fail until the bug is fixed.
+subroutine test_shear_smooth_spike(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(state_type), target :: st ! The state
+  type(CVMix_shear_cs), pointer :: CS => NULL() ! The shear control structure
+  real, allocatable :: kd0(:,:,:), kv0(:,:,:), kd1(:,:,:), kv1(:,:,:) ! The results [m2 s-1]
+  real :: Tspike(nz) ! The temperature of the layers of a column with a spike in the Richardson number [degC]
+  integer :: i, j
+
   Tspike(:) = 20.0 ; Tspike(3:nz) = 20.0 - ri_to_dTdk(0.4)
   call run_shear(fx, "shear_spike0", [character(len=80) :: 'USE_LMD94 = True'], CS, st, 0.0, kd0, kv0, T_col=Tspike)
+  i = fx%G%isc ; j = fx%G%jsc
   call check_real(error, kd0(i,j,3), lmd_kd(0.4, 5.0e-3, 0.8, 3.0), thr=1.0e-9 * 5.0e-3, &
                   more="the unsmoothed diffusivity at the spike of the Richardson number [m2 s-1]")
   call check_real(error, kd0(i,j,2), 5.0e-3, thr=1.0e-9 * 5.0e-3, &
                   more="the unsmoothed diffusivity beside the spike of the Richardson number [m2 s-1]")
   call CVMix_shear_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
   call run_shear(fx, "shear_spike1", [character(len=80) :: 'USE_LMD94 = True', 'N_SMOOTH_RI = 1'], CS, st, 0.0, &
                  kd1, kv1, T_col=Tspike)
@@ -464,15 +547,17 @@ subroutine test_shear_smoothing(error)
                   more="the diffusivity at the spike of the Richardson number is that of half the spike [m2 s-1]")
   call check_real(error, kd1(i,j,2), 5.0e-3, thr=1.0e-9 * 5.0e-3, &
                   more="the Richardson number at the first interior interface is not smoothed, so it is 0 [m2 s-1]")
-  ! Production bug: calculate_CVMix_shear (MOM_CVMix_shear.F90, the 1-2-1 filter) takes the part of the filter from
-  ! the interface above from the new value (dummy = 0.25 * Ri_grad(k)) in place of the previous one, so the value
-  ! at interface 4 is 0.125 times the spike in place of 0.25 times it, and the values at interfaces 4 and 5 are
-  ! not checked.
+  ! These two checks fail until bug #77 is fixed.  Now Ri(4) = 0.05 and Ri(5) = 0.0125.
+  call check_real(error, kd1(i,j,4), lmd_kd(0.1, 5.0e-3, 0.8, 3.0), thr=1.0e-9 * 5.0e-3, &
+                  more="below the spike the Richardson number is a quarter of the spike (bug #77) [m2 s-1]")
+  call check_real(error, kd1(i,j,5), lmd_kd(0.0, 5.0e-3, 0.8, 3.0), thr=1.0e-9 * 5.0e-3, &
+                  more="two interfaces below the spike the Richardson number stays 0 (bug #77) [m2 s-1]")
   call CVMix_shear_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
-end subroutine test_shear_smoothing
+end subroutine test_shear_smooth_spike
 
-!> Every column of a uniform state gives the same result, and a land point keeps its input.
+!> Every column of a uniform state gives the same result, and the neighbors of a land point are calculated.
 subroutine test_shear_uniform_land(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -495,12 +580,11 @@ subroutine test_shear_uniform_land(error)
            source=7.0)
   call calculate_CVMix_shear(st%u3, st%v3, st%h3, st%tv, kd_h, kv_h, fx%G, fx%GV, fx%US, CS)
   fx%G%mask2dT(il,jl) = mask_save
-  call check_real_array(error, kd_h(il,jl,:), [(7.0, i=1,nz+1)], more="a land point keeps its input diffusivity", &
-                        thr=1.0e-30)
-  call check_real_array(error, kv_h(il,jl,:), [(7.0, i=1,nz+1)], more="a land point keeps its input viscosity", &
-                        thr=1.0e-30)
+  ! The values at the land point are not checked: calculate_CVMix_shear skips land points, and its kd and kv are
+  ! intent(out), so their values there are undefined on return.
   call check(error, kd_h(il-1,jl,3) /= 7.0, .true., more="the neighbors of a land point are calculated")
   call CVMix_shear_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
 end subroutine test_shear_uniform_land
 
@@ -634,6 +718,39 @@ subroutine test_conv_step(error)
   call test_fixture_end(fx)
 end subroutine test_conv_step
 
+!> calculate_CVMix_conv does not skip land points, as the check of the land mask is commented out in
+!! MOM_CVMix_conv.F90.  This records that a land point of uniform temperature and salinity, which has N2 = 0 at
+!! every interior interface, counts as unstable there and is mixed with KD_CONV, while its stable neighbors are not.
+subroutine test_conv_land(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(state_type), target :: st ! The state
+  type(CVMix_conv_cs) :: CS ! The convection control structure
+  real, allocatable :: kd(:,:,:), kv(:,:,:), ka(:,:,:) ! The results [m2 s-1]
+  real :: T(nz), S(nz) ! A column [degC], [ppt]
+  real :: mask_save ! The saved mask [nondim]
+  integer :: k, il, jl
+
+  T = [20.0, 19.0, 18.0, 17.0, 16.0] ; S(:) = 35.0
+  call make_state(fx, "conv_land", [character(len=80) :: 'USE_CVMix_CONVECTION = True'], st, T, S)
+  call check(error, CVMix_conv_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS), .true., more="convection is used")
+  il = fx%G%isc + 1 ; jl = fx%G%jsc + 1
+  st%T3(il,jl,:) = 20.0 * fx%US%degC_to_C
+  if (allocated(st%tv%SpV_avg)) st%tv%SpV_avg(il,jl,:) = st%tv%SpV_avg(il,jl,1)
+  mask_save = fx%G%mask2dT(il,jl)
+  fx%G%mask2dT(il,jl) = 0.0
+  call run_conv(fx, CS, st, 0.0, kd, kv, ka, 1.0e-5)
+  fx%G%mask2dT(il,jl) = mask_save
+  call check_real_array(error, kd(il,jl,:), [1.0e-5, 1.0e-5 + 1.0, 1.0e-5 + 1.0, 1.0e-5 + 1.0, 1.0e-5 + 1.0, 1.0e-5], &
+                        more="a uniform land column is mixed at every interior interface", thr=1.0e-12)
+  call check_real_array(error, kv(il,jl,:), [1.0e-5, 1.0e-5 + 1.0, 1.0e-5 + 1.0, 1.0e-5 + 1.0, 1.0e-5 + 1.0, 1.0e-5], &
+                        more="a uniform land column has convective viscosity at every interior interface", &
+                        thr=1.0e-12)
+  call check_real_array(error, kd(il-1,jl,:), [(1.0e-5, k=1,nz+1)], more="the stable neighbor is not mixed", &
+                        thr=1.0e-14)
+  call test_fixture_end(fx)
+end subroutine test_conv_land
+
 !> With a negative threshold of the buoyancy frequency the mixing is weighted by (1 - (1 - N2/N2c)^2)^3 up to the
 !! threshold and is the full value below it, and stable interfaces get none.
 subroutine test_conv_weights(error)
@@ -730,9 +847,9 @@ subroutine test_ddiff_init(error)
   call check(error, trim(CS%diff_conv_type), "MC76", more="default DIFF_CONV_TYPE")
   call check(error, CS%debug, .false., more="no debugging by default")
   call CVMix_ddiff_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
 
-  nullify(CS)
   call make_state(fx, "ddiff_overrides", [character(len=80) :: 'USE_CVMIX_DDIFF = True', 'CVMIX_DDIFF%', &
                   'STRAT_PARAM_MAX = 3.0', 'KAPPA_DDIFF_S = 2.0e-4', 'DDIFF_EXP1 = 2.0', 'DDIFF_EXP2 = 2.0', &
                   'KAPPA_DDIFF_PARAM1 = 1.0', 'KAPPA_DDIFF_PARAM2 = 5.0', 'KAPPA_DDIFF_PARAM3 = -0.5', &
@@ -748,13 +865,15 @@ subroutine test_ddiff_init(error)
   call check_real(error, CS%kappa_ddiff_param3, -0.5, more="KAPPA_DDIFF_PARAM3 [nondim]", thr=1.0e-14)
   call check_real(error, CS%mol_diff * fx%US%Z2_T_to_m2_s, 2.0e-6, more="MOL_DIFF [m2 s-1]", thr=1.0e-19)
   call check(error, trim(CS%diff_conv_type), "K88", more="DIFF_CONV_TYPE")
-  ! A second initialization with an associated control structure warns and leaves it as it is.
+  ! A second initialization with an associated control structure warns and leaves it as it is.  It returns before
+  ! its result is set, so the value of used is undefined here and is not checked.
   first => CS
   used = CVMix_ddiff_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS)
   call check(error, associated(CS, first), .true., more="a second double diffusion init keeps the control structure")
   call check_real(error, CS%mol_diff * fx%US%Z2_T_to_m2_s, 2.0e-6, more="a second init leaves MOL_DIFF [m2 s-1]", &
                   thr=1.0e-19)
   call CVMix_ddiff_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
 end subroutine test_ddiff_init
 
@@ -798,9 +917,30 @@ subroutine test_ddiff_finger(error)
     call check_real(error, rrho(i,j,1), 0.0, more="no density ratio at the surface", thr=1.0e-30)
     call check_real(error, rrho(i,j,nz+1), 7.0, more="the bottom density ratio is not set", thr=1.0e-30)
     call CVMix_ddiff_end(CS)
-    nullify(CS)
+    deallocate(CS)
     call test_fixture_end(fx)
   enddo
+
+  ! The defaults of the parameters are those of CVMix, so the parameters are changed here to check that they are
+  ! passed to CVMix.  With R_max = 3, p1 = 2, p2 = 2 and kappa = 2e-4 m2 s-1, a density ratio of 2.8, which is above
+  ! the default critical value, gives a salinity diffusivity of 2e-4 (1 - 0.9^2)^2 m2 s-1.
+  dT = 1.12 ; dS = 0.1
+  T(:) = [(20.0 - dT * real(k-1), k=1,nz)] ; S(:) = [(35.0 - dS * real(k-1), k=1,nz)]
+  call make_state(fx, "ddiff_finger_params", [character(len=80) :: 'USE_CVMIX_DDIFF = True', 'CVMIX_DDIFF%', &
+                  'STRAT_PARAM_MAX = 3.0', 'KAPPA_DDIFF_S = 2.0e-4', 'DDIFF_EXP1 = 2.0', 'DDIFF_EXP2 = 2.0', &
+                  '%CVMIX_DDIFF'], st, T, S)
+  call check(error, CVMix_ddiff_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS), .true., &
+             more="double diffusion is used")
+  call run_ddiff(fx, CS, st, kdt, kds, rrho, 0.0)
+  Rr = (0.2 * dT) / (0.8 * dS)
+  expect = 2.0e-4 * (1.0 - ((Rr - 1.0) / 2.0)**2)**2
+  call check_real_array(error, kds(i,j,2:nz), [(expect, k=2,nz)], thr=1.0e-12 * 1.0e-4, &
+                        more="salinity diffusivity of a finger case with changed parameters")
+  call check_real_array(error, kdt(i,j,2:nz), [(0.7 * expect, k=2,nz)], thr=1.0e-12 * 1.0e-4, &
+                        more="temperature diffusivity of a finger case with changed parameters")
+  call CVMix_ddiff_end(CS)
+  deallocate(CS)
+  call test_fixture_end(fx)
 end subroutine test_ddiff_finger
 
 !> With both the temperature and the salinity increasing downward, and the density ratio below 1, the diffusive
@@ -826,8 +966,8 @@ subroutine test_ddiff_diffusive(error)
   do m=1,2 ; do n=1,size(case_dT)
     dT = case_dT(n) ; dS = case_dS(n)
     T(:) = [(20.0 - dT * real(k-1), k=1,nz)] ; S(:) = [(35.0 - dS * real(k-1), k=1,nz)]
-    call make_state(fx, "ddiff_diffusive", [character(len=80) :: 'USE_CVMIX_DDIFF = True', 'CVMIX_DDIFF%', &
-                    'DIFF_CONV_TYPE = "'//trim(conv_type(m))//'"', '%CVMIX_DDIFF'], st, T, S)
+    call make_state(fx, "ddiff_diffusive", ([character(len=80) :: 'USE_CVMIX_DDIFF = True', 'CVMIX_DDIFF%', &
+                    'DIFF_CONV_TYPE = "'//trim(conv_type(m))//'"', '%CVMIX_DDIFF']), st, T, S)
     call check(error, CVMix_ddiff_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS), .true., &
                more="double diffusion is used")
     call run_ddiff(fx, CS, st, kdt, kds, rrho, 0.0)
@@ -852,9 +992,29 @@ subroutine test_ddiff_diffusive(error)
                           thr=1.0e-9)
     call check(error, Rr < 1.0 .and. dd > 0.0, .true., more="the density ratio is below one and mixing is positive")
     call CVMix_ddiff_end(CS)
-    nullify(CS)
+    deallocate(CS)
     call test_fixture_end(fx)
   enddo ; enddo
+
+  ! The defaults of the parameters are those of CVMix, so the parameters of the Marmorino and Caldwell formula are
+  ! changed here to check that they are passed to CVMix.
+  dT = -0.2 ; dS = -0.2
+  T(:) = [(20.0 - dT * real(k-1), k=1,nz)] ; S(:) = [(35.0 - dS * real(k-1), k=1,nz)]
+  call make_state(fx, "ddiff_diffusive_params", [character(len=80) :: 'USE_CVMIX_DDIFF = True', 'CVMIX_DDIFF%', &
+                  'MOL_DIFF = 2.0e-6', 'KAPPA_DDIFF_PARAM1 = 1.0', 'KAPPA_DDIFF_PARAM2 = 5.0', &
+                  'KAPPA_DDIFF_PARAM3 = -0.5', '%CVMIX_DDIFF'], st, T, S)
+  call check(error, CVMix_ddiff_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS), .true., &
+             more="double diffusion is used")
+  call run_ddiff(fx, CS, st, kdt, kds, rrho, 0.0)
+  Rr = (0.2 * dT) / (0.8 * dS)
+  dd = 2.0e-6 * 1.0 * exp(5.0 * exp(-0.5 * (1.0 / Rr - 1.0)))
+  call check_real_array(error, kdt(i,j,2:nz), [(dd, k=2,nz)], thr=1.0e-12 * dd, &
+                        more="diffusive convection temperature diffusivity with changed parameters, MC76")
+  call check_real_array(error, kds(i,j,2:nz), [(0.15 * Rr * dd, k=2,nz)], thr=1.0e-12 * dd, &
+                        more="diffusive convection salinity diffusivity with changed parameters, MC76")
+  call CVMix_ddiff_end(CS)
+  deallocate(CS)
+  call test_fixture_end(fx)
 end subroutine test_ddiff_diffusive
 
 !> Every column of a uniform state gives the same result, and a land point keeps its input.
@@ -890,11 +1050,13 @@ subroutine test_ddiff_uniform_land(error)
                         thr=1.0e-30)
   call check(error, kds(il-1,jl,3) /= 7.0, .true., more="the neighbors of a land point are calculated")
   call CVMix_ddiff_end(CS)
+  deallocate(CS)
   call test_fixture_end(fx)
 end subroutine test_ddiff_uniform_land
 
-!> With the diagnostics requested, the arrays that are posted are filled with the buoyancy frequency, shear and
-!! Richardson number of the column, and the Richardson number before and after smoothing are kept.
+!> With the diagnostics requested, every diagnostic gets a positive id, and the arrays of the control structure
+!! that are posted are filled with the buoyancy frequency, shear and Richardson number of the column, before and
+!! after smoothing.  What post_data writes is not checked.
 subroutine test_diagnostics(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -944,9 +1106,9 @@ subroutine test_diagnostics(error)
   call check(error, maxval(CS%ri_grad(i,j,:)) <= maxval(Ri) .and. minval(CS%ri_grad(i,j,:)) >= minval(Ri), .true., &
              more="smoothing does not create new extremes")
   call CVMix_shear_end(CS)
+  deallocate(CS)
 
   ! Convection, with an unstable interface at 4
-  allocate(kd(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz+1), kv(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz+1), source=0.0)
   call run_conv(fx, CCS, st, 0.0, kd, kv, ka, 0.0)
   call check_real_array(error, kd(i,j,:), [0.0, 0.0, 0.0, 1.0, 0.0, 0.0], more="convective diffusivity", thr=1.0e-12)
   call test_fixture_end(fx)

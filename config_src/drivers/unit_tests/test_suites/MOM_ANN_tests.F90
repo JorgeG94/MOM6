@@ -99,8 +99,12 @@ subroutine test_hidden_layer(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(ANN_CS) :: ann ! Network
   real :: result(1), without_bias, with_bias, normalized ! Network outputs [A]
+  real :: optimized(1), array_result(2,1) ! Outputs of the other implementations [A]
 
   call ANN_allocate(ann, 3, [4, 4, 1])
+  ! The weights and biases of the two layers are 4*4 + 4 and 4*1 + 1, and each of the input and output
+  ! normalizations has a mean and a norm per input or output, 2*4 + 2*1.
+  call check(error, ann%parameters, 35, more="the number of parameters of a [4, 4, 1] network")
   call set_hidden_layers(ann, 0.)
   call ANN_apply_vector_orig([-1., 0., 1., 2.], result, ann)
   without_bias = result(1)
@@ -111,11 +115,18 @@ subroutine test_hidden_layer(error)
   call set_output_normalization(ann, norms=[2.], means=[-10.])
   call ANN_apply_vector_orig([0., 2., 4., 6.], result, ann)
   normalized = result(1)
+  ! The other implementations on the same network, which has an odd number of layers, so that their branches for
+  ! an odd count are checked against a fixed value too.  The second row of the array input is shifted by 1, which
+  ! adds 4 to the sum before the output normalization.
+  call ANN_apply_vector_oi([0., 2., 4., 6.], optimized, ann)
+  call ANN_apply_array_sio(2, reshape([0., 1., 2., 3., 4., 5., 6., 7.], [2, 4]), array_result, ann)
   call ANN_end(ann)
 
   call check(error, without_bias == 3., more="Rectifier and summation")
   call check(error, with_bias == 6., more="Rectifier, summation and bias")
   call check(error, normalized == 2., more="Rectifier, summation, bias and normalization")
+  call check(error, optimized(1) == 2., more="Optimized vector inference with three layers")
+  call check(error, all(array_result(:,1) == [2., 5.]), more="Array inference with three layers")
 end subroutine test_hidden_layer
 
 !> Check four-layer inference using the vector and array implementations.
@@ -150,8 +161,10 @@ subroutine test_random_inference(error)
   real, allocatable :: input(:), original(:), optimized(:), inputs(:,:), outputs(:,:) ! Inputs and outputs [A]
   real :: dev ! The largest relative difference between implementations for one network [nondim]
   real :: max_dev ! The largest difference between implementations, relative to the larger of 1 and the output [nondim]
-  real, parameter :: tol = 1.0e-12 ! The tolerance for the difference between implementations, which sum up to 8
-                                   ! terms in each of up to 9 layers in a different order [nondim]
+  ! The three implementations start each output from the bias and add the products of the inputs and weights in
+  ! the same order, with the same normalization expressions, so they give bitwise identical results (as the
+  ! module documentation promises).  Any difference, even from a reordered sum, is reported.
+  real, parameter :: tol = 0.0 ! The tolerance for the difference between implementations [nondim]
   integer :: n_bad, first_bad ! The number of networks with a difference above the tolerance and the first of them
 
   call random_seed(size=seed_size)
@@ -170,16 +183,16 @@ subroutine test_random_inference(error)
     call ANN_random(ann, num_layers, widths(1:num_layers))
     allocate(input(widths(1)), original(widths(num_layers)), optimized(widths(num_layers)))
     allocate(inputs(num_points,widths(1)), outputs(num_points,widths(num_layers)))
-    call random_number(input)
-    input(:) = (2. * input(:)) - 1.
-    do i = 1, num_points
-      inputs(i,:) = input(:)
-    enddo
-    call ANN_apply_vector_orig(input, original, ann)
-    call ANN_apply_vector_oi(input, optimized, ann)
+    ! Each point of the array input has its own input, so that mixing up the points would be seen.
+    call random_number(inputs)
+    inputs(:,:) = (2. * inputs(:,:)) - 1.
     call ANN_apply_array_sio(num_points, inputs, outputs, ann)
-    dev = maxval(abs(optimized(:) - original(:)) / max(1.0, abs(original(:))))
+    dev = 0.0
     do i = 1, num_points
+      input(:) = inputs(i,:)
+      call ANN_apply_vector_orig(input, original, ann)
+      call ANN_apply_vector_oi(input, optimized, ann)
+      dev = max(dev, maxval(abs(optimized(:) - original(:)) / max(1.0, abs(original(:)))))
       dev = max(dev, maxval(abs(outputs(i,:) - original(:)) / max(1.0, abs(original(:)))))
     enddo
     max_dev = max(max_dev, dev)
