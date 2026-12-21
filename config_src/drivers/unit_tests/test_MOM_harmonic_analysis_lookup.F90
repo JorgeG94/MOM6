@@ -2,8 +2,9 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
-!> Driver for the unit test of the lookup of the frequencies of the constituents of the harmonic analysis, which
-!! can only be run without dimensional rescaling.
+!> Driver for the unit test of the lookup of the frequencies of the constituents of the harmonic analysis, without
+!! dimensional rescaling.  With rescaling the test fails because of issue #82 (see
+!! test_MOM_harmonic_analysis_lookup_rescaled).
 program test_MOM_harmonic_analysis_lookup
 
 use MOM_harmonic_analysis_init_tests, only : collect_tests => collect_lookup_tests

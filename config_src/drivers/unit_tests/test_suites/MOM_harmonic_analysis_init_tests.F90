@@ -6,7 +6,13 @@
 !!
 !! The parameters are read from a parameter file, and the control structure is compared in MKS units, so that
 !! running the suite with dimensional rescaling tests that the frequencies and the times are rescaled as
-!! documented.  HA_write is not tested, because writing the file stops the program in this build.
+!! documented.  HA_write is not tested, because writing the file stops the program in this build (issue #44).
+!!
+!! Not tested, because it stops the program: with TIDE_ADD_NODAL or TIDE_USE_EQ_PHASE, HA_init calls nodal_fu and
+!! eq_phase for every constituent in HA_CONSTITUENTS, and both stop with a FATAL error for any constituent other than
+!! the ten that MOM_tidal_forcing knows, so compound constituents such as M4 or a constituent such as XX with its
+!! frequency and phase given cannot be analyzed with either option, although the comments in HA_init say that nodal
+!! modulation is turned off for them (issue #255).
 module MOM_harmonic_analysis_init_tests
 
 use MOM_harmonic_analysis, only : HA_init, harmonic_analysis_CS, HA_node
@@ -21,8 +27,8 @@ implicit none ; private
 
 public :: collect_tests, collect_lookup_tests
 
-real, parameter :: freq_M2 = 1.4051890e-4 !< The frequency of the M2 constituent that the tests give [rad s-1]
-real, parameter :: freq_K1 = 0.7292117e-4 !< The frequency of the K1 constituent that the tests give [rad s-1]
+real, parameter :: freq_M2 = 1.4e-4 !< The frequency of the M2 constituent that the tests give [rad s-1], which
+                                   !! differs from that of MOM_tidal_forcing so that a missing read is seen
 real, parameter :: day = 86400.0 !< The number of seconds in a day [s]
 
 contains
@@ -38,12 +44,11 @@ subroutine collect_tests(tests)
     new_unittest("fields are registered", test_fields) ]
 end subroutine collect_tests
 
-!> Collect the test of the frequencies that are looked up if they are not given.  The looked-up frequencies
-!! are in s-1 and are not converted to the internal units of time (a production bug in
-!! HA_init in src/diagnostics/MOM_harmonic_analysis.F90, around lines 186-205: the frequencies from the tidal
-!! forcing module, in rad s-1, are stored in CS%freq [T-1] without the factor US%s_to_T), so that the test can
-!! only be used without dimensional rescaling, and it checks CS%freq times US%s_to_T, which is the frequency in s-1
-!! only when there is no rescaling.
+!> Collect the test of the frequencies that are looked up if they are not given.  CS%freq is in [T-1 ~> s-1], so
+!! CS%freq * US%s_to_T is the frequency in s-1.  HA_init stores the looked-up frequencies, which are in rad s-1,
+!! without the factor US%T_to_s that the scale argument applies to the frequencies that are given (issue #82), so
+!! this test passes without dimensional rescaling and fails on purpose with it, in the driver
+!! test_MOM_harmonic_analysis_lookup_rescaled.
 subroutine collect_lookup_tests(tests)
   type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
 
@@ -75,7 +80,7 @@ subroutine test_parameters(error)
   integer :: yr, mo, dy, hr, mn, sc ! The elements of a date
 
   call begin(fx, CS, Time, "ha_params", [character(len=60) :: 'HA_CONSTITUENTS = "M2 XX"', &
-             'HA_M2_FREQ = 1.4051890e-4', 'HA_XX_FREQ = 3.0e-5', 'HA_XX_PHASE_T0 = 0.75', &
+             'HA_M2_FREQ = 1.4e-4', 'HA_XX_FREQ = 3.0e-5', 'HA_XX_PHASE_T0 = 0.75', &
              'HA_START_TIME = -1.5', 'HA_END_TIME = 3.0', 'HA_PATH = "./out_"', 'HA_SSH = True', &
              'TIDE_REF_DATE = 2000, 1, 1'], 2)
   call check(error, CS%HAready, .true., more="analysis is ready")
@@ -113,8 +118,9 @@ subroutine test_parameters(error)
 end subroutine test_parameters
 
 !> The equilibrium phase and the nodal modulation are those of the tidal forcing module for the reference
-!! time, or for the time of the nodal reference date.  The values of the modulation are within a few percent of
-!! 1 for M2, and the modulation is not applied to constituents if it is not requested.
+!! time, or for the time of the nodal reference date.  The equilibrium phase replaces a phase that is given.
+!! The amplitude modulation of M2 is 1 - 0.037 cos(N), so it differs from 1 by at most 0.037, and the modulation
+!! is not applied to constituents if it is not requested.
 subroutine test_phases(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -127,8 +133,10 @@ subroutine test_phases(error)
   do n=1,3
     select case (n)
       case (1) ! The nodal longitude is that of the reference time
+        ! A phase that is given is replaced by the equilibrium phase.
         call begin(fx, CS, Time, "ha_phase1", [character(len=60) :: 'HA_CONSTITUENTS = "M2 K1"', 'HA_END_TIME = 1.0', &
-                   'TIDE_REF_DATE = 2000, 1, 1', 'TIDE_USE_EQ_PHASE = True', 'TIDE_ADD_NODAL = True'], 2)
+                   'TIDE_REF_DATE = 2000, 1, 1', 'TIDE_USE_EQ_PHASE = True', 'TIDE_ADD_NODAL = True', &
+                   'HA_M2_PHASE_T0 = 0.75'], 2)
       case (2) ! The nodal longitude is that of another date
         call begin(fx, CS, Time, "ha_phase2", [character(len=60) :: 'HA_CONSTITUENTS = "M2 K1"', 'HA_END_TIME = 1.0', &
                    'TIDE_REF_DATE = 2000, 1, 1', 'TIDE_USE_EQ_PHASE = True', 'TIDE_ADD_NODAL = True', &
@@ -144,7 +152,7 @@ subroutine test_phases(error)
     call nodal_fu("M2", lon_nodal%N, fn, un)
     call check_real(error, CS%tide_fn(1), fn, more="amplitude modulation of M2, case "//to_string(n))
     call check_real(error, CS%tide_un(1), un, more="phase modulation of M2, case "//to_string(n))
-    call check(error, abs(CS%tide_fn(1) - 1.0) < 0.05 .and. abs(CS%tide_fn(1) - 1.0) > 0.0, .true., &
+    call check(error, abs(CS%tide_fn(1) - 1.0) <= 0.0371 .and. abs(CS%tide_fn(1) - 1.0) > 0.0, .true., &
                more="the nodal modulation of M2 is a small change, case "//to_string(n))
     call nodal_fu("K1", lon_nodal%N, fn, un)
     call check_real(error, CS%tide_fn(2), fn, more="amplitude modulation of K1, case "//to_string(n))
@@ -162,7 +170,10 @@ subroutine test_phases(error)
 end subroutine test_phases
 
 !> If the end of the window is not after the start of the run, or is not after the start of the window,
-!! the analysis is not performed, and no fields are registered even if they are requested.
+!! the analysis is not performed, and no fields are registered even if they are requested.  On these early returns
+!! HA_init does not set CS%length, so the list of fields, which is null by default, is what shows that nothing was
+!! registered.  A positive start time with a later end time starts the analysis that long after the start of the
+!! run.
 subroutine test_window(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -172,16 +183,25 @@ subroutine test_window(error)
   call begin(fx, CS, Time, "ha_window_end", [character(len=60) :: 'HA_CONSTITUENTS = "M2"', 'HA_END_TIME = 0.0', &
              'HA_SSH = True'], 1)
   call check(error, CS%HAready, .false., more="no analysis if the end time is zero")
-  call check(error, CS%length, 0, more="no field is registered if the end time is zero")
+  call check(error, associated(CS%list), .false., more="no field is registered if the end time is zero")
   call test_fixture_end(fx)
   call begin(fx, CS, Time, "ha_window_rev", [character(len=60) :: 'HA_CONSTITUENTS = "M2"', 'HA_START_TIME = 2.0', &
              'HA_END_TIME = 1.0', 'HA_SSH = True'], 1)
   call check(error, CS%HAready, .false., more="no analysis if the end is before the start")
-  call check(error, CS%length, 0, more="no field is registered if the end is before the start")
+  call check(error, associated(CS%list), .false., more="no field is registered if the end is before the start")
   call test_fixture_end(fx)
   call begin(fx, CS, Time, "ha_window_eq", [character(len=60) :: 'HA_CONSTITUENTS = "M2"', 'HA_START_TIME = 1.0', &
              'HA_END_TIME = 1.0', 'HA_SSH = True'], 1)
   call check(error, CS%HAready, .false., more="no analysis if the end is the start")
+  call test_fixture_end(fx)
+  call begin(fx, CS, Time, "ha_window_pos", [character(len=60) :: 'HA_CONSTITUENTS = "M2"', 'HA_START_TIME = 0.5', &
+             'HA_END_TIME = 2.0', 'HA_SSH = True'], 1)
+  call check(error, CS%HAready, .true., more="analysis with a positive start time")
+  call check_real(error, time_to_real(CS%time_start - Time), 0.5 * day, rel=.true., thr=1.0e-12, &
+                  more="a positive start time is the start of the analysis after the start of the run [s]")
+  call check_real(error, time_to_real(CS%time_end - Time), 2.0 * day, rel=.true., thr=1.0e-12, &
+                  more="the end of the analysis with a positive start time [s]")
+  call check(error, CS%length, 1, more="the field is registered with a positive start time")
   call test_fixture_end(fx)
 end subroutine test_window
 
@@ -222,16 +242,18 @@ subroutine test_lookup(error)
   type(harmonic_analysis_CS) :: CS ! The control structure
   type(time_type) :: Time ! The start of the run
   real :: m2, s2, k1, n2 ! The frequencies of the main constituents [rad s-1]
+  character(len=*), parameter :: issue_82 = " (with rescaling, issue #82: HA_init does not convert the " // &
+                                             "looked-up frequencies to [T-1])" ! The note on failures
 
   m2 = tidal_frequency("M2") ; s2 = tidal_frequency("S2") ; k1 = tidal_frequency("K1") ; n2 = tidal_frequency("N2")
   call begin(fx, CS, Time, "ha_lookup", [character(len=60) :: &
              'HA_CONSTITUENTS = "M2 O1 M4 M6 M8 S4 S6 MK3 MS4 MN4"', 'HA_END_TIME = 1.0'], 10)
   call check_real_array(error, CS%freq(1:3) * fx%US%s_to_T, [m2, tidal_frequency("O1"), 2.0 * m2], &
-                        thr=1.0e-12 * m2, more="M2, O1 and M4")
+                        thr=1.0e-12 * m2, more="M2, O1 and M4"//issue_82)
   call check_real_array(error, CS%freq(4:6) * fx%US%s_to_T, [3.0 * m2, 4.0 * m2, 2.0 * s2], &
-                        thr=1.0e-12 * m2, more="M6, M8 and S4")
+                        thr=1.0e-12 * m2, more="M6, M8 and S4"//issue_82)
   call check_real_array(error, CS%freq(7:10) * fx%US%s_to_T, [3.0 * s2, m2 + k1, m2 + s2, m2 + n2], &
-                        thr=1.0e-12 * m2, more="S6, MK3, MS4 and MN4")
+                        thr=1.0e-12 * m2, more="S6, MK3, MS4 and MN4"//issue_82)
   call test_fixture_end(fx)
 end subroutine test_lookup
 
