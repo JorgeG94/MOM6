@@ -15,7 +15,7 @@
 !! with results converted to MKS units, so that a run with dimensional rescaling tests dimensional consistency.
 module MOM_geothermal_tests
 
-use MOM_EOS, only : EOS_type, EOS_init
+use MOM_EOS, only : EOS_type, EOS_init, calculate_density_derivs, calculate_specific_vol_derivs
 use MOM_geothermal, only : geothermal_CS, geothermal_init, geothermal_end
 use MOM_geothermal, only : geothermal_in_place, geothermal_entraining
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
@@ -29,7 +29,7 @@ implicit none ; private
 
 #include <MOM_memory.h>
 
-public :: collect_tests
+public :: collect_tests, collect_overshoot_tests, collect_halo_bflx_tests
 
 real, parameter :: dt_s = 1800.0     !< The time step used for the tests [s]
 real, parameter :: layer_m = 20.0    !< The thickness of each layer, in m or the equivalent in kg m-2 [m]
@@ -63,14 +63,36 @@ subroutine collect_tests(tests)
     new_unittest("heating in place with no geothermal heating does nothing", test_off_does_nothing), &
     new_unittest("heating in place spreads the heat over the thickness", test_in_place), &
     new_unittest("heating in place omits thin columns, land and massless layers", test_in_place_skips), &
+    new_unittest("heating in place of a column thinner than the heated thickness", test_in_place_thin_column), &
     new_unittest("buoyancy flux of the heating", test_bflux), &
+    new_unittest("buoyancy flux with a nonlinear equation of state at the bottom pressure", test_bflux_nonlinear), &
     new_unittest("entraining heating without isopycnal layers heats in place", test_entraining_in_place), &
+    new_unittest("entraining heating omits thin columns and land", test_entraining_skips), &
     new_unittest("entraining heating moves heated water into the layer above", test_entraining_isopycnal), &
     new_unittest("entraining heating partly in place", test_entraining_partial), &
     new_unittest("entraining heating that exhausts a layer", test_entraining_large), &
+    new_unittest("the heated thickness that an exhausted layer does not use goes to the next layer", &
+                 test_entraining_refund), &
     new_unittest("entraining heating into the buffer layers", test_entraining_buffer), &
+    new_unittest("entraining heating of the layer below the buffer layers", test_entraining_below_buffer), &
     new_unittest("heating over a halo", test_halo) ]
 end subroutine collect_tests
+
+!> Collect the test of the entraining heating partly in place of a layer that is denser than its target density,
+!! which fails until #263 is fixed
+subroutine collect_overshoot_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("entraining heating partly in place of a layer denser than its target", test_overshoot) ]
+end subroutine collect_overshoot_tests
+
+!> Collect the test of the buoyancy flux of the heating in place over a halo, which fails until #264 is
+!! fixed
+subroutine collect_halo_bflx_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("buoyancy flux of the heating in place over a halo", test_halo_bflx) ]
+end subroutine collect_halo_bflx_tests
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Helpers
@@ -187,7 +209,8 @@ subroutine test_init_on(error)
   call check(error, .not.allocated(CS%geo_heat), more="geothermal_end deallocates the heat flux")
   call test_fixture_end(fx)
 
-  ! In layered mode the thickness tendency diagnostic is also registered (but not requested).
+  ! In layered mode the thickness tendency diagnostic is also registered, but it is not requested by this driver,
+  ! so its id is not set here.  MOM_geothermal_diags_tests checks its registration and its values.
   call test_fixture_init(fx, "geo_init_layered", [ character(len=60) :: 'GEOTHERMAL_SCALE = 0.25' ])
   call init_geo(fx, CS, .false.)
   call check_real(error, CS%geothermal_thick * fx%GV%H_to_m, 0.1, thr=1.0e-13, more="the default GEOTHERMAL_THICKNESS")
@@ -274,6 +297,8 @@ subroutine test_off_does_nothing(error)
   call geothermal_entraining(st%h, st%tv, dt_s*fx%US%s_to_T, st%ea, st%eb, fx%G, fx%GV, fx%US, CS)
   call check_real(error, sum(abs(st%tv%T - T0)), 0.0, thr=0.0, more="the temperature is unchanged")
   call check_real(error, sum(abs(st%tv%internal_heat)), 0.0, thr=0.0, more="no internal heat is recorded")
+  ! geothermal_in_place returns before it sets its intent(out) buoyancy flux, so BFlx is undefined and is not
+  ! checked (#264).
   call clean_up_state(st)
   call geothermal_end(CS)
   call test_fixture_end(fx)
@@ -327,13 +352,14 @@ subroutine test_in_place(error)
   call test_fixture_end(fx)
 end subroutine test_in_place
 
-!> Columns that are thinner than GEOTHERMAL_MIN_COLUMN_THICKNESS, land, and massless layers get no heat, and the
-!! heat that is skipped over a massless layer goes to the layers above.
+!> Columns that are thinner than GEOTHERMAL_MIN_COLUMN_THICKNESS, columns with no heat flux, land, and massless
+!! layers get no heat, and the heat that is skipped over a massless layer goes to the layers above.
 subroutine test_in_place_skips(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(geo_state), target :: st ! The state
   type(geothermal_CS) :: CS ! The control structure
+  type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
   real, allocatable :: T0(:,:,:), BFlx(:,:) ! The initial temperature [C ~> degC] and the buoyancy flux
                          ! [Z2 T-3 ~> m2 s-3]
   real :: dT_unit ! The temperature change of a layer that gets all of the heat [degC]
@@ -344,13 +370,20 @@ subroutine test_in_place_skips(error)
   call init_geo(fx, CS, .true.)
   call set_up_state(fx, st)
   is = fx%G%isc ; js = fx%G%jsc
-  ! Column 2 is only 40 m thick, column 3 is land, and column 4 has a massless bottom layer.
+  ! Column 2 is only 40 m thick, column 3 has no heat flux, and column 4 has a massless bottom layer.  The first
+  ! column of the next row is made land after the heat flux is set, so that only the mask stops its heating.
   st%h(is+1,js,:) = 8.0 * fx%GV%m_to_H
   CS%geo_heat(is+2,js) = 0.0
   st%h(is+3,js,5) = 0.0
   T0 = st%tv%T
   allocate(BFlx(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  call save_shared_grid(fx, gcopy)
+  fx%G%mask2dT(is,js+1) = 0.0
   call geothermal_in_place(st%h, st%tv, dt_s*fx%US%s_to_T, fx%G, fx%GV, fx%US, CS, BFlx)
+  call restore_shared_grid(fx, gcopy)
+  call check_real(error, sum(abs(st%tv%T(is,js+1,:) - T0(is,js+1,:))), 0.0, thr=0.0, more="a land column is not heated")
+  call check_real(error, st%tv%internal_heat(is,js+1), 0.0, thr=0.0, more="no internal heat in a land column")
+  call check_real(error, BFlx(is,js+1), 0.0, thr=0.0, more="no buoyancy flux in a land column")
   dT_unit = heat_per_cp() / layer_mass(fx)
   do k=1,5
     call check_real(error, (st%tv%T(is+1,js,k) - T0(is+1,js,k)), 0.0, thr=0.0, &
@@ -371,6 +404,46 @@ subroutine test_in_place_skips(error)
   call geothermal_end(CS)
   call test_fixture_end(fx)
 end subroutine test_in_place_skips
+
+!> A column that is 100 m thick, which is more than GEOTHERMAL_MIN_COLUMN_THICKNESS but less than the 200 m of
+!! GEOTHERMAL_THICKNESS, is heated, with the heat distributed uniformly over the heated thickness, so that each 20 m
+!! layer warms by a tenth of the warming of a layer that gets all of the heat.  The half of the heat that would go to
+!! the 100 m of the heated thickness that has no water is not applied, and only the heat that is applied is recorded
+!! in internal_heat.  (The module documentation says that heat that can not be applied is returned, but not where,
+!! so this test only pins the current split, to make any change to it visible.)
+subroutine test_in_place_thin_column(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(geo_state), target :: st ! The state
+  type(geothermal_CS) :: CS ! The control structure
+  real, allocatable :: T0(:,:,:), BFlx(:,:) ! The initial temperature [C ~> degC] and the buoyancy flux
+                         ! [Z2 T-3 ~> m2 s-3]
+  real :: dT_unit ! The temperature change of a layer that gets all of the heat [degC]
+  integer :: k, is, js
+
+  call test_fixture_init(fx, "geo_in_place_thin", [ eos_lines, [ character(len=60) :: 'GEOTHERMAL_SCALE = 100.0', &
+      'GEOTHERMAL_THICKNESS = 200.0', 'GEOTHERMAL_MIN_COLUMN_THICKNESS = 50.0' ] ])
+  call init_geo(fx, CS, .true.)
+  call set_up_state(fx, st)
+  is = fx%G%isc ; js = fx%G%jsc
+  T0 = st%tv%T
+  allocate(BFlx(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  call geothermal_in_place(st%h, st%tv, dt_s*fx%US%s_to_T, fx%G, fx%GV, fx%US, CS, BFlx)
+  dT_unit = heat_per_cp() / layer_mass(fx)
+  do k=1,5
+    call check_real(error, (st%tv%T(is,js,k) - T0(is,js,k)) * fx%US%C_to_degC, 0.1*dT_unit, thr=rel_tol*dT_unit, &
+                    more="every layer gets a tenth of the heat of a layer that gets all of it [degC]")
+  enddo
+  call check_real(error, st%tv%internal_heat(is,js) * (fx%US%C_to_degC * fx%US%R_to_kg_m3 * fx%US%Z_to_m), &
+                  0.5*heat_per_cp(), thr=rel_tol*heat_per_cp(), &
+                  more="the internal heat is the half of the heat that is applied [degC kg m-2]")
+  call check_real(error, fx%GV%H_to_RZ * sum(st%h(is,js,:) * (st%tv%T(is,js,:) - T0(is,js,:))), &
+                  st%tv%internal_heat(is,js), thr=rel_tol*st%tv%internal_heat(is,js), &
+                  more="the change in the column heat is the internal heat")
+  call clean_up_state(st)
+  call geothermal_end(CS)
+  call test_fixture_end(fx)
+end subroutine test_in_place_thin_column
 
 !> The buoyancy flux of the heating is g (d(specific volume)/dT) Q / Cp, which for the linear equation of state
 !! has d(specific volume)/dT = 0.2 / rho**2, with the Boussinesq reference density or the density of the
@@ -403,6 +476,52 @@ subroutine test_bflux(error)
   call geothermal_end(CS)
   call test_fixture_end(fx)
 end subroutine test_bflux
+
+!> With the nonlinear WRIGHT_FULL equation of state, the buoyancy flux of the heating uses the derivative of the
+!! density (or of the specific volume, without the Boussinesq approximation) with temperature of the bottom layer at
+!! the pressure at the bottom of the column, about 1e6 Pa, where it is a few percent larger than at the surface.  The
+!! expected value takes the derivative from the equation of state, at the temperature before the heating.
+subroutine test_bflux_nonlinear(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(geo_state), target :: st ! The state
+  type(geothermal_CS) :: CS ! The control structure
+  real, allocatable :: BFlx(:,:) ! The buoyancy flux [Z2 T-3 ~> m2 s-3]
+  real, allocatable :: T0(:,:,:) ! The initial temperature [C ~> degC]
+  real :: p_bot(1) ! The pressure at the bottom of the column [R L2 T-2 ~> Pa]
+  real :: B_exp(2) ! The expected buoyancy flux at the bottom pressure and at the surface [m2 s-3]
+  real :: dRdT(1), dRdS(1) ! Derivatives of the density [R C-1 ~> kg m-3 degC-1] and [R S-1 ~> kg m-3 ppt-1], or of
+                           ! the specific volume [R-1 C-1 ~> m3 kg-1 degC-1] and [R-1 S-1 ~> m3 kg-1 ppt-1]
+  integer :: n, is, js
+
+  call test_fixture_init(fx, "geo_bflux_nonlinear", [ character(len=60) :: 'EQN_OF_STATE = "WRIGHT_FULL"', &
+      'GEOTHERMAL_SCALE = 100.0', 'GEOTHERMAL_THICKNESS = 30.0' ])
+  call init_geo(fx, CS, .true.)
+  call set_up_state(fx, st)
+  is = fx%G%isc ; js = fx%G%jsc
+  allocate(BFlx(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  T0 = st%tv%T
+  call geothermal_in_place(st%h, st%tv, dt_s*fx%US%s_to_T, fx%G, fx%GV, fx%US, CS, BFlx)
+  do n=1,2
+    p_bot(1) = 0.0
+    if (n == 1) p_bot(1) = sum(st%h(is,js,:)) * (fx%GV%H_to_RZ * fx%GV%g_Earth)
+    if (fx%GV%Boussinesq .or. fx%GV%semi_Boussinesq) then
+      call calculate_density_derivs(T0(is:is,js,5), st%tv%S(is:is,js,5), p_bot, dRdT, dRdS, st%EOS)
+      B_exp(n) = -g_mks(fx) / (fx%GV%Rho0 * fx%US%R_to_kg_m3)**2 * &
+                 (dRdT(1) * fx%US%R_to_kg_m3 * fx%US%degC_to_C) * (Q_mks / Cp_mks)
+    else
+      call calculate_specific_vol_derivs(T0(is:is,js,5), st%tv%S(is:is,js,5), p_bot, dRdT, dRdS, st%EOS)
+      B_exp(n) = g_mks(fx) * (dRdT(1) * fx%US%kg_m3_to_R * fx%US%degC_to_C) * (Q_mks / Cp_mks)
+    endif
+  enddo
+  call check(error, abs(B_exp(1) - B_exp(2)) > 0.01*B_exp(1), &
+             more="the buoyancy flux at the bottom pressure differs from that at the surface")
+  call check_real(error, BFlx(is,js) * (fx%US%Z_to_m**2 * fx%US%s_to_T**3), B_exp(1), thr=1.0e-9*B_exp(1), &
+                  more="the geothermal buoyancy flux at the bottom pressure [m2 s-3]")
+  call clean_up_state(st)
+  call geothermal_end(CS)
+  call test_fixture_end(fx)
+end subroutine test_bflux_nonlinear
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Entraining heating
@@ -444,6 +563,43 @@ subroutine test_entraining_in_place(error)
   call geothermal_end(CS)
   call test_fixture_end(fx)
 end subroutine test_entraining_in_place
+
+!> The entraining form of the heating omits columns that are thinner than GEOTHERMAL_MIN_COLUMN_THICKNESS and land
+!! points, and heats the other columns as heating in place does.
+subroutine test_entraining_skips(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(geo_state), target :: st ! The state
+  type(geothermal_CS) :: CS ! The control structure
+  type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
+  real, allocatable :: T0(:,:,:) ! The initial temperature [C ~> degC]
+  real :: dT_unit ! The temperature change of a layer that gets all of the heat [degC]
+  integer :: is, js
+
+  call test_fixture_init(fx, "geo_entraining_skips", [ eos_lines, [ character(len=60) :: &
+      'GEOTHERMAL_SCALE = 100.0', 'GEOTHERMAL_THICKNESS = 30.0', 'GEOTHERMAL_MIN_COLUMN_THICKNESS = 50.0' ] ])
+  call init_geo(fx, CS, .false.)
+  call set_up_state(fx, st)
+  is = fx%G%isc ; js = fx%G%jsc
+  ! Column 2 is only 40 m thick, and column 3 is made land after the heat flux is set.
+  st%h(is+1,js,:) = 8.0 * fx%GV%m_to_H
+  T0 = st%tv%T
+  call save_shared_grid(fx, gcopy)
+  fx%G%mask2dT(is+2,js) = 0.0
+  call geothermal_entraining(st%h, st%tv, dt_s*fx%US%s_to_T, st%ea, st%eb, fx%G, fx%GV, fx%US, CS)
+  call restore_shared_grid(fx, gcopy)
+  dT_unit = heat_per_cp() / layer_mass(fx)
+  call check_real(error, sum(abs(st%tv%T(is+1,js,:) - T0(is+1,js,:))), 0.0, thr=0.0, &
+                  more="a column that is too thin is not heated")
+  call check_real(error, st%tv%internal_heat(is+1,js), 0.0, thr=0.0, more="no internal heat in a thin column")
+  call check_real(error, sum(abs(st%tv%T(is+2,js,:) - T0(is+2,js,:))), 0.0, thr=0.0, more="a land column is not heated")
+  call check_real(error, st%tv%internal_heat(is+2,js), 0.0, thr=0.0, more="no internal heat in a land column")
+  call check_real(error, (st%tv%T(is,js,5) - T0(is,js,5)) * fx%US%C_to_degC, dT_unit * (2.0/3.0), &
+                  thr=rel_tol*dT_unit, more="a thick enough column is heated [degC]")
+  call clean_up_state(st)
+  call geothermal_end(CS)
+  call test_fixture_end(fx)
+end subroutine test_entraining_skips
 
 !> Set up a state with two layers of variable density over three isopycnal layers, with target densities that increase
 !! by 1 kg m-3 per layer, and the layers at those densities.
@@ -523,7 +679,9 @@ subroutine test_entraining_isopycnal(error)
 end subroutine test_entraining_isopycnal
 
 !> When the density change per degree is between GEOTHERMAL_DRHO_DT_INPLACE and zero, a fraction
-!! (c - dRcv_dT) / c of the heat, here 0.6, warms the layer in place, and the rest is used to move water.
+!! (c - dRcv_dT) / c of the heat, here 0.6, warms the layer in place, and the rest is used to move water.  The layer
+!! here is at its target density.  A layer that is denser than its target is given more heat than is available
+!! (#263), which test_overshoot checks in a separate driver.
 subroutine test_entraining_partial(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -568,8 +726,11 @@ subroutine test_entraining_partial(error)
 end subroutine test_entraining_partial
 
 !> If the heat is more than can be used to move the layer to the density of the layer above, the whole layer is
-!! moved (except for the minimum thickness) and the remaining heat goes into the layers above.  The heat that is
-!! applied and the mass are conserved.
+!! moved (except for the minimum thickness) and the remaining heat goes into the layers above.  Here the heat per Cp
+!! QH is about 130.7 m degC (in a Boussinesq model).  Moving the bottom layer, less Angstrom, into layer 4 uses 5 degC
+!! times its thickness, about 100 m degC, and leaves layer 4 at 10 degC and its target density.  The rest of the heat
+!! moves 0.2 (QH - 5 (h5 - Angstrom)) / 1 kg m-3, about 6.1 m, of layer 4 into layer 3.  All of the heat is applied,
+!! and as the moved water always reaches the temperature of the layer that it joins, no temperature changes.
 subroutine test_entraining_large(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -577,7 +738,8 @@ subroutine test_entraining_large(error)
   type(geothermal_CS) :: CS ! The control structure
   real, allocatable :: T0(:,:,:), h0(:,:,:) ! The initial temperature [C ~> degC] and thicknesses [H ~> m or kg m-2]
   type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
-  integer :: is, js
+  real :: QH, h_tr5, h_tr4 ! The heat per Cp [degC H] and the thicknesses that move from layers 5 and 4 [H]
+  integer :: k, is, js
 
   call test_fixture_init(fx, "geo_entraining_large", [ eos_lines, [ character(len=60) :: &
       'GEOTHERMAL_SCALE = 300000.0', 'GEOTHERMAL_THICKNESS = 0.1' ] ])
@@ -597,14 +759,92 @@ subroutine test_entraining_large(error)
   call check_real(error, fx%GV%H_to_RZ * sum(st%h(is,js,:) * st%tv%T(is,js,:) - h0(is,js,:) * T0(is,js,:)), &
                   st%tv%internal_heat(is,js), thr=1.0e-8*st%tv%internal_heat(is,js), &
                   more="the change in the column heat is the internal heat")
-  call check(error, st%tv%internal_heat(is,js) > 0.0, more="heat was applied")
-  call check(error, st%tv%internal_heat(is,js) * (fx%US%C_to_degC * fx%US%R_to_kg_m3 * fx%US%Z_to_m) < &
-                    300000.0 * dt_s / Cp_mks * (1.0 + 1.0e-10), more="no more than the available heat is applied")
+  call check_real(error, st%tv%internal_heat(is,js) * (fx%US%C_to_degC * fx%US%R_to_kg_m3 * fx%US%Z_to_m), &
+                  300000.0 * dt_s / Cp_mks, thr=rel_tol, rel=.true., &
+                  more="all of the available heat is applied [degC kg m-2]")
+  QH = (300000.0 * dt_s / Cp_mks) * fx%GV%kg_m2_to_H
+  h_tr5 = h0(is,js,5) - fx%GV%Angstrom_H
+  h_tr4 = 0.2 * (QH - 5.0*h_tr5) / 1.0
+  call check_real(error, st%eb(is,js,4) * fx%GV%H_to_kg_m2, h_tr5 * fx%GV%H_to_kg_m2, thr=rel_tol*layer_mass(fx), &
+                  more="the bottom layer is moved into layer 4 [kg m-2]")
+  call check_real(error, st%eb(is,js,3) * fx%GV%H_to_kg_m2, h_tr4 * fx%GV%H_to_kg_m2, thr=1.0e-8*layer_mass(fx), &
+                  more="the rest of the heat moves water from layer 4 into layer 3 [kg m-2]")
+  call check_real(error, st%h(is,js,3) * fx%GV%H_to_kg_m2, (h0(is,js,3) + h_tr4) * fx%GV%H_to_kg_m2, &
+                  thr=1.0e-8*layer_mass(fx), more="layer 3 gains the water from layer 4 [kg m-2]")
+  do k=1,5
+    call check_real(error, st%tv%T(is,js,k) * fx%US%C_to_degC, T0(is,js,k) * fx%US%C_to_degC, thr=1.0e-9, &
+                    more="the temperatures do not change [degC]")
+  enddo
   call restore_shared_grid(fx, gcopy)
   call clean_up_state(st)
   call geothermal_end(CS)
   call test_fixture_end(fx)
 end subroutine test_entraining_large
+
+!> When a layer is moved away with less than the heat it was given, the part of its heated thickness that the unused
+!! heat corresponds to is added back to the heated thickness that remains, so that the next layers are heated as if
+!! the heat were spread uniformly over GEOTHERMAL_THICKNESS.  The bottom layer (20 m at its target density of
+!! 1027 kg m-3) is given 20/30 of the heat QH (about 130.7 m degC in a Boussinesq model) and is moved into the
+!! lowest buffer layer (1026.9 kg m-3), whose density is above the target of layer 4, for 0.5 degC times its
+!! thickness.  Layer 4 (15 m, 1027.5 kg m-3, which would take 112.5 m degC to reach its target density) is then given
+!! QH (h4 - Angstrom) / 30 m, all of which it uses in place, and layer 3 is massless, so the rest of the heat goes to
+!! layer 2.  Without the refund the remaining heated thickness would be 10 m, so layer 4 would get all of the rest of
+!! the heat.
+subroutine test_entraining_refund(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(geo_state), target :: st ! The state
+  type(geothermal_CS) :: CS ! The control structure
+  real, allocatable :: T0(:,:,:), h0(:,:,:) ! The initial temperature [C ~> degC] and thicknesses [H ~> m or kg m-2]
+  type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
+  real :: QH       ! The heat per Cp [degC H]
+  real :: h_tr5    ! The thickness that moves from layer 5 [H]
+  real :: heat5    ! The heat used to move layer 5 [degC H]
+  real :: heat4    ! The heat used in place in layer 4 [degC H]
+  real :: thick_H  ! GEOTHERMAL_THICKNESS [H]
+  real, parameter :: T_mks(5) = [25.0, 5.5, 15.0, 2.5, 5.0] ! The temperatures of the layers [degC]
+  real, parameter :: h_m(5) = [20.0, 20.0, 0.0, 15.0, 20.0] ! The thicknesses of the layers [m]
+  integer :: k, is, js
+
+  call test_fixture_init(fx, "geo_entraining_refund", [ eos_lines, [ character(len=60) :: &
+      'GEOTHERMAL_SCALE = 300000.0', 'GEOTHERMAL_THICKNESS = 30.0' ] ])
+  call init_geo(fx, CS, .false.)
+  call set_up_state(fx, st)
+  call save_shared_grid(fx, gcopy)
+  fx%GV%nk_rho_varies = 2
+  do k=1,5
+    fx%GV%Rlay(k) = (1022.0 + real(k)) * fx%US%kg_m3_to_R
+    st%tv%T(:,:,k) = T_mks(k) * fx%US%degC_to_C
+    st%h(:,:,k) = h_m(k) * fx%GV%m_to_H
+  enddo
+  is = fx%G%isc ; js = fx%G%jsc
+  T0 = st%tv%T ; h0 = st%h
+  call geothermal_entraining(st%h, st%tv, dt_s*fx%US%s_to_T, st%ea, st%eb, fx%G, fx%GV, fx%US, CS)
+  QH = (300000.0 * dt_s / Cp_mks) * fx%GV%kg_m2_to_H
+  thick_H = 30.0 * fx%GV%m_to_H
+  h_tr5 = h0(is,js,5) - fx%GV%Angstrom_H
+  heat5 = h_tr5 * (0.1 / 0.2)
+  heat4 = QH * (h0(is,js,4) - fx%GV%Angstrom_H) / thick_H
+  call check_real(error, st%h(is,js,2) * fx%GV%H_to_kg_m2, (h0(is,js,2) + h_tr5) * fx%GV%H_to_kg_m2, &
+                  thr=1.0e-9*layer_mass(fx), more="the bottom layer is moved into the lowest buffer layer [kg m-2]")
+  call check_real(error, st%h(is,js,4) * fx%GV%H_to_kg_m2, h0(is,js,4) * fx%GV%H_to_kg_m2, &
+                  thr=1.0e-9*layer_mass(fx), more="layer 4 keeps its water [kg m-2]")
+  call check_real(error, (st%tv%T(is,js,4) - T0(is,js,4)) * fx%US%C_to_degC, heat4 / h0(is,js,4), thr=1.0e-9, &
+                  more="layer 4 is heated in place by its share of the heat over 30 m [degC]")
+  call check_real(error, (st%tv%T(is,js,2) - T0(is,js,2)) * fx%US%C_to_degC, &
+                  (QH - heat5 - heat4) / (h0(is,js,2) + h_tr5), thr=1.0e-9, &
+                  more="the lowest buffer layer gets the rest of the heat [degC]")
+  call check_real(error, st%tv%internal_heat(is,js) * (fx%US%C_to_degC * fx%US%R_to_kg_m3 * fx%US%Z_to_m), &
+                  300000.0 * dt_s / Cp_mks, thr=rel_tol, rel=.true., &
+                  more="all of the available heat is applied [degC kg m-2]")
+  call check_real(error, fx%GV%H_to_RZ * sum(st%h(is,js,:) * st%tv%T(is,js,:) - h0(is,js,:) * T0(is,js,:)), &
+                  st%tv%internal_heat(is,js), thr=1.0e-8*st%tv%internal_heat(is,js), &
+                  more="the change in the column heat is the internal heat")
+  call restore_shared_grid(fx, gcopy)
+  call clean_up_state(st)
+  call geothermal_end(CS)
+  call test_fixture_end(fx)
+end subroutine test_entraining_refund
 
 !> With layers 3 to 5 as the buffer layers that are below the variable density layers 1 and 2, and the target density
 !! of the layer above layer 5 lower than the density of layer 2, the heated water from layer 5 is moved up to layer 2,
@@ -662,8 +902,60 @@ subroutine test_entraining_buffer(error)
   call test_fixture_end(fx)
 end subroutine test_entraining_buffer
 
+!> With layers 1 and 2 of variable density and layers 4 and 5 massless, the heat goes to layer 3, the layer just
+!! below the buffer layers, whose heated water is always moved into the lowest buffer layer, layer 2, at the density
+!! of that layer.  The target density of layer 2 (1024.5 kg m-3) is set higher than its density (1024 kg m-3), so
+!! that the water would go to the same layer but only be made 0.5 kg m-3 lighter if the target density of layer 2
+!! were used.  The water that moves warms by 5 degC to the density of layer 2, so its thickness is 0.2 QH / 1.
+subroutine test_entraining_below_buffer(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(geo_state), target :: st ! The state
+  type(geothermal_CS) :: CS ! The control structure
+  real, allocatable :: T0(:,:,:), h0(:,:,:) ! The initial temperature [C ~> degC] and thicknesses [H ~> m or kg m-2]
+  type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
+  real :: QH, h_tr ! The heat per Cp [degC H] and the thickness that moves [H]
+  real, parameter :: rho_mks(3) = [1023.0, 1024.0, 1025.0] ! The densities of the layers with mass [kg m-3]
+  real, parameter :: Rlay_mks(5) = [1023.0, 1024.5, 1025.0, 1026.0, 1027.0] ! Target densities [kg m-3]
+  integer :: k, is, js
+
+  call test_fixture_init(fx, "geo_entraining_below_buffer", [ eos_lines, [ character(len=60) :: &
+      'GEOTHERMAL_SCALE = 100.0', 'GEOTHERMAL_THICKNESS = 0.1' ] ])
+  call init_geo(fx, CS, .false.)
+  call set_up_state(fx, st)
+  is = fx%G%isc ; js = fx%G%jsc
+  call save_shared_grid(fx, gcopy)
+  fx%GV%nk_rho_varies = 2
+  do k=1,5
+    if (k <= 3) st%tv%T(:,:,k) = ((1028.0 - rho_mks(k)) / 0.2) * fx%US%degC_to_C
+    fx%GV%Rlay(k) = Rlay_mks(k) * fx%US%kg_m3_to_R
+  enddo
+  st%h(:,:,4:5) = 0.0
+  T0 = st%tv%T ; h0 = st%h
+  call geothermal_entraining(st%h, st%tv, dt_s*fx%US%s_to_T, st%ea, st%eb, fx%G, fx%GV, fx%US, CS)
+  QH = (Q_mks * dt_s / Cp_mks) * fx%GV%kg_m2_to_H
+  h_tr = 0.2 * QH / 1.0
+  call check_real(error, st%h(is,js,3) * fx%GV%H_to_kg_m2, (h0(is,js,3) - h_tr) * fx%GV%H_to_kg_m2, &
+                  thr=rel_tol*layer_mass(fx), more="layer 3 loses the heated water [kg m-2]")
+  call check_real(error, st%h(is,js,2) * fx%GV%H_to_kg_m2, (h0(is,js,2) + h_tr) * fx%GV%H_to_kg_m2, &
+                  thr=rel_tol*layer_mass(fx), more="the lowest buffer layer gains the heated water [kg m-2]")
+  call check_real(error, st%eb(is,js,2) * fx%GV%H_to_kg_m2, h_tr * fx%GV%H_to_kg_m2, thr=rel_tol*layer_mass(fx), &
+                  more="the entrainment into layer 2 is recorded [kg m-2]")
+  do k=1,3
+    call check_real(error, st%tv%T(is,js,k) * fx%US%C_to_degC, T0(is,js,k) * fx%US%C_to_degC, thr=1.0e-9, &
+                    more="the moved water has the temperature of layer 2, so no temperature changes [degC]")
+  enddo
+  call check_real(error, st%tv%internal_heat(is,js) * (fx%US%C_to_degC * fx%US%R_to_kg_m3 * fx%US%Z_to_m), &
+                  heat_per_cp(), thr=rel_tol*heat_per_cp(), more="the internal heat is the heat applied over Cp")
+  call restore_shared_grid(fx, gcopy)
+  call clean_up_state(st)
+  call geothermal_end(CS)
+  call test_fixture_end(fx)
+end subroutine test_entraining_below_buffer
+
 !> Heating over a halo of width 1 gives the same temperatures in the halo as in the computational domain, because the
-!! columns are all the same, for both forms of the heating.
+!! columns are all the same, for both forms of the heating.  The buoyancy flux in the halo is zero instead of the
+!! interior value (#264), which test_halo_bflx checks in a separate driver.
 subroutine test_halo(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -696,5 +988,77 @@ subroutine test_halo(error)
   call geothermal_end(CS)
   call test_fixture_end(fx)
 end subroutine test_halo
+
+! ----------------------------------------------------------------------------------------------------------------
+!  Tests of known bugs, which are run by separate drivers
+! ----------------------------------------------------------------------------------------------------------------
+
+!> As in test_entraining_partial, a fraction 0.6 of the heat should warm the bottom layer in place and the rest should
+!! move water, but here the bottom layer is 0.5 degC colder than its target temperature, so 0.1 kg m-3 denser than
+!! its target density.  The heat that is applied in place is the larger of the fraction of the available heat and the
+!! heat that would bring the whole layer to its target density, h (Rlay - Rcv) / dRcv_dT = 10 m degC (Boussinesq),
+!! which is about 229.5 times the available heat (MOM_geothermal.F90, geothermal_entraining), and it is not limited to
+!! the available heat as it is when dRcv_dT <= GEOTHERMAL_DRHO_DT_INPLACE.  The heat that is recorded in
+!! internal_heat is the heat that is applied, so the heat budget closes, but no more than the geothermal heat flux
+!! times the time step should be applied.  This fails until #263 is fixed.
+subroutine test_overshoot(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(geo_state), target :: st ! The state
+  type(geothermal_CS) :: CS ! The control structure
+  real, allocatable :: T0(:,:,:), h0(:,:,:) ! The initial temperature [C ~> degC] and thicknesses [H ~> m or kg m-2]
+  type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
+  integer :: is, js
+
+  call test_fixture_init(fx, "geo_overshoot", [ eos_lines, [ character(len=60) :: &
+      'GEOTHERMAL_SCALE = 100.0', 'GEOTHERMAL_THICKNESS = 0.1', 'GEOTHERMAL_DRHO_DT_INPLACE = -0.5' ] ])
+  call init_geo(fx, CS, .false.)
+  call set_up_state(fx, st)
+  call save_shared_grid(fx, gcopy)
+  call set_up_isopycnal(fx, st)
+  st%tv%T(:,:,5) = st%tv%T(:,:,5) - 0.5*fx%US%degC_to_C
+  is = fx%G%isc ; js = fx%G%jsc
+  T0 = st%tv%T ; h0 = st%h
+  call geothermal_entraining(st%h, st%tv, dt_s*fx%US%s_to_T, st%ea, st%eb, fx%G, fx%GV, fx%US, CS)
+  call check_real(error, fx%GV%H_to_RZ * sum(st%h(is,js,:) * st%tv%T(is,js,:) - h0(is,js,:) * T0(is,js,:)), &
+                  st%tv%internal_heat(is,js), thr=rel_tol*abs(st%tv%internal_heat(is,js)), &
+                  more="the change in the column heat is the internal heat")
+  call check_real(error, st%tv%internal_heat(is,js) * (fx%US%C_to_degC * fx%US%R_to_kg_m3 * fx%US%Z_to_m), &
+                  heat_per_cp(), thr=rel_tol*heat_per_cp(), &
+                  more="the available heat, and no more, is applied (#263) [degC kg m-2]")
+  call restore_shared_grid(fx, gcopy)
+  call clean_up_state(st)
+  call geothermal_end(CS)
+  call test_fixture_end(fx)
+end subroutine test_overshoot
+
+!> With a halo width of 1, heating in place heats the halo columns as the interior ones, as test_halo checks, so their
+!! buoyancy flux should be the same as that of the interior columns, which are all the same.  The derivatives of the
+!! density are only calculated over the computational domain (EOS_domain(G%HI) in geothermal_in_place), so the halo
+!! gets a zero buoyancy flux.  This fails until #264 is fixed.
+subroutine test_halo_bflx(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(geo_state), target :: st ! The state
+  type(geothermal_CS) :: CS ! The control structure
+  real, allocatable :: BFlx(:,:) ! The buoyancy flux [Z2 T-3 ~> m2 s-3]
+  integer :: is, ie, js
+
+  call test_fixture_init(fx, "geo_halo_bflx", [ eos_lines, [ character(len=60) :: 'GEOTHERMAL_SCALE = 100.0', &
+      'GEOTHERMAL_THICKNESS = 30.0' ] ])
+  call init_geo(fx, CS, .true.)
+  call set_up_state(fx, st)
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc
+  allocate(BFlx(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  call geothermal_in_place(st%h, st%tv, dt_s*fx%US%s_to_T, fx%G, fx%GV, fx%US, CS, BFlx, halo=1)
+  call check(error, BFlx(is,js) > 0.0, more="the interior has a buoyancy flux")
+  call check_real(error, BFlx(is-1,js), BFlx(is,js), thr=1.0e-12, rel=.true., &
+                  more="the western halo column has the interior buoyancy flux (#264)")
+  call check_real(error, BFlx(ie+1,js), BFlx(ie,js), thr=1.0e-12, rel=.true., &
+                  more="the eastern halo column has the interior buoyancy flux (#264)")
+  call clean_up_state(st)
+  call geothermal_end(CS)
+  call test_fixture_end(fx)
+end subroutine test_halo_bflx
 
 end module MOM_geothermal_tests
