@@ -1698,7 +1698,9 @@ subroutine test_fluxes(error)
       call flux_elem(st%u(I,j,k), st%hin(i,j,k), st%hin(i+1,j,k), hW(i,j,k), hW(i+1,j,k), hE(i,j,k), &
                      hE(i+1,j,k), uh1, duhdu1, 1.0, fx%G%dy_Cu(I,j), fx%G%IareaT(i,j), fx%G%IareaT(i+1,j), &
                      fx%G%IdxT(i,j), fx%G%IdxT(i+1,j), dt, .false., 1.0, -1.0e30*fx%GV%m_to_H)
-      err_z = max(err_z, abs(h_u(I,j,k) - duhdu1 / fx%G%dy_Cu(I,j)))
+      ! Closed faces have no width, so their marginal thickness is not defined.
+      if (fx%G%dy_Cu(I,j) > 0.0) &
+        err_z = max(err_z, abs(h_u(I,j,k) - duhdu1 / fx%G%dy_Cu(I,j)))
       ! This shows that the arguments of flux_elem are those of the solver
       err_f = max(err_f, abs(uh1 - uh3(I,j,k)))
       if (abs(st%u(I,j,k)) > 0.0) n_flow = n_flow + 1
@@ -1739,7 +1741,9 @@ subroutine test_fluxes(error)
       call flux_elem(st%v(i,J,k), st%hin(i,j,k), st%hin(i,j+1,k), hW(i,j,k), hW(i,j+1,k), hE(i,j,k), &
                      hE(i,j+1,k), uh1, duhdu1, 1.0, fx%G%dx_Cv(i,J), fx%G%IareaT(i,j), fx%G%IareaT(i,j+1), &
                      fx%G%IdyT(i,j), fx%G%IdyT(i,j+1), dt, .false., 1.0, -1.0e30*fx%GV%m_to_H)
-      err_m = max(err_m, abs(h_v(i,J,k) - duhdu1 / fx%G%dx_Cv(i,J)))
+      ! Closed faces have no width, so their marginal thickness is not defined.
+      if (fx%G%dx_Cv(i,J) > 0.0) &
+        err_m = max(err_m, abs(h_v(i,J,k) - duhdu1 / fx%G%dx_Cv(i,J)))
       err_f = max(err_f, abs(uh1 - vh3(i,J,k)))
       if (abs(st%v(i,J,k)) > 0.0) n_flow = n_flow + 1
     enddo ; enddo ; enddo
