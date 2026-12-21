@@ -8,7 +8,9 @@
 !!
 !! The patterns in the files are those of MOM_io_tests (exactly representable numbers that depend on the indices), so
 !! that what is read back is compared bit for bit with what is expected.  A half turn of an array reverses the order of
-!! its points in both directions, which is an expected result that does not depend on the rotation routines.
+!! its points in both directions, a quarter turn maps the point (i, j) of an array in the file that has ni x nj points
+!! to the point (nj+1-j, i) of the nj x ni array that is read, and three quarter turns map it to (j, ni+1-i).  These
+!! are expected results that do not depend on the rotation routines.
 module MOM_io_more_tests
 
 use MOM_ensemble_manager_infra, only : ensemble_manager_init
@@ -27,7 +29,8 @@ use MOM_netcdf, only : get_netcdf_filename, read_netcdf_field
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
 use MOM_testdrive_utils, only : check, check_real, check_real_array, check_int_array, fail
 use MOM_io_tests, only : remove_files, fv, fill2, fill3, crange, flat2, flat3, read_raw, check_var, check_att
-use MOM_domains, only : CGRID_NE
+use MOM_domains, only : MOM_domain_type, clone_MOM_domain, deallocate_MOM_domain, get_domain_extent
+use MOM_domains, only : AGRID, CGRID_NE
 use netcdf, only : nf90_create, nf90_def_dim, nf90_def_var, nf90_put_att, nf90_enddef, nf90_put_var, nf90_close
 use netcdf, only : nf90_open, nf90_clobber, nf90_global, nf90_int, nf90_int64, nf90_double, nf90_nowrite
 use netcdf, only : nf90_netcdf4, nf90_unlimited, nf90_char
@@ -44,7 +47,7 @@ subroutine collect_tests(testsuite)
   type(unittest_type), allocatable, intent(out) :: testsuite(:) !< The tests
 
   testsuite = [ &
-      new_unittest("reads with a half turn of the arrays", test_turned_reads), &
+      new_unittest("reads with quarter and half turns of the arrays", test_turned_reads), &
       new_unittest("legacy 0-d, 1-d and 4-d fields and extra axes", test_legacy_more), &
       new_unittest("variables of files that are already open", test_open_ncid), &
       new_unittest("global attributes of several types", test_global_atts), &
@@ -85,22 +88,56 @@ integer function nbad_rev3(a, r, off, sgn)
   enddo ; enddo ; enddo
 end function nbad_rev3
 
-!> Read fields with a half turn of the arrays: tracer-point fields with read_netCDF_data, and vectors on the C grid
-!! with MOM_read_vector, which negate the components of a vector but not those of a pair of scalars.
+!> The number of points of the compute domain of one layer of an array that is read with one or three quarter turns
+!! that differ from the pattern of the file, rotated as described for this module and multiplied by a sign
+integer function nbad_quarter(lb, a, rq, rh, k, off, sgn, turns)
+  integer, intent(in) :: lb(2)          !< The lower bounds of the array
+  real,    intent(in) :: a(lb(1):,lb(2):) !< One layer of the array that was read [a]
+  integer, intent(in) :: rq(4)          !< The first and last indices in i and then j of the rotated compute domain
+  integer, intent(in) :: rh(4)          !< The first and last indices in i and then j of the compute domain of the
+                                        !! grid of the file
+  integer, intent(in) :: k              !< The layer of the pattern, or 0 for a 2-d field
+  real,    intent(in) :: off            !< The offset of the pattern [a]
+  real,    intent(in) :: sgn            !< The sign that the values are expected to have [nondim]
+  integer, intent(in) :: turns          !< The number of quarter turns, 1 or 3
+  integer :: i, j, ir, jr ! Indices of the grid of the file and of the rotated compute domain, counted from 1
+
+  nbad_quarter = 0
+  do jr=1,rq(4)-rq(3)+1 ; do ir=1,rq(2)-rq(1)+1
+    if (turns == 1) then
+      i = rh(1) + jr - 1 ; j = rh(4) + 1 - ir
+    else
+      i = rh(2) + 1 - jr ; j = rh(3) + ir - 1
+    endif
+    if (a(rq(1)+ir-1, rq(3)+jr-1) /= sgn * fv(i, j, k, off)) nbad_quarter = nbad_quarter + 1
+  enddo ; enddo
+end function nbad_quarter
+
+!> Read fields with quarter and half turns of the arrays: tracer-point fields with read_netCDF_data and MOM_read_data,
+!! regions of fields, and vectors with MOM_read_vector, which negate one or both of the components of a vector but not
+!! those of a pair of scalars.
 subroutine test_turned_reads(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(ocean_grid_type), pointer :: G => NULL()
+  type(MOM_domain_type), pointer :: rot_dom => NULL() ! A domain whose indices are rotated by a quarter turn
   type(MOM_infra_file) :: file
-  type(vardesc) :: vars(6)
-  type(MOM_field) :: flds(6)
-  real, allocatable :: h3(:,:,:), want(:), h2(:,:), u2(:,:), v2(:,:), u3(:,:,:), v3(:,:,:)
+  type(vardesc) :: vars(7)
+  type(MOM_field) :: flds(7)
+  real, allocatable :: h3(:,:,:), want(:), h2(:,:), g2(:,:), u2(:,:), v2(:,:), u3(:,:,:), v3(:,:,:)
   real, allocatable :: ru2(:,:), rv2(:,:), ru3(:,:,:), rv3(:,:,:)
   real, allocatable :: got2(:,:), reg2(:,:), reg3(:,:,:)
+  real, allocatable :: q2(:,:), qu(:,:), qv(:,:), sub(:,:) ! Arrays on the rotated domain and a region [a]
+  real :: x5(5,4)   ! A field on dimensions that are not the axes of the grid [a]
+  real :: usgn, vsgn ! The signs of the components of a vector after the turns [nondim]
   character(len=*), parameter :: fn = "iomore_turn.nc"
-  integer :: rh(4), ru(4), rv(4), nk, k
+  character(len=*), parameter :: fnr = "iomore_region.nc" ! A file written with the netCDF library
+  character(len=24) :: tdesc ! A description of the number of turns
+  integer :: rh(4), ru(4), rv(4), rq(4), nk, k, i, j, t
+  integer :: isc, iec, jsc, jec, isd, ied, jsd, jed ! The index ranges of the rotated domain
+  integer :: ncid, dx, dy, vid, ierr ! Identifiers of a netCDF file, its dimensions and variable, and an error code
 
-  call remove_files([character(len=40) :: "iomore_turn.nc"])
+  call remove_files([character(len=40) :: "iomore_turn.nc", "iomore_region.nc"])
   call test_fixture_init(fx, "iomore_turn")
   G => fx%G ; nk = fx%GV%ke
   rh = crange(G, CENTER) ; ru = crange(G, EAST_FACE) ; rv = crange(G, NORTH_FACE)
@@ -110,19 +147,21 @@ subroutine test_turned_reads(error)
   vars(4) = var_desc("u3", hor_grid='u', z_grid='L', fixed=.true.)
   vars(5) = var_desc("v3", hor_grid='v', z_grid='L', fixed=.true.)
   vars(6) = var_desc("h3", hor_grid='h', z_grid='L', fixed=.true.)
+  vars(7) = var_desc("gh", hor_grid='h', z_grid='1', fixed=.true.)
   allocate(h3(G%isd:G%ied, G%jsd:G%jed, nk), source=0.0) ; call fill3(h3, 6.0, 1.0)
   allocate(h2(G%isd:G%ied, G%jsd:G%jed), u2(G%IsdB:G%IedB, G%jsd:G%jed), v2(G%isd:G%ied, G%JsdB:G%JedB))
-  allocate(u3(G%IsdB:G%IedB, G%jsd:G%jed, nk), v3(G%isd:G%ied, G%JsdB:G%JedB, nk))
-  call fill2(h2, 1.0, 1.0) ; call fill2(u2, 2.0, 1.0) ; call fill2(v2, 3.0, 1.0)
+  allocate(u3(G%IsdB:G%IedB, G%jsd:G%jed, nk), v3(G%isd:G%ied, G%JsdB:G%JedB, nk), g2(G%isd:G%ied, G%jsd:G%jed))
+  call fill2(h2, 1.0, 1.0) ; call fill2(u2, 2.0, 1.0) ; call fill2(v2, 3.0, 1.0) ; call fill2(g2, 7.0, 1.0)
   call fill3(u3, 4.0, 1.0) ; call fill3(v3, 5.0, 1.0)
 
-  call create_MOM_file(file, fn, vars, 6, flds, G=G, GV=fx%GV)
+  call create_MOM_file(file, fn, vars, 7, flds, G=G, GV=fx%GV)
   call MOM_write_field(file, flds(6), G%Domain, h3)
   call MOM_write_field(file, flds(1), G%Domain, h2)
   call MOM_write_field(file, flds(2), G%Domain, u2)
   call MOM_write_field(file, flds(3), G%Domain, v2)
   call MOM_write_field(file, flds(4), G%Domain, u3)
   call MOM_write_field(file, flds(5), G%Domain, v3)
+  call MOM_write_field(file, flds(7), G%Domain, g2)
   call file%close()
   call check_var(error, fn, "fh", [4, 3], flat2(rh, 1.0))
 
@@ -150,7 +189,9 @@ subroutine test_turned_reads(error)
   call check_real_array(error, reshape(reg3, [12*nk]), want, &
                         more="3-d region read with a half turn reverses the points of each layer")
 
-  ! A vector is rotated with a change of sign, and a pair of scalars without one
+  ! A vector is rotated with a change of sign, and a pair of scalars without one.  The vector reads always give
+  ! scalar_pair, as the rotated branch of MOM_read_vector uses it when it is absent (issue #22); once #22 is fixed, a
+  ! turned read without it would be a natural addition here.
   allocate(ru2, mold=u2) ; allocate(rv2, mold=v2) ; ru2(:,:) = 0.0 ; rv2(:,:) = 0.0
   call MOM_read_vector(fn, "fu", "fv", ru2, rv2, G%Domain, scalar_pair=.false., turns=2)
   call check(error, nbad_rev2(ru2, ru, 2.0, -1.0) + nbad_rev2(rv2, rv, 3.0, -1.0), 0, &
@@ -167,19 +208,90 @@ subroutine test_turned_reads(error)
   call MOM_read_vector(fn, "u3", "v3", ru3, rv3, G%Domain, scalar_pair=.true., turns=2, stagger=CGRID_NE)
   call check(error, nbad_rev3(ru3, ru, 4.0, 1.0) + nbad_rev3(rv3, rv, 5.0, 1.0), 0, &
              more="3-d pair of scalars read with a half turn is reversed and not negated")
+
+  ! Quarter turns need a domain whose indices are rotated, with the domain of the file as its input domain, as in the
+  ! model when ROTATE_INDEX is true: the readers use the input domain to read arrays of the shape that the turns give
+  ! back, and without it the reads stop.  The compute domain of 4 x 3 points becomes 3 x 4.
+  call clone_MOM_domain(G%Domain, rot_dom, turns=1, domain_name="iomore turned")
+  call get_domain_extent(rot_dom, isc, iec, jsc, jec, isd, ied, jsd, jed)
+  rq = [isc, iec, jsc, jec]
+  call check_int_array(error, [iec-isc+1, jec-jsc+1], [3, 4], more="the compute domain of a quarter turn is 3 x 4")
+  allocate(q2(isd:ied, jsd:jed), qu(isd:ied, jsd:jed), qv(isd:ied, jsd:jed))
+  do t=1,3,2
+    write(tdesc, '("turns=", i1)') t
+    q2(:,:) = 0.0
+    call read_netCDF_data(fn, "fh", q2, rot_dom, turns=t)
+    call check(error, nbad_quarter([isd,jsd], q2, rq, rh, 0, 1.0, 1.0, t), 0, more="read_netCDF_data with "//tdesc)
+    q2(:,:) = 0.0
+    call MOM_read_data(fn, "fh", q2, rot_dom, turns=t)
+    call check(error, nbad_quarter([isd,jsd], q2, rq, rh, 0, 1.0, 1.0, t), 0, more="2-d MOM_read_data with "//tdesc)
+    ! A 3-d field is not read with quarter turns here: MOM_read_data_3d tests qturns to choose the input domain
+    ! (MOM_io.F90, L2364) before it sets qturns (L2366), so that here it reads with the rotated domain and FMS stops
+    ! with "dimension lath ... is smaller than the size of the associated domain y axis" (issue #253).
+
+    ! The components of a vector are exchanged, and the u component is negated by one quarter turn and the v
+    ! component by three, which distinguishes the direction of the turns.  The fields are at tracer points (an A grid),
+    ! as C-grid vectors cannot be read with odd turns in symmetric memory (issue #252): MOM_read_vector_2d
+    ! allocates the unrotated u array with the rotated shape of the u array (MOM_io.F90, L2502-2503), which is the
+    ! shape of a v array, so FMS stops with "The data is not on the compute domain or the data domain".
+    usgn = 1.0 ; vsgn = 1.0
+    if (t == 1) usgn = -1.0
+    if (t == 3) vsgn = -1.0
+    qu(:,:) = 0.0 ; qv(:,:) = 0.0
+    call MOM_read_vector(fn, "fh", "gh", qu, qv, rot_dom, stagger=AGRID, scalar_pair=.false., turns=t)
+    call check(error, nbad_quarter([isd,jsd], qu, rq, rh, 0, 7.0, usgn, t), 0, &
+               more="u component of a vector read with "//tdesc)
+    call check(error, nbad_quarter([isd,jsd], qv, rq, rh, 0, 1.0, vsgn, t), 0, &
+               more="v component of a vector read with "//tdesc)
+  enddo
+  ! The number of turns is taken from the domain when it is not given, and a pair of scalars is exchanged but not
+  ! negated
+  q2(:,:) = 0.0
+  call MOM_read_data(fn, "fh", q2, rot_dom)
+  call check(error, nbad_quarter([isd,jsd], q2, rq, rh, 0, 1.0, 1.0, 1), 0, more="read with the turns of the domain")
+  qu(:,:) = 0.0 ; qv(:,:) = 0.0
+  call MOM_read_vector(fn, "fh", "gh", qu, qv, rot_dom, stagger=AGRID, scalar_pair=.true., turns=1, scale=2.0)
+  call check(error, nbad_quarter([isd,jsd], qu, rq, rh, 0, 7.0, 2.0, 1) + &
+                    nbad_quarter([isd,jsd], qv, rq, rh, 0, 1.0, 2.0, 1), 0, &
+             more="pair of scalars read with a quarter turn and a scale of 2 is exchanged and not negated")
+
+  ! A strict region of a field is read with turns.  Under FMS2 a region of a variable on the axes of the domain must
+  ! cover the whole compute domain (the reads above), so this variable is on dimensions that are not identified as the
+  ! x- and y-axes, and its region is read as it is in the file (with a warning that the axes are not identified).
+  do j=1,4 ; do i=1,5 ; x5(i,j) = fv(i, j, 0, 0.0) ; enddo ; enddo
+  ierr = nf90_create(fnr, ior(nf90_clobber, nf90_netcdf4), ncid)
+  ierr = nf90_def_dim(ncid, "xdim", 5, dx)
+  ierr = nf90_def_dim(ncid, "ydim", 4, dy)
+  ierr = nf90_def_var(ncid, "reg", nf90_double, [dx, dy], vid)
+  ierr = nf90_enddef(ncid)
+  ierr = nf90_put_var(ncid, vid, x5)
+  ierr = nf90_close(ncid)
+  allocate(sub(2,2)) ; sub(:,:) = 0.0
+  call MOM_read_data(fnr, "reg", sub, [2,2,1,1], [2,2,1,1], MOM_Domain=G%Domain)
+  call check_real_array(error, reshape(sub, [4]), [x5(2,2), x5(3,2), x5(2,3), x5(3,3)], &
+                        more="a strict region of 2 x 2 points read without turns")
+  sub(:,:) = 0.0
+  call MOM_read_data(fnr, "reg", sub, [2,2,1,1], [2,2,1,1], MOM_Domain=rot_dom, turns=1)
+  call check_real_array(error, reshape(sub, [4]), [x5(2,3), x5(2,2), x5(3,3), x5(3,2)], &
+                        more="a strict region of 2 x 2 points read with a quarter turn")
+  deallocate(sub) ; allocate(sub(2,3)) ; sub(:,:) = 0.0
+  call MOM_read_data(fnr, "reg", sub, [2,2,1,1], [3,2,1,1], MOM_Domain=rot_dom, turns=3)
+  call check_real_array(error, reshape(sub, [6]), [x5(4,2), x5(4,3), x5(3,2), x5(3,3), x5(2,2), x5(2,3)], &
+                        more="a strict region of 3 x 2 points read as 2 x 3 points with three quarter turns")
+  call deallocate_MOM_domain(rot_dom)
   call test_fixture_end(fx)
-  call remove_files([character(len=40) :: "iomore_turn.nc"])
+  call remove_files([character(len=40) :: "iomore_turn.nc", "iomore_region.nc"])
 end subroutine test_turned_reads
 
 !> The legacy file and field types with scalar, profile and 4-d fields, with the scaling, fill values and signed zeros
-!! of the legacy writes, a time axis without values and a file that is reopened when it does not exist.
+!! of the legacy writes, an extra axis without values and a file that is reopened when it does not exist.
 subroutine test_legacy_more(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(ocean_grid_type), pointer :: G => NULL()
   type(file_type) :: ft
-  type(fieldtype) :: lf(5), lr(2)
-  type(vardesc) :: vars(5), rvar(1)
+  type(fieldtype) :: lf(6), lr(2)
+  type(vardesc) :: vars(6), rvar(1)
   type(axis_info) :: ex(1)
   real, allocatable :: a4(:,:,:,:), prof(:), want(:), vals(:)
   integer, allocatable :: dims(:)
@@ -190,41 +302,57 @@ subroutine test_legacy_more(error)
   call remove_files([character(len=40) :: "iomore_legacy.nc", "iomore_legacy4.nc", "iomore_reopen.nc"])
   call test_fixture_init(fx, "iomore_legacy")
   G => fx%G ; nk = fx%GV%ke ; rh = crange(G, CENTER)
-  call set_axis_info(ex(1), "ens", ax_size=2, units="1", longname="Ensemble member", cartesian="T")
+  ! An extra axis with cartesian="T" and no values stops the program with a segmentation fault in create_file
+  ! (issue #249): create_MOM_file registers it without values (MOM_io.F90, L495-497) and then writes every
+  ! extra axis (L587-589), and MOM_write_axis (MOM_io_infra.F90, L1883) passes its unallocated values to FMS.  This
+  ! axis has the default direction, for which create_MOM_file writes the values 1 and 2 itself (L500-504).
+  call set_axis_info(ex(1), "ens", ax_size=2, units="1", longname="Ensemble member")
   vars(1) = var_desc("s0d", units="W", hor_grid='1', z_grid='1')
   vars(2) = var_desc("s1d", units="W", hor_grid='1', z_grid='1')
   vars(3) = var_desc("prof", units="K", hor_grid='1', z_grid='L')
-  call create_file(ft, fn, vars, 3, lf, G=G, GV=fx%GV)
+  vars(4) = var_desc("z0d", units="W", hor_grid='1', z_grid='1')
+  call create_file(ft, fn, vars, 4, lf, G=G, GV=fx%GV)
 
-  ! Scalars: scaled, with a fill value that is not scaled, and with the negative zero removed
+  ! Scalars: scaled, with a fill value that is not scaled, and with the negative zero removed.  The 0-d and 1-d writes
+  ! keep the points that equal the fill value, but the scaled 2-d to 4-d writes scale them (issue #251).  These
+  ! checks follow the 0-d and 1-d behaviour as it is now, and the 2-d to 4-d writes are not checked with a fill value,
+  ! as which of the two behaviours is intended is still to be decided in that issue.
   s0 = 3.0
   call MOM_write_field(ft, lf(1), s0, 1.0, scale=4.0, fill_value=-999.0, zero_zeros=.true.)
   s0 = -999.0
   call MOM_write_field(ft, lf(2), s0, 1.0, scale=4.0, fill_value=-999.0)
+  s0 = sign(0.0, -1.0)
+  call check(error, is_neg_zero_value(s0), .true., more="the scalar that is written is a negative zero")
+  call MOM_write_field(ft, lf(4), s0, 1.0, scale=4.0, zero_zeros=.true.)
   allocate(prof(nk))
   prof(:) = 0.5 * real([(k, k=1,nk)]) ; prof(2) = -999.0 ; prof(nk) = sign(0.0, -1.0)
   call MOM_write_field(ft, lf(3), prof, 1.0, scale=2.0, fill_value=-999.0, zero_zeros=.true.)
   call close_file(ft)
   call check_var(error, fn, "s0d", [1], [12.0])
   call check_var(error, fn, "s1d", [1], [-999.0])
+  call check_var(error, fn, "z0d", [1], [0.0])
+  call read_raw(fn, "z0d", vals, dims)
+  call check(error, is_neg_zero_value(vals(1)), .false., more="the negative zero of the scalar is a plain zero")
   want = 2.0 * 0.5 * real([(k, k=1,nk)]) ; want(2) = -999.0 ; want(nk) = 0.0
   call check_var(error, fn, "prof", [nk, 1], want)
   call read_raw(fn, "prof", vals, dims)
   call check(error, is_neg_zero_value(vals(nk)), .false., more="the negative zero of the profile is a plain zero")
 
   ! 4-d fields on an axis of the file without values, plain and with a scale, a half turn and plain zeros
-  vars(4) = var_desc("a4d", units="m", hor_grid='h', dim_names=[character(len=32) :: "", "", "", "ens"], &
+  vars(5) = var_desc("a4d", units="m", hor_grid='h', dim_names=[character(len=32) :: "", "", "", "ens"], &
                      fixed=.true., z_grid='L')
-  vars(5) = var_desc("a4s", units="m", hor_grid='h', dim_names=[character(len=32) :: "", "", "", "ens"], &
+  vars(6) = var_desc("a4s", units="m", hor_grid='h', dim_names=[character(len=32) :: "", "", "", "ens"], &
                      fixed=.true., z_grid='L')
-  call create_file(ft, "iomore_legacy4.nc", vars(4:5), 2, lf(4:5), G=G, GV=fx%GV, extra_axes=ex)
+  call create_file(ft, "iomore_legacy4.nc", vars(5:6), 2, lf(5:6), G=G, GV=fx%GV, extra_axes=ex)
   call delete_axis_info(ex)
   allocate(a4(G%isd:G%ied, G%jsd:G%jed, nk, 2))
   do m=1,2 ; do k=1,nk ; do j=G%jsd,G%jed ; do i=G%isd,G%ied
     a4(i,j,k,m) = fv(i, j, k, 16.0*real(m))
   enddo ; enddo ; enddo ; enddo
-  call MOM_write_field(ft, lf(4), G%Domain, a4, 1.0)
-  call MOM_write_field(ft, lf(5), G%Domain, a4, 1.0, scale=0.5, turns=2, zero_zeros=.true.)
+  call MOM_write_field(ft, lf(5), G%Domain, a4, 1.0)
+  ! The half turn moves the negative zero at the first point of the compute domain to its last point
+  a4(G%isc,G%jsc,1,1) = sign(0.0, -1.0)
+  call MOM_write_field(ft, lf(6), G%Domain, a4, 1.0, scale=0.5, turns=2, zero_zeros=.true.)
   call close_file(ft)
 
   deallocate(want) ; allocate(want(0))
@@ -235,15 +363,21 @@ subroutine test_legacy_more(error)
   do m=1,2 ; do k=1,nk
     want = [want, reverse_layer(rh, k, 16.0*real(m), 0.5)]
   enddo ; enddo
+  want(12) = 0.0
   call check_var(error, "iomore_legacy4.nc", "a4s", [4, 3, nk, 2], want)
+  call read_raw("iomore_legacy4.nc", "a4s", vals, dims)
+  call check(error, is_neg_zero_value(vals(12)), .false., more="the negative zero of the 4-d field is a plain zero")
   call get_var_sizes("iomore_legacy4.nc", "a4d", nd, sz)
   call check(error, nd, 4, more="the legacy 4-d field has four dimensions")
   call check(error, sz(4), 2, more="the extra axis without values has the length that was written")
+  call check_var(error, "iomore_legacy4.nc", "ens", [2], [1.0, 2.0])
 
   ! Reopening a legacy file that does not exist creates it
   rvar(1) = var_desc("r0d", units="W", hor_grid='1', z_grid='1')
   call check(error, file_exists("iomore_reopen.nc"), .false., more="the file to reopen does not exist yet")
   call reopen_file(ft, "iomore_reopen.nc", rvar, 1, lr, G=G, GV=fx%GV)
+  ! The field of r0d is lr(2), not lr(1): reopen_file fills the fields from every variable in the file, so that
+  ! lr(1) is the Time axis (issue #17).  Once #17 is fixed, lr(2) will not be defined and this should use lr(1).
   call MOM_write_field(ft, lr(2), 5.5, 1.0)
   call close_file(ft)
   call check_var(error, "iomore_reopen.nc", "r0d", [1], [5.5])
@@ -354,7 +488,8 @@ subroutine test_open_ncid(error)
 
   ! An empty attribute is found and is an empty string, and an attribute that is not there is not found, and every PE
   ! can read.  The string reader is not called here without the found argument: it evaluates found when it is not
-  ! present (MOM_io.F90, read_attribute_str, "if (do_read .and. found)"), which stops the program.
+  ! present (MOM_io.F90, read_attribute_str, "if (do_read .and. found)"), which stops the program (issue #21).  Once
+  ! #21 is fixed, a read without found can be added here.
   call read_attribute(fn, "empty", str, varname="scal", found=found)
   call check(error, found, .true., more="an empty character attribute is found")
   call check(error, len_trim(str), 0, more="an empty character attribute is empty")
@@ -437,8 +572,9 @@ subroutine test_warnings(error)
   call MOM_write_field(file, flds(1), G%Domain, h2)
   call file%close()
   call check_var(error, fn, "badt", [4, 3], flat2(rh, 3.0))
+  ! A fixed variable at an unrecognized position has no horizontal axes, so with z_grid='1' it is a scalar
   call get_var_sizes(fn, "badpos", nd, sz)
-  call check(error, nd >= 0, .true., more="a variable at an unrecognized position is still in the file")
+  call check(error, nd, 0, more="a variable at an unrecognized position is a scalar in the file")
   call test_fixture_end(fx)
   call remove_files([character(len=40) :: "iomore_warn.nc"])
 end subroutine test_warnings
@@ -522,6 +658,7 @@ subroutine test_netcdf_direct(error)
   call check_var(error, fn, "p1", [2, 2], [3.0, 4.0, 4.0, 5.0])
   call check_var(error, fn, "p2", [2, 3, 2], [reshape(a2, [6]), (fill_d, i=1,6)]) ! The second time level is not written
   call check_var(error, fn, "p3", [2, 3, 2, 2], [reshape(a3, [12]), (fill_d, i=1,12)])
+  call check_var(error, fn, "p4", [2, 3, 2, 2, 2], [reshape(a4, [24]), (fill_d, i=1,24)])
   call check_var(error, fn, "tq", [2], [1.5, 2.5])
   call check_att(error, fn, "positive", "down", varname="zq")
   call check_att(error, fn, "units", "days", varname="tq")

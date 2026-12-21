@@ -241,8 +241,9 @@ subroutine check_var(error, filename, name, dims, expected)
     return
   endif
   call check_int_array(error, got, dims, more="sizes of "//trim(name)//" in "//trim(filename))
-  if (size(values) == size(expected)) &
-    call check_real_array(error, values, expected, more="values of "//trim(name)//" in "//trim(filename))
+  ! This is called even if the number of values differs from that of expected, so that an expected array of the
+  ! wrong length is reported instead of being skipped
+  call check_real_array(error, values, expected, more="values of "//trim(name)//" in "//trim(filename))
 end subroutine check_var
 
 !> Check that a character attribute of a file is as expected
@@ -580,6 +581,8 @@ subroutine test_read_raw(error)
   allocate(g3(5,4,3))
   call read_variable(fn, "stat3", g3)
   call check_real_array(error, reshape(g3, [60]), reshape(x3, [60]), more="3-d array read with read_variable")
+  ! Only a single level of a 3-d variable is read as a region, as a region of several levels stops the program
+  ! (issue #15)
   g3(:,:,:) = 0.0
   call read_variable(fn, "stat3", g3(:,:,1:1), start=[1,1,2], nread=[5,4,1])
   call check_real_array(error, reshape(g3(:,:,1), [20]), reshape(x3(:,:,2), [20]), more="one level of a 3-d array")
@@ -604,7 +607,8 @@ subroutine test_read_raw(error)
   call MOM_read_data(fn, "stat3", r3, [2,2,2,1], [3,2,2,1], no_domain=.true., scale=0.5)
   call check_real_array(error, reshape(r3, [12]), 0.5*reshape(x3(2:4,2:3,2:3), [12]), more="3-d region with a scale")
 
-  ! Real values with MOM_read_data
+  ! Real values with MOM_read_data.  The only 0-d variables that are read with it have a time axis, as reading a 0-d
+  ! variable without one is issue #20.
   got0 = 0.0
   call MOM_read_data(fn, "tscal", got0, timelevel=2, scale=0.5)
   call check_real(error, got0, 1.25, &
@@ -913,8 +917,8 @@ subroutine test_extra_axes(error)
   type(test_fixture_type), target :: fx
   type(ocean_grid_type), pointer :: G => NULL()
   type(MOM_infra_file) :: file
-  type(vardesc) :: vars(3), tvar(1)
-  type(MOM_field) :: flds(3), tfld(1)
+  type(vardesc) :: vars(5), tvar(1)
+  type(MOM_field) :: flds(5), tfld(1)
   type(axis_info) :: ex(2)
   type(attribute_info) :: atts(2)
   real, allocatable :: a4(:,:,:,:), b3(:,:,:), g4(:,:,:,:), g3(:,:,:), expect(:)
@@ -934,7 +938,15 @@ subroutine test_extra_axes(error)
   call set_attribute_info(atts(2), "source", "MOM_io_tests")
   vars(1) = var_desc("t4d", hor_grid='h', z_grid='L', dim_names=[character(len=32) :: "", "", "", "tracer"])
   vars(2) = var_desc("b3d", hor_grid='h', dim_names=[character(len=32) :: "", "", "band"], units="W m-2")
+  ! This is the only periodic variable that these tests write, as others would stop the program (issue #250).  The
+  ! number of periods is declared with an initializer in create_MOM_file, "integer :: var_periods, num_periods=0"
+  ! (MOM_io.F90, L297), so it is saved from one call to the next, and a later file whose
+  ! periodic variable has a different number of periods stops at L401-405 with "Only one value of the number of
+  ! periods can be used in the create_file call".  A t_grid of 'p1' passes the test at L397 but stops at L480-481
+  ! with "num_periods ... must be at least 1".
   vars(3) = var_desc("per2d", hor_grid='h', z_grid='1', t_grid='p4')
+  vars(4) = var_desc("s4d", hor_grid='h', z_grid='L', dim_names=[character(len=32) :: "", "", "", "tracer"])
+  vars(5) = var_desc("u4d", hor_grid='h', z_grid='L', dim_names=[character(len=32) :: "", "", "", "tracer"])
 
   allocate(a4(G%isd:G%ied, G%jsd:G%jed, nk, 2), b3(G%isd:G%ied, G%jsd:G%jed, 3))
   do m=1,2 ; do k=1,nk ; do j=G%jsd,G%jed ; do i=G%isd,G%ied
@@ -947,12 +959,17 @@ subroutine test_extra_axes(error)
   call make_file(file, fn, vars, flds, fx, extra_axes=ex, global_atts=atts)
   call MOM_write_field(file, flds(1), G%Domain, a4, 3.0)
   call MOM_write_field(file, flds(2), G%Domain, b3, 3.0)
+  ! The 4-d writes with a scale, and with an unscale that takes precedence over the scale
+  call MOM_write_field(file, flds(4), G%Domain, a4, 3.0, scale=0.5)
+  call MOM_write_field(file, flds(5), G%Domain, a4, 3.0, scale=2.0, unscale=0.25)
   call file%close()
   call delete_axis_info(ex) ; call delete_attribute_info(atts)
 
   allocate(expect(0))
   do m=1,2 ; expect = [expect, flat3(rh, nk, 16.0*real(m))] ; enddo
   call check_var(error, fn, "t4d", [4, 3, nk, 2, 1], expect)
+  call check_var(error, fn, "s4d", [4, 3, nk, 2, 1], 0.5 * expect)
+  call check_var(error, fn, "u4d", [4, 3, nk, 2, 1], 0.25 * expect)
   call check_var(error, fn, "b3d", [4, 3, 3, 1], flat3(rh, 3, 100.0))
   call check_var(error, fn, "tracer", [2], [1.0, 2.0])
   call check_var(error, fn, "band", [3], [0.5, 1.5, 2.5])
@@ -996,7 +1013,7 @@ end subroutine test_extra_axes
 
 !> Test reopening a file to add a time level, and creating one that does not exist.  Reopening an existing file
 !! is only done here with the native netCDF file type, as the file type of the infrastructure needs a domain to open
-!! a file, which reopen_MOM_file does not give it, so that it stops with a fatal error.
+!! a file, which reopen_MOM_file does not give it, so that it stops with a fatal error (issue #16).
 subroutine test_reopen(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -1067,6 +1084,8 @@ subroutine test_legacy(error)
   type(fieldtype) :: lf(3), lg(3)
   type(vardesc) :: vars(3)
   real, allocatable :: h2(:,:), h3(:,:,:), prof(:), got(:,:), g3(:,:,:), times(:)
+  real, allocatable :: want(:), vals(:) ! The expected and read values of a field [a]
+  integer, allocatable :: dims(:)
   character(len=*), parameter :: fn = "io_legacy.nc"
   integer :: rh(4), nk, nv, nt, k
   real :: sc
@@ -1091,15 +1110,23 @@ subroutine test_legacy(error)
   call check_var(error, fn, "h3d", [4, 3, nk, 1], flat3(rh, nk, 8.0))
   call check_var(error, fn, "prof", [nk, 1], 0.25*real([(k, k=1,nk)]))
   call fill2(h2, 2.0, sc) ; call fill3(h3, 10.0, sc)
+  ! The first point of the 3-d field is a negative zero, which is written as a plain zero
+  h3(G%isc,G%jsc,1) = sign(0.0, -1.0)
+  call check(error, is_neg_zero(h3(G%isc,G%jsc,1)), .true., more="the 3-d field that is written has a negative zero")
 
-  ! A second file is written with the scale argument of the legacy writes, and a time that is not 1
+  ! A second file is written with the scale argument of the legacy writes, and a time that is not 1.  The profile is
+  ! written with half of the factor to MKS units, so that its scale is not 1 without rescaling either.
   call create_file(ft, "io_legacy2.nc", vars, 3, lg, G=G, GV=fx%GV)
   call MOM_write_field(ft, lg(1), G%Domain, h2, 2.0, scale=fx%US%L_to_m)
   call MOM_write_field(ft, lg(2), G%Domain, h3, 2.0, scale=fx%US%L_to_m, zero_zeros=.true.)
-  call MOM_write_field(ft, lg(3), prof, 2.0, scale=fx%US%L_to_m)
+  call MOM_write_field(ft, lg(3), prof, 2.0, scale=0.5*fx%US%L_to_m)
   call close_file(ft)
   call check_var(error, "io_legacy2.nc", "h2d", [4, 3, 1], flat2(rh, 2.0))
-  call check_var(error, "io_legacy2.nc", "h3d", [4, 3, nk, 1], flat3(rh, nk, 10.0))
+  want = flat3(rh, nk, 10.0) ; want(1) = 0.0
+  call check_var(error, "io_legacy2.nc", "h3d", [4, 3, nk, 1], want)
+  call read_raw("io_legacy2.nc", "h3d", vals, dims)
+  call check(error, is_neg_zero(vals(1)), .false., more="the negative zero of the 3-d field is a plain zero")
+  call check_var(error, "io_legacy2.nc", "prof", [nk, 1], 0.125*real([(k, k=1,nk)]))
   call check_var(error, "io_legacy2.nc", "Time", [1], [2.0])
 
   ! The file is described with the legacy interface
@@ -1235,6 +1262,8 @@ subroutine test_vectors(error)
   ru2(:,:) = 0.0 ; rv2(:,:) = 0.0
   call MOM_read_vector(fn, "uc", "vc", ru2, rv2, G%Domain, timelevel=1, scale=sc)
   call check(error, nbad2(ru2, ru, 5.0, sc) + nbad2(rv2, rv, 6.0, sc), 0, more="C-grid vector read by default, bitwise")
+  ! Without turns a pair of scalars is read as a vector is, so this does not distinguish them; the vectors and pairs
+  ! that are read with turns are tested in MOM_io_more_tests (test_turned_reads).
   ru2(:,:) = 0.0 ; rv2(:,:) = 0.0
   call MOM_read_vector(fn, "uc", "vc", ru2, rv2, G%Domain, timelevel=1, stagger=CGRID_NE, scalar_pair=.true.)
   call check(error, nbad2(ru2, ru, 5.0, 1.0) + nbad2(rv2, rv, 6.0, 1.0), 0, more="C-grid pair of scalars read")
@@ -1257,7 +1286,9 @@ subroutine test_vectors(error)
   call remove_files([character(len=40) :: "io_vectors.nc"])
 end subroutine test_vectors
 
-!> Test writing and reading with a half turn of the arrays, which keeps the shape of the grid
+!> Test writing and reading with a half turn of the arrays, which keeps the shape of the grid.  Quarter turns change
+!! the shape of the arrays, so they need a domain whose indices are rotated, which is not the domain of the grid of the
+!! fixture; reads with quarter turns on such a domain are tested in MOM_io_more_tests (test_turned_reads).
 subroutine test_turns(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -1280,7 +1311,8 @@ subroutine test_turns(error)
   call MOM_write_field(file, flds(2), G%Domain, h3, 1.0, turns=2)
   call file%close()
 
-  ! A half turn of the whole array maps the point i to isd + ied - i, and likewise in j and for the layers in k
+  ! A half turn of the whole array maps the point i to isd + ied - i, and likewise in j, in each layer: only i and j
+  ! are reversed, and the layers k are as they are
   allocate(want(12)) ; n = 0
   do j=rh(3),rh(4) ; do i=rh(1),rh(2)
     n = n + 1 ; want(n) = fv(G%isd + G%ied - i, G%jsd + G%jed - j, 0, 0.0)
