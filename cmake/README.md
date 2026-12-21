@@ -46,9 +46,10 @@ visibility of internal routines and types so the suites can exercise them; it
 does not change any numerical result.
 
 ```bash
-ctest                       # run the whole unit test suite
+ctest -j 4                  # run the whole unit test suite, 4 tests at a time
 ctest -R test_MOM_EOS       # run a single test
-ctest -R _p2                # re-run the multi-rank variants
+ctest -L mpi                # re-run the multi-rank variants
+ctest --output-on-failure   # show the output of the tests that fail
 ```
 
 Each test runs via `mpirun -n 1` in its own working directory under
@@ -56,8 +57,18 @@ Each test runs via `mpirun -n 1` in its own working directory under
 parameter files to their working directory; a small wrapper script
 (`build/run_mom6_unit_test.sh`) clears those transient files before each run so
 re-runs start from a clean slate.  `test_MOM_file_parser`, `test_MOM_checksums`
-and `test_MOM_coms_more` additionally run with two ranks (suffixed `_p2`),
-mirroring the `.testing` Makefile rules.
+and `test_MOM_coms_more` additionally run with two ranks (suffixed `_p2`, with
+the label `mpi` and their own working directories), mirroring the `.testing`
+Makefile rules.
+
+Every test has a time limit of `MOM6_UNIT_TEST_TIMEOUT` seconds (300 by
+default, 0 for none), so that a test that hangs, for example after a crash on a
+system where the backtrace handler deadlocks, fails instead of stalling the run.
+
+Some drivers fail on purpose: each has a check that fails until the issue it
+cites is fixed (the message of the failing check names the issue), and a few
+drivers stop early because of known crashes.  The `.testing` CI on the fork
+lists the same set of expected failures.
 
 The `pkg/test-drive` submodule (used by the `.testing` autotools build) and the
 CMake fetch pin the same test-drive commit, so both build paths exercise

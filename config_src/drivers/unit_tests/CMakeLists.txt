@@ -85,6 +85,13 @@ configure_file(
 
 set(MOM6_UNIT_TEST_WORK ${CMAKE_BINARY_DIR}/unit_test_work)
 
+# A test that crashes can hang instead of exiting on some systems (e.g. when the
+# backtrace handler deadlocks after a segmentation fault), which would stall the
+# whole ctest run.  Every test is given a time limit; the slowest tests take well
+# under a minute.  Set to 0 to disable.
+set(MOM6_UNIT_TEST_TIMEOUT 300 CACHE STRING
+  "Time limit in seconds for each MOM6 unit test (0 for none)")
+
 foreach(driver ${MOM6_UNIT_TEST_DRIVERS})
   get_filename_component(test_name ${driver} NAME_WE)
 
@@ -97,13 +104,26 @@ foreach(driver ${MOM6_UNIT_TEST_DRIVERS})
             $<TARGET_FILE:${test_name}>
     WORKING_DIRECTORY ${workdir}
   )
+  set_tests_properties(${test_name} PROPERTIES
+    LABELS "unit"
+    TIMEOUT ${MOM6_UNIT_TEST_TIMEOUT}
+  )
 
   if(test_name IN_LIST MOM6_TWO_RANK_TESTS)
+    # The 2-rank run has its own working directory, so that it can run at the
+    # same time as the 1-rank run under ctest -j without sharing files.
+    set(workdir_p2 ${MOM6_UNIT_TEST_WORK}/${test_name}_p2)
+    file(MAKE_DIRECTORY ${workdir_p2})
     add_test(NAME ${test_name}_p2
       COMMAND ${CMAKE_BINARY_DIR}/run_mom6_unit_test.sh
               ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
               $<TARGET_FILE:${test_name}>
-      WORKING_DIRECTORY ${workdir}
+      WORKING_DIRECTORY ${workdir_p2}
+    )
+    set_tests_properties(${test_name}_p2 PROPERTIES
+      LABELS "unit;mpi"
+      PROCESSORS 2
+      TIMEOUT ${MOM6_UNIT_TEST_TIMEOUT}
     )
   endif()
 endforeach()
