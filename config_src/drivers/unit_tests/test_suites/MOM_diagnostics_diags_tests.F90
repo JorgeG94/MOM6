@@ -579,6 +579,9 @@ subroutine test_diags_bous(error)
   CDp%uhGM(:,:,:) = 0.1*uh(:,:,:) ; CDp%vhGM(:,:,:) = -0.2*vh(:,:,:)
   ADp%diag_hu(:,:,:) = 100.0*m_to_H ; ADp%diag_hv(:,:,:) = 50.0*m_to_H
   ADp%diag_hfrac_u(:,:,:) = 0.2 ; ADp%diag_hfrac_v(:,:,:) = 0.3
+  ! The fixture has no remapped diagnostic coordinates, so the grid storage holds none.  This is set
+  ! here because the component has no default value, and an undefined count can crash the call.
+  pre_sync%num_diag_coords = 0 ; pre_dyn%num_diag_coords = 0
   allocate(pre_sync%h_state(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz)) ; pre_sync%h_state(:,:,:) = 0.9*h(:,:,:)
   allocate(pre_dyn%h_state(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz)) ; pre_dyn%h_state(:,:,:) = 0.8*h(:,:,:)
   call tracer_registry_init(fx%PF, Reg)
@@ -1104,6 +1107,9 @@ subroutine test_nonbous(error, teos)
   allocate(e2(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
 
   call enable_averaging(fx%US%s_to_T*86400.0, set_time(post_secs), fx%diag)
+  ! The fixture has no remapped diagnostic coordinates, so the grid storage holds none.  This is set
+  ! here because the component has no default value, and an undefined count can crash the call.
+  pre_sync%num_diag_coords = 0
   call calculate_diagnostic_fields(u, v, h, u, v, tv, ADp, CDp, p_surf, 0.0, pre_sync, fx%G, fx%GV, fx%US, CS)
   call post_surface_thermo_diags(sfc_ids, fx%G, fx%GV, fx%US, fx%diag, 1200.0*fx%US%s_to_T, sfc_state, tv, &
                                  e2, e2)
@@ -1393,6 +1399,9 @@ subroutine test_bsl_nonbous(error, teos)
   call register_cell_measure(fx%G, fx%diag, fx%Time)
   call MOM_diagnostics_init(MIS, ADp, CDp, fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS, tv)
   call enable_averaging(fx%US%s_to_T*86400.0, set_time(post_secs), fx%diag)
+  ! The fixture has no remapped diagnostic coordinates, so the grid storage holds none.  This is set
+  ! here because the component has no default value, and an undefined count can crash the call.
+  pre_sync%num_diag_coords = 0
   call calculate_diagnostic_fields(u, v, h, u, v, tv, ADp, CDp, p_surf, 0.0, pre_sync, fx%G, fx%GV, fx%US, CS)
   call disable_averaging(fx%diag)
   call diag_mediator_end(set_time(post_secs), fx%diag, end_diag_manager=.true.)
@@ -1505,6 +1514,9 @@ subroutine test_ke_adv_closed_faces(error)
     return
   endif
   ADp%gradKEu(:,:,:) = gkuM(:,:,:)*r_acc ; ADp%gradKEv(:,:,:) = gkvM(:,:,:)*r_acc
+  ! The fixture has no remapped diagnostic coordinates, so the grid storage holds none.  This is set
+  ! here because the component has no default value, and an undefined count can crash the call.
+  pre_sync%num_diag_coords = 0
   allocate(pre_sync%h_state(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz)) ; pre_sync%h_state(:,:,:) = h(:,:,:)
 
   call enable_averaging(fx%US%s_to_T*86400.0, set_time(post_secs), fx%diag)

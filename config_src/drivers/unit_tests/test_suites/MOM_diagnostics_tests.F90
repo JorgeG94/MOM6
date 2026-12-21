@@ -208,6 +208,9 @@ subroutine test_time_derivs(error)
     f3(i,j,k) = f3(i,j,k) + (1.5*real(k) + 0.1*real(i) + 0.02*real(j))
   enddo ; enddo ; enddo
   f2(:,:,:) = 2.0 * f2(:,:,:)
+  ! The fixture has no remapped diagnostic coordinates, so the grid storage holds none.  This is set
+  ! here because the component has no default value, and an undefined count can crash the call.
+  pre_sync%num_diag_coords = 0
   call calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, dt, pre_sync, fx%G, fx%GV, fx%US, CS)
 
   allocate(want, source=d3) ; want(:,:,:) = -999.0
