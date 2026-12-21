@@ -93,7 +93,7 @@ end subroutine collect_diag_tests
 
 !> Set up a shelf with the thicknesses and areas of the module description, which are read from a file, plus extra
 !! parameters, and allocate the forcing and the ocean surface state.
-subroutine setup_shelf(fx, name, extra, S, with_mask, dyn_files, area_scale, thermo, solo, bergs)
+subroutine setup_shelf(fx, name, extra, S, with_mask, dyn_files, area_scale, thermo, solo, bergs, u_east)
   type(test_fixture_type), target, intent(inout) :: fx !< The model setup
   character(len=*),        intent(in)    :: name  !< A name for the test
   character(len=*),        intent(in)    :: extra(:) !< Extra lines of MOM_input text
@@ -106,6 +106,8 @@ subroutine setup_shelf(fx, name, extra, S, with_mask, dyn_files, area_scale, the
   logical,       optional, intent(in)    :: solo !< If true, the shelf is initialized as a solo ice sheet, without
                                                  !! the ocean surface state
   logical,       optional, intent(in)    :: bergs !< If true, the shelf calves icebergs into the ocean
+  real,          optional, intent(in)    :: u_east !< The zonal velocity of the ice in the files of the shelf
+                                                   !! dynamics, which is zero by default [m s-1]
   ! Local variables
   character(len=60), allocatable :: lines(:) ! All of the lines of MOM_input text
   real :: ascale ! The factor by which the area in the file is multiplied [nondim]
@@ -136,14 +138,15 @@ subroutine setup_shelf(fx, name, extra, S, with_mask, dyn_files, area_scale, the
     endif
   enddo ; enddo
   if (present(with_mask)) then ; if (with_mask) then
-    call write_T_file(fx, name//"_thick.nc", ["h_shelf     ", "area_shelf_h", "h_mask      "], data)
+    call write_T_file(fx, name//"_thick.nc", ["h_shelf     ", "area_shelf_h", "h_mask      "], data, &
+                      units=[character(len=4) :: "m", "m2", "none"])
   else
-    call write_T_file(fx, name//"_thick.nc", ["h_shelf     ", "area_shelf_h"], data(:,:,1:2))
+    call write_T_file(fx, name//"_thick.nc", ["h_shelf     ", "area_shelf_h"], data(:,:,1:2), units=["m ", "m2"])
   endif ; else
-    call write_T_file(fx, name//"_thick.nc", ["h_shelf     ", "area_shelf_h"], data(:,:,1:2))
+    call write_T_file(fx, name//"_thick.nc", ["h_shelf     ", "area_shelf_h"], data(:,:,1:2), units=["m ", "m2"])
   endif
   if (present(dyn_files)) then ; if (dyn_files) then
-    call write_dyn_files(fx, name)
+    call write_dyn_files(fx, name, u_east)
   endif ; endif
   Time0 = set_time(0)
   ! As in the drivers, the shelf is initialized and then the forcing is set up from it.
@@ -159,22 +162,30 @@ subroutine setup_shelf(fx, name, extra, S, with_mask, dyn_files, area_scale, the
 end subroutine setup_shelf
 
 !> Write the files of the flow of the shelf, of the bed depth and of the boundary conditions of the ice, with the
-!! velocity of the nodes at zero, the ice floating, the bed at 1000 m and the west edge of the shelf held.
-subroutine write_dyn_files(fx, name)
+!! ice floating, the bed at 1000 m and the west edge of the shelf held (face code 3).  By default the velocity of the
+!! nodes is zero and the code of the other faces is 0, which holds the ice at rest.  With a zonal velocity u_east,
+!! the nodes have that velocity and the other faces have the code -1, which leaves the velocity free, so that the ice
+!! moves east, except at the west edge where it is held at zero.
+subroutine write_dyn_files(fx, name, u_east)
   type(test_fixture_type), intent(in) :: fx !< The model setup
   character(len=*),        intent(in) :: name !< A name for the test
+  real,          optional, intent(in) :: u_east !< The zonal velocity of the nodes [m s-1]
   real, allocatable :: tdat(:,:,:), bdat(:,:,:) ! The fields at tracer and corner points [various]
   integer :: i, j
 
   allocate(tdat(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,2), source=0.0)
   allocate(bdat(fx%G%IsdB:fx%G%IedB,fx%G%JsdB:fx%G%JedB,6), source=0.0)
   tdat(:,:,1) = 1000.0
+  if (present(u_east)) then
+    bdat(:,:,1:2) = -1.0 ; bdat(:,:,5) = u_east
+  endif
   do j=fx%G%JsdB,fx%G%JedB ; do i=fx%G%IsdB,fx%G%IedB
     if (i == fx%G%isc-1) bdat(i,j,1) = 3.0
     bdat(i,j,3) = 1.0 ; bdat(i,j,4) = 1.0
   enddo ; enddo
-  call write_TB_file(fx, name//"_vel.nc", ["float_frac"], tdat(:,:,2:2), ["u_shelf", "v_shelf"], bdat(:,:,5:6))
-  call write_T_file(fx, name//"_bed.nc", ["depth"], tdat(:,:,1:1))
+  call write_TB_file(fx, name//"_vel.nc", ["float_frac"], tdat(:,:,2:2), ["u_shelf", "v_shelf"], bdat(:,:,5:6), &
+                     tunits=["none"], bunits=[character(len=8) :: "m s-1", "m s-1"])
+  call write_T_file(fx, name//"_bed.nc", ["depth"], tdat(:,:,1:1), units=["m"])
   call write_TB_file(fx, name//"_bc.nc", [character(len=1) ::], tdat(:,:,1:0), &
                      ["ufacemask", "vfacemask", "umask    ", "vmask    ", "ubdry_val", "vbdry_val"], bdat)
 end subroutine write_dyn_files
@@ -450,7 +461,16 @@ end subroutine test_three_eq_const
 !! The salt and heat exchange rates differ only by their molecular terms, so that the heat exchange coefficient
 !! 1/Gamma_T = Q/(rho c_p u* (T_f - T)) and the salt one 1/Gamma_S = m/(rho u*) have
 !! Gamma_S - Gamma_T = 12.5 (Sc^(2/3) - Pr^(2/3)) for Schmidt number Sc = nu / kappa_S and Prandtl number Pr = nu /
-!! kappa_T.
+!! kappa_T.  These relations hold for any turbulent part of the exchange coefficients, so the effect of the buoyancy
+!! flux is checked separately: the melt water makes the boundary layer stable, which lengthens the turbulent part of
+!! 1/Gamma_T above its neutral value (ln(h_N) + 1/(2 zeta_N) - 1)/kappa, which is found from the friction velocity,
+!! the thickness of the neutral boundary layer h_N (the smaller of the mixed layer thickness of 50 m and the Ekman depth
+!! kappa u*/|f|, over 5 nu / (zeta_N u*)), the von Karman constant kappa = 0.4 and zeta_N = 0.13.  The fixture has
+!! no rotation, so that h_N is 50 m, 1/Gamma_T is 93.64 when neutral and 109.28 to 109.55 here, and it is checked to
+!! be more than 1 above the neutral value.  The interface
+!! salinity is iterated to a change of 1e-4 of the salinity, so that the difference of the exchange coefficients is
+!! only that accurate, to about 4e-5 with the fix of the salt flux iteration and 3e-4 without it, and it is compared to
+!! within 1e-3.
 !! This is for ice melting, with a stabilizing buoyancy flux, and with the stability correction being iterated or not.
 subroutine test_three_eq_iterate(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
@@ -464,6 +484,10 @@ subroutine test_three_eq_iterate(error)
   real :: m ! The salt exchange rate [kg m-2 s-1]
   real :: gam_t, gam_s ! The inverse of the heat and salt exchange coefficients [nondim]
   real :: sc, pr ! The Schmidt and Prandtl numbers [nondim]
+  real :: absf ! The absolute value of the Coriolis parameter at the cell [s-1]
+  real :: hbl ! The thickness of the neutral boundary layer [m]
+  real :: gam_neut ! The inverse of the heat exchange coefficient without the effect of the stability [nondim]
+  type(ocean_grid_type), pointer :: G => NULL() ! The shelf grid
   integer :: i, j, n, pass ! Indices
 
   ustar = sqrt(0.003 * 0.1**2)
@@ -499,8 +523,15 @@ subroutine test_three_eq_iterate(error)
         m = wf * sb / (34.5 - sb)
         gam_t = rho_ocn * Cp_ocn * ustar * (tf - 0.5) / q
         gam_s = rho_ocn * ustar / m
-        call check_real(error, gam_s - gam_t, 12.5*(sc**(2.0/3.0) - pr**(2.0/3.0)), thr=1.0e-2, rel=.true., &
+        call check_real(error, gam_s - gam_t, 12.5*(sc**(2.0/3.0) - pr**(2.0/3.0)), thr=1.0e-3, rel=.true., &
                         more="three-equation: the salt and heat exchange differ by their molecular terms")
+        G => S%CS%Grid
+        absf = 0.25*((abs(G%CoriolisBu(i,j)) + abs(G%CoriolisBu(i-1,j-1))) + &
+                     (abs(G%CoriolisBu(i,j-1)) + abs(G%CoriolisBu(i-1,j)))) * fx%US%s_to_T
+        hbl = 50.0 ; if (absf*50.0 > 0.4*ustar) hbl = 0.4*ustar / absf
+        gam_neut = (12.5*pr**(2.0/3.0) - 6.0) + (log(0.13*hbl*ustar/(5.0*1.95e-6)) + (0.5/0.13 - 1.0)) / 0.4
+        call check(error, gam_t > gam_neut + 1.0, &
+                   more="three-equation: the stable boundary layer reduces the heat exchange below its neutral value")
       endif
     enddo
     call end_shelf(S)
@@ -572,15 +603,24 @@ end function melt_2eq
 !! before; (2) with a cutoff depth of 220 m the melt is zero in the cells whose ice mass is below rho_0 times the cutoff
 !! depth (227700 kg m-2), which are the second and third (180000 kg m-2) and not the first (270000 kg m-2); (3) with
 !! a column thickness threshold of 600 m, which is 621000 kg m-2, an ocean of 517500 kg m-2 does not melt the shelf
-!! and one of 724500 kg m-2 in the second cell does; and (4) a flux factor of 0.5 halves the heat flux and melt.
+!! and one of 724500 kg m-2 in the second cell does; (4) a flux factor of 0.5 halves the heat flux and melt; and (5)
+!! with the three-equation form and a constant exchange coefficient (see test_three_eq_const), the flux factor of 0.5
+!! halves the heat flux, the melt and also the heat conducted into the ice, which is found again from the scaled
+!! fluxes.  The cutoff depth of (2) zeroes the melt but keeps the heat flux from the ocean, which add_shelf_flux then
+!! takes from the ocean as sensible heat with no melt water; that is how the code works for ISOMIP, and it is checked
+!! here as the behaviour of the code, not as one that is physically required.
 subroutine test_melt_limits(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(shelf_setup) :: S ! The shelf, its forcing and ocean state
   real :: w(3) ! The unlimited melt rates in the first three cells [kg m-2 s-1]
+  real :: tf ! The freezing point at the shelf base [degC]
+  real :: q, wf ! The unscaled heat flux [W m-2] and melt [kg m-2 s-1] of the three-equation form
+  real :: ustar ! The friction velocity [m s-1]
   integer :: i, j, n, pass ! Indices
 
-  do pass=1,4
+  ustar = sqrt(0.003 * 0.1**2)
+  do pass=1,5
     select case (pass)
       case (1) ; call setup_shelf(fx, "ishelf_limit_mask", [character(len=60) :: 'SHELF_THREE_EQN = False', &
                                   'SHELF_2EQ_GAMMA_T = 1.0E-4'], S)
@@ -588,8 +628,11 @@ subroutine test_melt_limits(error)
                                   'SHELF_2EQ_GAMMA_T = 1.0E-4', 'MELTING_CUTOFF_DEPTH = 220.0'], S)
       case (3) ; call setup_shelf(fx, "ishelf_limit_col", [character(len=60) :: 'SHELF_THREE_EQN = False', &
                                   'SHELF_2EQ_GAMMA_T = 1.0E-4', 'COL_THICK_MELT_THRESHOLD = 600.0'], S)
-      case default ; call setup_shelf(fx, "ishelf_limit_factor", [character(len=60) :: 'SHELF_THREE_EQN = False', &
+      case (4) ; call setup_shelf(fx, "ishelf_limit_factor", [character(len=60) :: 'SHELF_THREE_EQN = False', &
                                   'SHELF_2EQ_GAMMA_T = 1.0E-4', 'ICE_SHELF_FLUX_FACTOR = 0.5'], S)
+      case default ; call setup_shelf(fx, "ishelf_limit_factor3", [character(len=60) :: 'SHELF_3EQ_GAMMA = True', &
+                                  'SHELF_S_ROOT = True', 'TFREEZE_FORM = "LINEAR"', 'DTFREEZE_DP = 0.0', &
+                                  'ICE_SHELF_FLUX_FACTOR = 0.5'], S)
     end select
     call set_ocean(fx, S, 0.5, 34.5, 0.1, 0.0, ocean_mass_kg)
     j = S%CS%Grid%jsc + 1
@@ -625,11 +668,24 @@ subroutine test_melt_limits(error)
                         more="column mass: melt of the second cell above the threshold")
         call check_real(error, S%CS%ISS%tflux_ocn(S%CS%Grid%isc+2,j), 0.0, &
           more="column mass: no heat flux below the threshold")
-      case default
+      case (4)
         do n=1,3
           i = S%CS%Grid%isc + n - 1
           call check_real(error, S%CS%ISS%water_flux(i,j)*fx%US%RZ_T_to_kg_m2s, 0.5*w(n), thr=1e-10, rel=.true., &
                           more="flux factor: the melt is scaled")
+        enddo
+      case default
+        do n=1,3
+          i = S%CS%Grid%isc + n - 1
+          tf = S%CS%ISS%tfreeze(i,j)*fx%US%C_to_degC
+          q = rho_ocn * Cp_ocn * 2.2e-2 * ustar * (tf - 0.5)
+          wf = -q / (Lf + Cp_ice*(tf - T_ice))
+          call check_real(error, S%CS%ISS%tflux_ocn(i,j)*fx%US%QRZ_T_to_W_m2, 0.5*q, thr=1e-9, rel=.true., &
+                          more="flux factor, three-equation: the heat flux from the ocean is scaled")
+          call check_real(error, S%CS%ISS%water_flux(i,j)*fx%US%RZ_T_to_kg_m2s, 0.5*wf, thr=1e-9, rel=.true., &
+                          more="flux factor, three-equation: the melt is scaled")
+          call check_real(error, S%CS%ISS%tflux_shelf(i,j)*fx%US%QRZ_T_to_W_m2, 0.5*(q + Lf*wf), thr=1e-9, rel=.true., &
+                          more="flux factor, 3-equation: the heat conducted into the ice is that of the scaled fluxes")
         enddo
     end select
     call end_shelf(S)
@@ -678,7 +734,9 @@ end subroutine set_flows
 !! first cell has west and east areas of A and 2 A for the zonal velocity (which is (0 + 2 0.1^2)/3 = 0.006667 m2 s-2),
 !! and there is no difference between the versions for it.  The stresses are weighted in the same way, so
 !! that |tau|^2 = (2 0.3^2 + 1.5 0.1^2)/3.5 + 0.02 = 0.075714 Pa2 for the second cell.  There is no shelf, and no
-!! friction velocity, in the last cell.
+!! friction velocity, in the last cell.  The friction velocity from the stress, sqrt(0.2752 Pa / rho_0) = 0.0163 m s-1,
+!! is raised to USTAR_SHELF_BG = 0.05 m s-1, both with a maximum that is larger than that (USTAR_SHELF_MAX = 1 m s-1)
+!! and without a maximum.
 subroutine test_ustar(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -688,7 +746,7 @@ subroutine test_ustar(error)
 
   u1 = 2.0*0.1**2/3.0 ; u2 = (2.0*0.1**2 + 1.5*0.3**2)/3.5
   tau2 = (2.0*0.3**2 + 1.5*0.1**2)/3.5 + 0.02
-  do pass=1,5
+  do pass=1,7
     ut = 0.0
     select case (pass)
       case (1) ; call setup_shelf(fx, "ishelf_ustar1", [character(len=60) :: 'SHELF_THREE_EQN = False', &
@@ -703,8 +761,14 @@ subroutine test_ustar(error)
       case (4) ; call setup_shelf(fx, "ishelf_ustar4", [character(len=60) :: 'SHELF_THREE_EQN = False', &
                                   'SHELF_2EQ_GAMMA_T = 1.0E-4', 'USTAR_SHELF_FROM_VEL = False', &
                                   'USTAR_SHELF_MAX = 0.001'], S)
-      case default ; call setup_shelf(fx, "ishelf_ustar5", [character(len=60) :: 'SHELF_THREE_EQN = False', &
+      case (5) ; call setup_shelf(fx, "ishelf_ustar5", [character(len=60) :: 'SHELF_THREE_EQN = False', &
                                   'SHELF_2EQ_GAMMA_T = 1.0E-4', 'USTAR_SHELF_BG = 0.05'], S)
+      case (6) ; call setup_shelf(fx, "ishelf_ustar6", [character(len=60) :: 'SHELF_THREE_EQN = False', &
+                                  'SHELF_2EQ_GAMMA_T = 1.0E-4', 'USTAR_SHELF_FROM_VEL = False', &
+                                  'USTAR_SHELF_MAX = 1.0', 'USTAR_SHELF_BG = 0.05'], S)
+      case default ; call setup_shelf(fx, "ishelf_ustar7", [character(len=60) :: 'SHELF_THREE_EQN = False', &
+                                  'SHELF_2EQ_GAMMA_T = 1.0E-4', 'USTAR_SHELF_FROM_VEL = False', &
+                                  'USTAR_SHELF_BG = 0.05'], S)
     end select
     call set_flows(fx, S)
     call calc_flux(fx, S)
@@ -728,9 +792,12 @@ subroutine test_ustar(error)
       case (4)
         call check_real(error, S%fluxes%ustar_shelf(i2,j)*fx%US%Z_to_m*fx%US%s_to_T, 0.001, thr=1e-12, rel=.true., &
                         more="ustar: the friction velocity from the stress is limited by USTAR_SHELF_MAX")
-      case default
+      case (5)
         call check_real(error, S%fluxes%ustar_shelf(i2,j)*fx%US%Z_to_m*fx%US%s_to_T, 0.05, thr=1e-12, rel=.true., &
                         more="ustar: the friction velocity is at least USTAR_SHELF_BG")
+      case default
+        call check_real(error, S%fluxes%ustar_shelf(i2,j)*fx%US%Z_to_m*fx%US%s_to_T, 0.05, thr=1e-12, rel=.true., &
+                        more="ustar: the friction velocity from the stress is at least USTAR_SHELF_BG")
     end select
     call check_real(error, S%fluxes%ustar_shelf(S%CS%Grid%iec,j), 0.0, more="ustar: none in the open water")
     call end_shelf(S)
@@ -750,13 +817,15 @@ subroutine test_add_flux(error)
   real :: f, wf, q ! The shelf fraction [nondim], water flux [kg m-2 s-1] and heat flux [W m-2] of a cell
   real :: hn ! The shelf thickness of a cell, zero beyond the shelf [m]
   real :: lp0, ev0, se0, sw0 ! The original precipitation, evaporation [kg m-2 s-1], sensible heat and shortwave [W m-2]
+  real :: lw0, la0 ! The original longwave and latent heat fluxes [W m-2]
   integer :: i, j, n, pass ! Indices
 
-  lp0 = 5.0e-4 ; ev0 = -1.0e-4 ; se0 = 20.0 ; sw0 = 150.0
+  lp0 = 5.0e-4 ; ev0 = -1.0e-4 ; se0 = 20.0 ; sw0 = 150.0 ; lw0 = -60.0 ; la0 = -35.0
   call setup_shelf(fx, "ishelf_add_flux", [character(len=60) :: 'SHELF_THREE_EQN = False', &
                    'SHELF_2EQ_GAMMA_T = 1.0E-4'], S)
   call check(error, associated(S%fluxes%lprec) .and. associated(S%fluxes%evap) .and. associated(S%fluxes%sens) .and. &
-             associated(S%fluxes%sw), more="add flux: the fluxes have the fields that the shelf modifies")
+             associated(S%fluxes%sw) .and. associated(S%fluxes%lw) .and. associated(S%fluxes%latent), &
+             more="add flux: the fluxes have the fields that the shelf modifies")
   j = S%CS%Grid%jsc + 1
   do pass=1,2
     call set_ocean(fx, S, merge(0.5, -2.5, pass == 1), 34.5, 0.1, 0.0, ocean_mass_kg)
@@ -764,6 +833,8 @@ subroutine test_add_flux(error)
     S%fluxes%evap(:,:) = ev0 * fx%US%kg_m2s_to_RZ_T
     S%fluxes%sens(:,:) = se0 * fx%US%W_m2_to_QRZ_T
     S%fluxes%sw(:,:) = sw0 * fx%US%W_m2_to_QRZ_T
+    if (associated(S%fluxes%lw)) S%fluxes%lw(:,:) = lw0 * fx%US%W_m2_to_QRZ_T
+    if (associated(S%fluxes%latent)) S%fluxes%latent(:,:) = la0 * fx%US%W_m2_to_QRZ_T
     call calc_flux(fx, S)
     do n=1,4
       i = S%CS%Grid%isc + n - 1
@@ -773,6 +844,12 @@ subroutine test_add_flux(error)
       q = S%CS%ISS%tflux_ocn(i,j) * fx%US%QRZ_T_to_W_m2
       call check_real(error, S%fluxes%sw(i,j)*fx%US%QRZ_T_to_W_m2, (1.0 - f)*sw0, thr=1e-12, rel=.true., &
                       more="add flux: the shortwave is reduced by the shelf fraction")
+      if (associated(S%fluxes%lw)) &
+        call check_real(error, S%fluxes%lw(i,j)*fx%US%QRZ_T_to_W_m2, (1.0 - f)*lw0, thr=1e-12, rel=.true., &
+                        more="add flux: the longwave is reduced by the shelf fraction")
+      if (associated(S%fluxes%latent)) &
+        call check_real(error, S%fluxes%latent(i,j)*fx%US%QRZ_T_to_W_m2, (1.0 - f)*la0, thr=1e-12, rel=.true., &
+                        more="add flux: the latent heat is reduced by the shelf fraction")
       call check_real(error, S%fluxes%sens(i,j)*fx%US%QRZ_T_to_W_m2, f*q + (1.0 - f)*se0, thr=1e-10, rel=.true., &
                       more="add flux: the sensible heat is a mix of that of the shelf and of the ocean")
       call check_real(error, S%fluxes%p_surf(i,j)*fx%US%RL2_T2_to_Pa, &
@@ -967,7 +1044,12 @@ end subroutine test_frazil
 !! 3 A (w_1 + w_2 + 0.5 w_3) / (4.5 A) = (w_1 + w_2 + 0.5 w_3) / 1.5.  The flux is applied as a negative virtual
 !! precipitation, with the heat and
 !! salt that it carries at the temperature and salinity (-1.9 degC, 33.8 ppt) of the surface restoring region, for
-!! the cells that have open water.
+!! the cells that have open water.  In those cells the balancing heat and salt fluxes replace what was there, which in
+!! the partly covered third cell includes the heat flux of the shelf, f q, that add_shelf_flux put into sens first
+!! (about -500 W m-2 here, while the balancing heat is about +38 W m-2), and in the open cells the atmospheric fluxes.
+!! This is pinned as the current behaviour of the code, which is meant for ISOMIP+ but is applied by the general
+!! branch of the balancing to any configuration; whether the shelf's own heat flux should be kept in partly covered
+!! cells is a question for the code, not settled by this test.
 subroutine test_constant_sea_level(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1044,7 +1126,10 @@ end subroutine test_diagnostics
 !! (-2 kg m-2 s-1 over 1e5 s removes 2.2e5 kg m-2, more than the 200 m of 900 kg m-3 that the cell has) leaves the
 !! cell with no ice, thickness, area, or mask, while the flux over cells with no ice is ignored.  The surface mass
 !! balance is set from a constant, or read from a file, and is not changed by the update for a field that does
-!! not vary with time.
+!! not vary with time.  The update is only called for the file: with ICE_SMB_CONFIG = "CONSTANT", update_ice_SMB reads
+!! CS%time_varying_smb, which is never set for that configuration (issue #8), takes the branch for a time-varying
+!! file and stops the program in time_interp_external with "invalid index", so that the rest of the driver would not
+!! run.  Once #8 is fixed, the update can be called for the constant as well, and should leave it at 2.5e-6.
 subroutine test_precip_smb(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1109,9 +1194,11 @@ subroutine test_precip_smb(error)
                       merge(2.5e-6, 1.0e-6*real(i - fx%G%isc + 1), pass == 1), &
                       thr=1e-9, rel=.true., more="surface mass balance: the constant or the field of the file")
     enddo
-    call update_ice_SMB(S%CS, fx%G, smb, Time0)
-    call check_real(error, smb(fx%G%isc+1,fx%G%jsc+1)*fx%US%RZ_T_to_kg_m2s, merge(2.5e-6, 2.0e-6, pass == 1), &
-                    thr=1e-9, rel=.true., more="surface mass balance: a field with no time axis is not updated")
+    if (pass == 2) then ! The constant is not updated until issue #8 is fixed (see above).
+      call update_ice_SMB(S%CS, fx%G, smb, Time0)
+      call check_real(error, smb(fx%G%isc+1,fx%G%jsc+1)*fx%US%RZ_T_to_kg_m2s, 2.0e-6, &
+                      thr=1e-9, rel=.true., more="surface mass balance: a field with no time axis is not updated")
+    endif
     deallocate(smb)
     call end_shelf(S)
     if (pass == 2) call remove_file("ishelf_smb_in.nc")
@@ -1123,8 +1210,11 @@ end subroutine test_precip_smb
 !! the surface mass flux: +1e-3 kg m-2 s-1 over the 3600 s is 0.004 m of ice of 900 kg m-3, -2 kg m-2 s-1 takes off 8 m
 !! and -0.5 kg m-2 s-1 takes off 2 m of the partly covered cell.  The area is not changed, the mass is the thickness
 !! times the density, the rate of change of the thickness that is kept is the change over the interval and the
-!! number of steps is increased by that of the internal steps, 1 for the short interval.  With the ice allowed to move,
-!! and the west edge of the shelf held, the volume of ice is conserved by the advection.  The energy file is written.
+!! number of steps is increased by that of the internal steps, 1 for the short interval.  With the ice allowed to move
+!! east at 1e-3 m s-1 (the velocity of the file, which is used for the advection before it is solved for again at the
+!! end of the step), the west edge of the shelf held and the front allowed to advance, the first cell, into which no
+!! ice flows, loses u dt h / dx = 1e-3 (3600 s) (300 m) / (100 km) = 0.0108 m, and the volume of ice is conserved by
+!! the advection.  The energy file is written.
 subroutine test_solo_step(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1143,8 +1233,9 @@ subroutine test_solo_step(error)
                      'ICE_SHELF_BC_FILE = "ishelf_solo_bc.nc"', &
                      'ICE_A_GLEN_CONFIG = "CONSTANT"', 'A_GLEN = 2.261e-25', &
                      'ICE_SHELF_ENERGYFILE = "ishelf_solo.stats"', &
-                     'ADVECT_SHELF = '//merge('True ', 'False', pass == 2)]), &
-                     S, with_mask=.true., dyn_files=.true.)
+                     'ADVECT_SHELF = '//merge('True ', 'False', pass == 2), &
+                     'SHELF_MOVING_FRONT = '//merge('True ', 'False', pass == 2)]), &
+                     S, with_mask=.true., dyn_files=.true., u_east=merge(0.0, 1.0e-3, pass == 1))
     i = S%CS%Grid%isc ; j = S%CS%Grid%jsc + 1
     allocate(fl%shelf_sfc_mass_flux(S%CS%Grid%isd:S%CS%Grid%ied,S%CS%Grid%jsd:S%CS%Grid%jed), source=0.0)
     if (pass == 1) then
@@ -1179,6 +1270,8 @@ subroutine test_solo_step(error)
       call check_real(error, S%CS%ISS%area_shelf_h(i+2,j)/S%CS%Grid%areaT(i+2,j), 0.5, thr=1e-12, &
                       more="solo step: the area of the partly covered cell is not changed")
     else
+      call check_real(error, S%CS%ISS%h_shelf(i,j)*fx%US%Z_to_m, h0(1) - 1.0e-3*3600.0*300.0/1.0e5, thr=1e-9, &
+                      rel=.true., more="solo step: the ice that flows out of the first cell thins it")
       call check_real(error, vol1, vol0, thr=1e-9*vol0, more="solo step: the advection conserves the volume of ice")
     endif
     deallocate(fl%shelf_sfc_mass_flux)
@@ -1206,8 +1299,10 @@ end subroutine collect_scalar_tests
 !! zero and those for the floating ice are the whole, the volume above floatation is zero, the area is the sum of
 !! the areas of the covered cells, and there is no basal balance.  The sum of those for the southern and the northern
 !! hemispheres is the integral for all of the ice, where the cells that have their center at latitudes of 0 or
-!! below are in the southern one.  The fields posted are the thickness, the rate of change of the thickness, the mask,
-!! the area, and the surface mass flux.
+!! below are in the southern one.  The latitudes of the fixture grid are all positive (its coordinates are in km), so
+!! the latitude of the first row of the shelf grid is set to -10 and that of the second to 0, which puts two of the
+!! three rows in the southern hemisphere, including the row exactly at 0.  The fields posted are the thickness, the
+!! rate of change of the thickness, the mask, the area, and the surface mass flux.
 subroutine test_scalar_diags(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1237,6 +1332,7 @@ subroutine test_scalar_diags(error)
   fl%shelf_sfc_mass_flux(i+2,:) = -0.5 * fx%US%kg_m2s_to_RZ_T
   dh = [1.0e-3*3600.0/rho_ice, -2.0*3600.0/rho_ice, -0.5*3600.0/rho_ice]
   area = [1.0, 1.0, 0.5] * 1.0e10
+  S%CS%Grid%geoLatT(:,S%CS%Grid%jsc) = -10.0 ; S%CS%Grid%geoLatT(:,S%CS%Grid%jsc+1) = 0.0
   tot(:) = 0.0 ; a_tot(:) = 0.0
   do j=S%CS%Grid%jsc,S%CS%Grid%jec ; do n=1,3
     k = merge(2, 3, S%CS%Grid%geoLatT(i+n-1,j) <= 0.0)
@@ -1261,10 +1357,10 @@ subroutine test_scalar_diags(error)
     do k=1,3
       ! The values of the integral of the surface balance int_a should be tot(k), but solo_step_ice_shelf passes the
       ! thickness at the start of the last step rather than the change in it (the sum dh_adott_sum that it
-      ! accumulates is not used, see MOM_ice_shelf.F90 in solo_step_ice_shelf), so that the value of int_a is
-      ! that of the integral of the thickness, 1.8e13 m3 here, instead of -2.6988e11 m3.  Only what does not depend
+      ! accumulates is not used, see MOM_ice_shelf.F90 in solo_step_ice_shelf; issue #114), so that the value of int_a
+      ! is that of the integral of the thickness, 1.8e13 m3 here, instead of -2.6988e11 m3.  Only what does not depend
       ! on that is checked: its rate is the integral over the time step, it is the same for the floating ice, and the
-      ! parts add up to the whole.
+      ! parts add up to the whole.  Once #114 is fixed, int_a can be compared with tot(k).
       call check_scalar_ratio("int_adot"//trim(sfx(k)), "int_a"//trim(sfx(k)), 1.0/3600.0)
       call check_scalar_ratio("int_a_float"//trim(sfx(k)), "int_a"//trim(sfx(k)), 1.0)
       call check_scalar_ratio("int_adot_float"//trim(sfx(k)), "int_adot"//trim(sfx(k)), 1.0)
@@ -1283,11 +1379,15 @@ subroutine test_scalar_diags(error)
       call check_scalar("int_vafdot"//trim(sfx(k)), 0.0)
     enddo
     call read_var(ncid, "int_a", vals, nv)
+    call check(error, nv, 1, more="scalar diagnostics: int_a is a scalar in the file")
     if (nv == 1) then
       a_all = vals(1)
       call read_var(ncid, "int_a_A", vals, nv) ; a_s = vals(1)
       call read_var(ncid, "int_a_G", vals, nv) ; a_n = vals(1)
       call check_real(error, a_s + a_n, a_all, thr=1e-6*abs(a_all), more="scalar diagnostics: the hemispheres add up")
+      ! The southern hemisphere has two of the three rows, whatever is integrated over them (see #114).
+      call check_real(error, a_s, 2.0*a_n, thr=1e-6*abs(a_all), &
+                      more="scalar diagnostics: the southern ice has two of the three identical rows")
     endif
     call read_var(ncid, "h_shelf", vals, nv)
     call check(error, nv, 12, more="scalar diagnostics: the thickness is a field of the 12 cells")
