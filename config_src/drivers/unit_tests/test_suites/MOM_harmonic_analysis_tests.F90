@@ -9,29 +9,48 @@
 !! decomposition.  The tests exercise these two routines directly on synthetic signals made from the same basis,
 !! for which the least-squares solution is the exact set of coefficients, so no output file or grid is needed.
 !! The accumulation stops short of HA_write because the end of the analysis window is placed far beyond the data.
+!!
+!! The tests that collect_rescaled_tests gives run the fits with the internal units of time rescaled by 2**5, so that
+!! the conversion of the model time to [T] in HA_accum is tested: the frequencies are stored in [T-1] as HA_init
+!! stores them, and the signals are built in seconds, so a missing or wrong conversion changes every argument of the
+!! basis functions.  As the rescaling is by a power of 2, the rescaled fits are bitwise identical to the others.
+!!
+!! What is not tested here:
+!!  - The end of the analysis window, where HA_accum calls HA_write, de-registers the field (key = 'none') and
+!!    releases its arrays, which is reached when CS%time_end - Time <= dt.  HA_write stops the program in this build,
+!!    which uses the FMS2 infrastructure (issue #44), and it needs a grid with a domain, so the trigger, the
+!!    de-registration and the release are not exercised.  A regression in the return for samples after the window
+!!    (Time > CS%time_end) would reach HA_write and stop the driver, rather than fail a check.
+!!  - An analysis window that starts before the reference time CS%time_ref.  HA_accum uses old_time < 0 as the flag
+!!    for the first sample of a field, so when the first sample is before the reference time the next sample
+!!    re-initializes the field and stops the program with "Attempting to allocate already allocated variable"
+!!    (issue #254).  The window and the reference time are never compared in HA_init, so this happens
+!!    when TIDE_REF_DATE is later than the start of the analysis.  As this stops the program, it is only documented.
 module MOM_harmonic_analysis_tests
 
 use MOM_grid, only : ocean_grid_type
 use MOM_harmonic_analysis, only : HA_accum, HA_register, HA_solver, harmonic_analysis_CS, HA_type
 use MOM_time_manager, only : time_type, set_time
-use MOM_tidal_forcing, only : tidal_frequency
 use MOM_unit_scaling, only : unit_scale_type, unit_no_scaling_init, unit_scaling_end
+use MOM_tidal_forcing, only : tidal_frequency
 use MOM_testdrive_utils, only : check, check_real, check_real_array
 use testdrive, only : error_type, new_unittest, unittest_type, to_string
 
 implicit none ; private
 
-public :: collect_tests
+public :: collect_tests, collect_rescaled_tests
 
 real, parameter :: pi = 4.0 * atan(1.0) !< The ratio of the circumference to the diameter of a circle [nondim]
 real, parameter :: hour = 3600.0 !< The number of seconds in an hour [s]
 real, parameter :: day = 86400.0 !< The number of seconds in a day [s]
 integer, parameter :: ni = 2 !< The number of points in the first dimension of the test fields
 integer, parameter :: nj = 3 !< The number of points in the second dimension of the test fields
-real, parameter :: fit_tol = 1.0e-8 !< Tolerance on recovered coefficients of order 1 [A].  The error comes from
-                                    !! round-off in the accumulated sums of ~1500 products of trigonometric
-                                    !! functions whose arguments are up to ~1e3 rad (relative error ~1e-13),
-                                    !! amplified by the condition number (~1e3) of the normal equations.
+integer, parameter :: t_power = 5 !< The power of 2 by which the rescaled tests rescale the units of time
+real, parameter :: fit_tol = 1.0e-12 !< Tolerance on recovered coefficients of order 1 [A].  The signals are exactly
+                                     !! in the span of the basis, so the error is the round-off of the accumulated
+                                     !! sums of up to 2500 products and of the Cholesky solve.  The 2-norm condition
+                                     !! number of F'F is about 2.2 for the four-constituent windows of these tests,
+                                     !! and the largest error measured is 1.1e-14, so this leaves a margin of ~100.
 
 contains
 
@@ -55,14 +74,61 @@ subroutine collect_tests(tests)
     new_unittest("unfitted distant constituent has small effect", test_unfitted_far), &
     new_unittest("unfitted near constituent has larger effect", test_unfitted_near), &
     new_unittest("samples outside the window are ignored", test_window_ignored), &
-    new_unittest("unregistered key is ignored", test_unregistered_key) ]
+    new_unittest("unregistered key is ignored", test_unregistered_key), &
+    new_unittest("two fields are accumulated separately", test_two_fields), &
+    new_unittest("fit with times far from the reference time", test_far_times) ]
 end subroutine collect_tests
+
+!> Collect the tests that accumulate the fits with the internal units of time rescaled by 2**t_power.
+subroutine collect_rescaled_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ &
+    new_unittest("FtF matches direct sums, rescaled time", test_ftf_direct_rs), &
+    new_unittest("fit recovers mean and constituents exactly, rescaled time", test_fit_exact_rs), &
+    new_unittest("fit with phase offsets and nodal factors, rescaled time", test_fit_nodal_rs), &
+    new_unittest("fit is independent of the analysis window, rescaled time", test_window_independent_rs), &
+    new_unittest("time shift rotates the coefficients, rescaled time", test_time_shift_rs), &
+    new_unittest("two fields are accumulated separately, rescaled time", test_two_fields_rs), &
+    new_unittest("fit with times far from the reference time, rescaled time", test_far_times_rs) ]
+end subroutine collect_rescaled_tests
+
+!> Allocate a unit scaling type, with the units of time rescaled by 2**t_power if rescaled is true.  Only the
+!! factors for time are set for the rescaling, as they are the only ones that the accumulation uses.
+subroutine init_US(US, rescaled)
+  type(unit_scale_type), pointer :: US !< A dimensional unit scaling type, which is allocated here
+  logical, intent(in) :: rescaled !< If true, rescale the units of time
+
+  call unit_no_scaling_init(US)
+  if (rescaled) then
+    US%T_to_s = 2.0**t_power ; US%s_to_T = 2.0**(-t_power)
+  endif
+end subroutine init_US
+
+!> The model time at t seconds after the start of the calendar, which is the reference time of the tests
+function time_at(t) result(Time)
+  real, intent(in) :: t !< The time, a whole number of seconds [s]
+  type(time_type) :: Time !< The model time
+  ! Local variables
+  integer :: days ! The whole number of days in t
+
+  days = floor(t / day)
+  Time = set_time(nint(t - (day * days)), days=days)
+end function time_at
+
+!> The frequency of the constituent k [rad s-1], from the frequency in [T-1 ~> s-1] that HA_accum uses
+real function om_s(CS, k)
+  type(harmonic_analysis_CS), intent(in) :: CS !< The control structure with the constituent properties
+  integer, intent(in) :: k !< A constituent index
+
+  om_s = CS%freq(k) * CS%US%s_to_T
+end function om_s
 
 !> Set up a control structure for nc constituents with the given frequencies, phases and nodal factors, with
 !! the analysis window from t=0 to far in the future and the reference time at t=0.
 subroutine setup_cs(CS, om, ph, fn, un, US)
   type(harmonic_analysis_CS), intent(out) :: CS !< The control structure to set up
-  real, intent(in) :: om(:) !< Constituent frequencies [rad s-1]
+  real, intent(in) :: om(:) !< Constituent frequencies [rad s-1], which are stored in [T-1 ~> s-1]
   real, intent(in) :: ph(:) !< Constituent phases at t=0 [rad]
   real, intent(in) :: fn(:) !< Nodal amplitude factors [nondim]
   real, intent(in) :: un(:) !< Nodal phase shifts [rad]
@@ -73,7 +139,7 @@ subroutine setup_cs(CS, om, ph, fn, un, US)
   nc = size(om)
   CS%nc = nc ; CS%length = 0
   CS%HAready = .true.
-  allocate(CS%freq(nc), source=om)
+  allocate(CS%freq(nc)) ; CS%freq(:) = om(:) * US%T_to_s
   allocate(CS%phase0(nc), source=ph)
   allocate(CS%tide_fn(nc), source=fn)
   allocate(CS%tide_un(nc), source=un)
@@ -101,7 +167,7 @@ real function signal(CS, t, m, a, b, xom, xamp)
 
   signal = m
   do k=1,CS%nc
-    arg = (CS%freq(k) * t) + (CS%phase0(k) + CS%tide_un(k))
+    arg = (om_s(CS, k) * t) + (CS%phase0(k) + CS%tide_un(k))
     signal = signal + CS%tide_fn(k) * ((a(k) * cos(arg)) + (b(k) * sin(arg)))
   enddo
   if (present(xom)) signal = signal + (xamp * cos(xom * t))
@@ -142,7 +208,7 @@ subroutine accumulate(CS, G, t0, dtime, nt, m, a, b, x, ref, tshift, xom, xamp, 
       sig = signal(CS, t - delay, m, a, b)
     endif
     data(:,:) = sf * pattern(:,:) * sig
-    call HA_accum("ssh", data, set_time(nint(t)), G, CS)
+    call HA_accum("ssh", data, time_at(t), G, CS)
   enddo
   ha1 => CS%list%this
   allocate(x(ni,nj,(2*CS%nc)+1))
@@ -172,7 +238,7 @@ subroutine check_coeffs(error, x, ref, m, a, b, tol, label)
   integer :: i, j, k
   character(len=40) :: pt
 
-  do j=1,nj ; do i=1,ni
+  do j=1,size(x,2) ; do i=1,size(x,1)
     write(pt,'(a,i0,a,i0)') " point ", i, ",", j
     call check_real(error, x(i,j,1) + ref(i,j), pat(i,j) * m, more=label//pt//" mean", thr=tol)
     do k=1,size(a)
@@ -208,12 +274,11 @@ subroutine test_solver_spd(error)
   do j=1,2 ; do i=1,2
     do k=1,5 ; xt(k) = real(k) * (1.0 + (0.1 * i) - (0.2 * j)) ; enddo
     do k=1,5 ; ha1%FtSSH(i,j,k) = sum(FtF(k,:) * xt(:)) ; enddo
-    ! Solve this point's own system by checking after the solve below
   enddo ; enddo
   call HA_solver(ha1, nc, FtF, x)
   do j=1,2 ; do i=1,2
     do k=1,5 ; xt(k) = real(k) * (1.0 + (0.1 * i) - (0.2 * j)) ; enddo
-    ! The condition number of FtF is of order 1e2, and the round-off of the solve is ~1e-15 of the values (~10).
+    ! The 2-norm condition number of FtF is 23.6, and the measured error is 2.2e-15 for values of up to ~5.
     call check_real_array(error, x(i,j,:), xt, more="SPD solution", thr=1.0e-11)
   enddo ; enddo
   deallocate(ha1%FtSSH) ; deallocate(ha1)
@@ -260,7 +325,8 @@ subroutine test_solver_diagonal(error)
   do k=1,5 ; FtF(k,k) = real(k * k) ; enddo
   call HA_solver(ha1, 2, FtF, x)
   do k=1,5
-    ! sqrt(k^2)^2 differs from k^2 by at most a couple of ulp, so the quotient is accurate to ~1e-15 relative.
+    ! sqrt(k^2) = k exactly for these integers, so the error is the rounding of tmp1 = 1/L(m,m), which the
+    ! solver applies twice, and of the products with it, a few ulp of the quotient.
     call check_real(error, x(1,1,k), (real(k) - 3.0) / real(k * k), more="diagonal system, point 1", thr=1.0e-14)
     call check_real(error, x(2,1,k), (0.1 * k) / real(k * k), more="diagonal system, point 2", thr=1.0e-14)
   enddo
@@ -289,7 +355,9 @@ subroutine test_register(error)
 end subroutine test_register
 
 !> Over a whole number of periods of one constituent the basis functions 1, cos and sin are orthogonal and
-!! the squared norms of cos and sin are N/2.
+!! the squared norms of cos and sin are N/2.  This checks the orthogonality within a single constituent: over the
+!! whole periods of one constituent the products with other constituents do not vanish, which is why the fits of
+!! several constituents need the full normal equations.
 subroutine test_ftf_orthogonal(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(harmonic_analysis_CS) :: CS ! The control structure
@@ -316,8 +384,9 @@ end subroutine test_ftf_orthogonal
 !> The accumulated FtF equals the lower triangle of the sums of products computed independently.  (The upper
 !! triangle is not used by the solver, and the cos-sin product of each constituent is accumulated above the diagonal
 !! as well as below it, so only the lower triangle is checked.)
-subroutine test_ftf_direct(error)
+subroutine run_ftf_direct(error, rescaled)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  logical, intent(in) :: rescaled !< If true, rescale the units of time
   type(harmonic_analysis_CS) :: CS ! The control structure
   type(ocean_grid_type) :: G ! The unused grid
   type(unit_scale_type), pointer :: US => NULL() ! A dimensional unit scaling type
@@ -327,7 +396,7 @@ subroutine test_ftf_direct(error)
   integer :: n, nt, r, c, k
   character(len=40) :: lbl
 
-  call unit_no_scaling_init(US)
+  call init_US(US, rescaled)
   call setup_cs(CS, (/tidal_frequency("M2"), tidal_frequency("K1")/), (/0.3, -1.1/), (/0.95, 1.07/), &
                 (/0.05, -0.2/), US)
   nt = 200
@@ -337,7 +406,7 @@ subroutine test_ftf_direct(error)
     t = (5.0 * hour) + (n * 1.5 * hour)
     F(1) = 1.0
     do k=1,2
-      arg = (CS%freq(k) * t) + (CS%phase0(k) + CS%tide_un(k))
+      arg = (om_s(CS, k) * t) + (CS%phase0(k) + CS%tide_un(k))
       F((2*k)) = CS%tide_fn(k) * cos(arg) ; F((2*k)+1) = CS%tide_fn(k) * sin(arg)
     enddo
     do r=1,5 ; do c=1,r ; expected(r,c) = expected(r,c) + (F(r) * F(c)) ; enddo ; enddo
@@ -348,25 +417,54 @@ subroutine test_ftf_direct(error)
     call check_real(error, CS%list%this%FtF(r,c), expected(r,c), more=trim(lbl), thr=1.0e-11)
   enddo ; enddo
   call unit_scaling_end(US)
+end subroutine run_ftf_direct
+
+!> Run run_ftf_direct without rescaling
+subroutine test_ftf_direct(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_ftf_direct(error, .false.)
 end subroutine test_ftf_direct
 
-!> A signal made of a mean and cosines and sines at the fitted frequencies over many periods is recovered exactly.
-subroutine test_fit_exact(error)
+!> Run run_ftf_direct with the units of time rescaled
+subroutine test_ftf_direct_rs(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_ftf_direct(error, .true.)
+end subroutine test_ftf_direct_rs
+
+!> A signal made of a mean and cosines and sines at the fitted frequencies over many periods is recovered exactly.
+subroutine run_fit_exact(error, rescaled)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  logical, intent(in) :: rescaled !< If true, rescale the units of time
   type(harmonic_analysis_CS) :: CS ! The control structure
   type(ocean_grid_type) :: G ! The unused grid
   type(unit_scale_type), pointer :: US => NULL() ! A dimensional unit scaling type
   real, allocatable :: x(:,:,:), ref(:,:) ! Fitted coefficients and reference [A]
   real :: a(4), b(4) ! The coefficients [A]
 
-  call unit_no_scaling_init(US)
+  call init_US(US, rescaled)
   call four_constituents(CS, US)
   a = (/1.0, -0.4, 0.3, 0.12/) ; b = (/-0.5, 0.7, 0.25, -0.35/)
   ! 60 days sampled hourly
   call accumulate(CS, G, 0.0, hour, 1440, 2.5, a, b, x, ref)
   call check_coeffs(error, x, ref, 2.5, a, b, fit_tol, "M2,S2,K1,O1 + mean")
   call unit_scaling_end(US)
+end subroutine run_fit_exact
+
+!> Run run_fit_exact without rescaling
+subroutine test_fit_exact(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_fit_exact(error, .false.)
 end subroutine test_fit_exact
+
+!> Run run_fit_exact with the units of time rescaled
+subroutine test_fit_exact_rs(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_fit_exact(error, .true.)
+end subroutine test_fit_exact_rs
 
 !> A constant field has a zero fit of all constituents and a mean equal to the constant.
 subroutine test_constant(error)
@@ -387,27 +485,43 @@ subroutine test_constant(error)
 end subroutine test_constant
 
 !> Nonzero equilibrium phases and nodal amplitude and phase factors are part of the basis.
-subroutine test_fit_nodal(error)
+subroutine run_fit_nodal(error, rescaled)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  logical, intent(in) :: rescaled !< If true, rescale the units of time
   type(harmonic_analysis_CS) :: CS ! The control structure
   type(ocean_grid_type) :: G ! The unused grid
   type(unit_scale_type), pointer :: US => NULL() ! A dimensional unit scaling type
   real, allocatable :: x(:,:,:), ref(:,:) ! Fitted coefficients and reference [A]
   real :: a(3), b(3) ! The coefficients [A]
 
-  call unit_no_scaling_init(US)
+  call init_US(US, rescaled)
   call setup_cs(CS, (/tidal_frequency("M2"), tidal_frequency("K1"), tidal_frequency("O1")/), &
                 (/2.0, -0.7, 4.1/), (/0.963, 1.12, 1.05/), (/-0.036, 0.15, 0.19/), US)
   a = (/1.2, 0.3, -0.6/) ; b = (/0.4, -0.8, 0.5/)
   call accumulate(CS, G, 0.0, hour, 1440, -1.0, a, b, x, ref)
   call check_coeffs(error, x, ref, -1.0, a, b, fit_tol, "phases and nodal factors")
   call unit_scaling_end(US)
+end subroutine run_fit_nodal
+
+!> Run run_fit_nodal without rescaling
+subroutine test_fit_nodal(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_fit_nodal(error, .false.)
 end subroutine test_fit_nodal
+
+!> Run run_fit_nodal with the units of time rescaled
+subroutine test_fit_nodal_rs(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_fit_nodal(error, .true.)
+end subroutine test_fit_nodal_rs
 
 !> The recovered coefficients do not depend on when the analysis window starts, how long it is, or the sampling
 !! interval, provided that the signal is in the span of the basis.
-subroutine test_window_independent(error)
+subroutine run_window_independent(error, rescaled)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  logical, intent(in) :: rescaled !< If true, rescale the units of time
   type(harmonic_analysis_CS) :: CS ! The control structure
   type(ocean_grid_type) :: G ! The unused grid
   type(unit_scale_type), pointer :: US => NULL() ! A dimensional unit scaling type
@@ -417,7 +531,7 @@ subroutine test_window_independent(error)
   integer :: nts(3), w
   character(len=40) :: lbl
 
-  call unit_no_scaling_init(US)
+  call init_US(US, rescaled)
   a = (/1.0, -0.4, 0.3, 0.12/) ; b = (/-0.5, 0.7, 0.25, -0.35/)
   t0 = (/0.0, 123.0 * day, 777.0 * day + 1800.0/) ; dts = (/hour, 2.0 * hour, 1800.0/)
   nts = (/1000, 700, 2500/)
@@ -425,15 +539,31 @@ subroutine test_window_independent(error)
     call four_constituents(CS, US)
     call accumulate(CS, G, t0(w), dts(w), nts(w), 0.75, a, b, x, ref)
     write(lbl,'(a,i0)') "window ", w
-    ! Sample times reach 1e8 s (arguments ~1e4 rad, absolute error ~1e-12), so loosen the tolerance by 10.
-    call check_coeffs(error, x, ref, 0.75, a, b, 10.0 * fit_tol, trim(lbl))
+    ! The sample times reach 7.2e7 s, but the basis functions of the test and of HA_accum have the same arguments,
+    ! so the error is still only the round-off of the sums and the solve.
+    call check_coeffs(error, x, ref, 0.75, a, b, fit_tol, trim(lbl))
   enddo
   call unit_scaling_end(US)
+end subroutine run_window_independent
+
+!> Run run_window_independent without rescaling
+subroutine test_window_independent(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_window_independent(error, .false.)
 end subroutine test_window_independent
 
-!> A signal delayed by tau has the same amplitude and the coefficients of each constituent are rotated by w*tau.
-subroutine test_time_shift(error)
+!> Run run_window_independent with the units of time rescaled
+subroutine test_window_independent_rs(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_window_independent(error, .true.)
+end subroutine test_window_independent_rs
+
+!> A signal delayed by tau has the same amplitude and the coefficients of each constituent are rotated by w*tau.
+subroutine run_time_shift(error, rescaled)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  logical, intent(in) :: rescaled !< If true, rescale the units of time
   type(harmonic_analysis_CS) :: CS ! The control structure
   type(ocean_grid_type) :: G ! The unused grid
   type(unit_scale_type), pointer :: US => NULL() ! A dimensional unit scaling type
@@ -442,12 +572,12 @@ subroutine test_time_shift(error)
   real :: tau, delta ! The delay [s] and the phase rotation [rad]
   integer :: k
 
-  call unit_no_scaling_init(US)
+  call init_US(US, rescaled)
   a = (/1.0, -0.4, 0.3, 0.12/) ; b = (/-0.5, 0.7, 0.25, -0.35/)
   tau = 3.7 * hour
   call four_constituents(CS, US)
   do k=1,4
-    delta = CS%freq(k) * tau
+    delta = om_s(CS, k) * tau
     a2(k) = (a(k) * cos(delta)) - (b(k) * sin(delta))
     b2(k) = (a(k) * sin(delta)) + (b(k) * cos(delta))
   enddo
@@ -458,7 +588,21 @@ subroutine test_time_shift(error)
                     more="amplitude is unchanged by a delay", thr=fit_tol)
   enddo
   call unit_scaling_end(US)
+end subroutine run_time_shift
+
+!> Run run_time_shift without rescaling
+subroutine test_time_shift(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_time_shift(error, .false.)
 end subroutine test_time_shift
+
+!> Run run_time_shift with the units of time rescaled
+subroutine test_time_shift_rs(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_time_shift(error, .true.)
+end subroutine test_time_shift_rs
 
 !> Fitting a linear combination of two signals gives the same combination of the fits.
 subroutine test_linearity(error)
@@ -591,5 +735,101 @@ subroutine test_unregistered_key(error)
   call check_real(error, CS%list%this%FtF(1,1), 1.0, more="only the registered field is accumulated", thr=0.0)
   call unit_scaling_end(US)
 end subroutine test_unregistered_key
+
+!> Two fields that are registered in the same control structure are found by their keys and accumulated in their
+!! own arrays, with their own sizes and numbers of samples, and the fits of both recover their own coefficients.
+subroutine run_two_fields(error, rescaled)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  logical, intent(in) :: rescaled !< If true, rescale the units of time
+  type(harmonic_analysis_CS) :: CS ! The control structure
+  type(ocean_grid_type) :: G ! The unused grid
+  type(unit_scale_type), pointer :: US => NULL() ! A dimensional unit scaling type
+  type(HA_type), pointer :: hs, hu ! The accumulators of the two fields
+  real :: ssh(ni,nj), ubt(ni+1,nj) ! The two fields, which have different sizes [A]
+  real, allocatable :: xs(:,:,:), xu(:,:,:) ! The fitted coefficients of the two fields [A]
+  real :: as(4), bs(4), au(4), bu(4) ! The coefficients of the two signals [A]
+  real :: t, sig_s, sig_u ! A time [s] and the values of the two signals [A]
+  integer :: i, j, n, nt, nskip
+
+  call init_US(US, rescaled)
+  as = (/1.0, -0.4, 0.3, 0.12/) ; bs = (/-0.5, 0.7, 0.25, -0.35/)
+  au = (/-0.3, 0.8, 0.05, 0.4/) ; bu = (/0.6, 0.1, -0.7, 0.2/)
+  call four_constituents(CS, US)
+  call HA_register("ubt", "u", CS)
+  ! The second field starts later, so that the numbers of samples of the two fields differ.
+  nt = 1440 ; nskip = 240
+  do n=0,nt-1
+    t = n * hour
+    sig_s = signal(CS, t, 2.5, as, bs) ; sig_u = signal(CS, t, -0.8, au, bu)
+    do j=1,nj ; do i=1,ni ; ssh(i,j) = pat(i,j) * sig_s ; enddo ; enddo
+    do j=1,nj ; do i=1,ni+1 ; ubt(i,j) = pat(i,j) * sig_u ; enddo ; enddo
+    call HA_accum("ssh", ssh, time_at(t), G, CS)
+    if (n >= nskip) call HA_accum("ubt", ubt, time_at(t), G, CS)
+  enddo
+  hu => CS%list%this ; hs => CS%list%next%this
+  call check(error, trim(hu%key) == "ubt" .and. trim(hs%key) == "ssh", .true., more="the keys of the two fields")
+  call check_real(error, hs%FtF(1,1), real(nt), more="the number of samples of the first field", thr=0.0)
+  call check_real(error, hu%FtF(1,1), real(nt - nskip), more="the number of samples of the second field", thr=0.0)
+  call check(error, hu%ie, ni+1, more="the size of the second field")
+  call check(error, hs%ie, ni, more="the size of the first field")
+  allocate(xs(ni,nj,9), xu(ni+1,nj,9))
+  call HA_solver(hs, CS%nc, hs%FtF, xs)
+  call HA_solver(hu, CS%nc, hu%FtF, xu)
+  call check_coeffs(error, xs, hs%ref, 2.5, as, bs, fit_tol, "first field")
+  call check_coeffs(error, xu, hu%ref, -0.8, au, bu, fit_tol, "second field")
+  call unit_scaling_end(US)
+end subroutine run_two_fields
+
+!> Run run_two_fields without rescaling
+subroutine test_two_fields(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_two_fields(error, .false.)
+end subroutine test_two_fields
+
+!> Run run_two_fields with the units of time rescaled
+subroutine test_two_fields_rs(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_two_fields(error, .true.)
+end subroutine test_two_fields_rs
+
+!> With the default reference date of HA_init, the first day of year 1, a run in about the year 2000 has times of
+!! about 6.3e10 s since the reference time, and arguments of the basis functions of about 1e7 rad.  The fit is
+!! still exact, as the signal is built from the same basis.
+subroutine run_far_times(error, rescaled)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  logical, intent(in) :: rescaled !< If true, rescale the units of time
+  type(harmonic_analysis_CS) :: CS ! The control structure
+  type(ocean_grid_type) :: G ! The unused grid
+  type(unit_scale_type), pointer :: US => NULL() ! A dimensional unit scaling type
+  real, allocatable :: x(:,:,:), ref(:,:) ! Fitted coefficients and reference [A]
+  real :: a(4), b(4) ! The coefficients [A]
+  real :: t0 ! The time of the first sample [s]
+
+  call init_US(US, rescaled)
+  call four_constituents(CS, US)
+  a = (/1.0, -0.4, 0.3, 0.12/) ; b = (/-0.5, 0.7, 0.25, -0.35/)
+  t0 = (730000.0 * day) + (5.0 * hour)
+  CS%time_start = time_at(t0)
+  CS%time_end = time_at(t0 + (100.0 * day))
+  call accumulate(CS, G, t0, hour, 1440, 0.4, a, b, x, ref)
+  call check_coeffs(error, x, ref, 0.4, a, b, fit_tol, "times of 6.3e10 s")
+  call unit_scaling_end(US)
+end subroutine run_far_times
+
+!> Run run_far_times without rescaling
+subroutine test_far_times(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_far_times(error, .false.)
+end subroutine test_far_times
+
+!> Run run_far_times with the units of time rescaled
+subroutine test_far_times_rs(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_far_times(error, .true.)
+end subroutine test_far_times_rs
 
 end module MOM_harmonic_analysis_tests
