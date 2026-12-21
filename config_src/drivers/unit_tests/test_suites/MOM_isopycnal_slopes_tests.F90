@@ -17,9 +17,18 @@
 !! tilt of the layer interface, sx, exactly.  The stratification is N2 = (g / rho0) drho/dz.  Inputs are set in MKS
 !! units and results are compared in MKS units, so that a run with dimensional rescaling tests dimensional
 !! consistency.
+!!
+!! With layers of equal thickness and a linear equation of state, the weights of the discretization and the points at
+!! which the equation of state is evaluated make no difference, so two tests use layers whose thicknesses differ
+!! between layers and between neighboring columns, one with the linear and one with a nonlinear equation of state,
+!! and compare every face with the documented discretization, written in its normalized form (see expected_face).
+!!
+!! The stratification at a southern open boundary face is taken from the column outside the domain
+!! (#262).  collect_obc_south_tests has the test that detects this, which fails until it is fixed, and
+!! is run by its own driver.
 module MOM_isopycnal_slopes_tests
 
-use MOM_EOS, only : EOS_type, EOS_init
+use MOM_EOS, only : EOS_type, EOS_init, calculate_density_derivs, calculate_density_second_derivs
 use MOM_isopycnal_slopes, only : calc_isoneutral_slopes, vert_fill_TS
 use MOM_open_boundary, only : ocean_OBC_type, OBC_segment_type
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
@@ -31,7 +40,7 @@ use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
 
-public :: collect_tests
+public :: collect_tests, collect_obc_south_tests
 
 real, parameter :: dz_m = 200.0      !< The thickness of each layer [m]
 real, parameter :: rho_top = 1025.0  !< The density of the top layer, before any horizontal variations [kg m-3]
@@ -39,6 +48,12 @@ real, parameter :: drho_k(4) = [1.0, 0.5, 2.0, 1.5] !< The density steps below t
 character(len=60), parameter :: eos_lines(4) = [ character(len=60) :: 'EQN_OF_STATE = "LINEAR"', &
     'RHO_T0_S0 = 1000.', 'DRHO_DT = -0.2', 'DRHO_DS = 0.8' ] !< The parameters of the linear equation of
                        !! state, in which the density of a layer is 1000 - 0.2 T + 0.8 S [kg m-3]
+character(len=60), parameter :: wright_lines(1) = [ character(len=60) :: 'EQN_OF_STATE = "WRIGHT"' ] !< The
+                       !! parameters of a nonlinear equation of state
+real, parameter :: dstep_obc = 0.4   !< The change per grid cell in the zonal direction of the density of the lower
+                                     !! layers in the open boundary tests [kg m-3]
+real, parameter :: dstep_y_obc = 0.3 !< The change per grid cell in the meridional direction of the density of the
+                                     !! lower layers in the open boundary tests [kg m-3]
 
 !> The model state that a test uses
 type :: iso_state
@@ -86,9 +101,21 @@ subroutine collect_tests(tests)
     new_unittest("surface pressure does not change a linear equation of state", test_surface_pressure), &
     new_unittest("open boundary faces have no slope and use the interior stratification", test_obc), &
     new_unittest("stratification of a non-Boussinesq fluid uses the specific volume", test_non_boussinesq), &
+    new_unittest("unequal layer thicknesses weight the gradients by harmonic means", test_unequal_thickness), &
+    new_unittest("a nonlinear equation of state at the face averages, with the Stanley term", test_nonlinear_eos), &
+    new_unittest("faces on land have no stratification", test_land), &
     new_unittest("vert_fill_TS with no diffusivity copies its input", test_fill_copy), &
     new_unittest("vert_fill_TS fills massless layers from their neighbors", test_fill_massless) ]
 end subroutine collect_tests
+
+!> Collect the test of the stratification at a southern open boundary face, which fails because of
+!! #262.
+subroutine collect_obc_south_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("the stratification at a southern open boundary face (#262)", &
+                         test_obc_south) ]
+end subroutine collect_obc_south_tests
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Helpers
@@ -96,7 +123,7 @@ end subroutine collect_tests
 
 !> Allocate the state, set up its equation of state and fill it with layers that are dz_m thick whose density is
 !! rho_top plus the steps dr plus gx * (i - isc) + gy * (j - jsc), and whose interfaces are tilted by sx and sy.
-subroutine set_state(fx, st, gx, gy, sx, sy, dr, use_EOS, dstep)
+subroutine set_state(fx, st, gx, gy, sx, sy, dr, use_EOS, dstep, dstep_y)
   type(test_fixture_type), intent(inout) :: fx  !< The model setup
   type(iso_state), target, intent(inout) :: st  !< The state, which is allocated here
   real,                    intent(in)    :: gx  !< The zonal density change per grid cell [kg m-3]
@@ -108,6 +135,8 @@ subroutine set_state(fx, st, gx, gy, sx, sy, dr, use_EOS, dstep)
                                                     !! equation of state, by default true
   real,          optional, intent(in)    :: dstep   !< The change per grid cell in the zonal direction of the density
                                                     !! of all layers below the second [kg m-3]
+  real,          optional, intent(in)    :: dstep_y !< The change per grid cell in the meridional direction of the
+                                                    !! density of all layers below the second [kg m-3]
   ! Local variables
   real :: drl(4) ! The density steps between layers [kg m-3]
   real :: rho_k  ! The density of a layer [kg m-3]
@@ -129,6 +158,7 @@ subroutine set_state(fx, st, gx, gy, sx, sy, dr, use_EOS, dstep)
   do k=1,nz ; do j=jsd,jed ; do i=isd,ied
     rho_k = rho_top + sum(drl(1:k-1)) + gx*real(i-fx%G%isc) + gy*real(j-fx%G%jsc)
     if (present(dstep) .and. (k > 2)) rho_k = rho_k + dstep*real(i-fx%G%isc)
+    if (present(dstep_y) .and. (k > 2)) rho_k = rho_k + dstep_y*real(j-fx%G%jsc)
     ! The linear equation of state is rho = 1000 - 0.2 T + 0.8 S, with S = 35 ppt, so T = (1028 - rho) / 0.2.
     st%T(i,j,k) = ((1028.0 - rho_k) / 0.2) * fx%US%degC_to_C
   enddo ; enddo ; enddo
@@ -218,12 +248,8 @@ subroutine check_output(error, fx, o, drdx, drdy, drho, tilt_x, tilt_y, eos, lab
   logical,                       intent(in)    :: eos       !< True if an equation of state is used
   character(len=*),              intent(in)    :: label     !< A description of the case
   logical,             optional, intent(in)    :: skip_drdx !< If true, do not check the horizontal density gradients,
-                                                            !! which the calculation does not set correctly without an
-                                                            !! equation of state: a production bug in
-                                                            !! calc_isoneutral_slopes (lines 457 and 645 of
-                                                            !! src/core/MOM_isopycnal_slopes.F90) stores drdx
-                                                            !! and drdy, which are not calculated in that case, in
-                                                            !! drdx_u and drdy_v
+                                                            !! which calc_isoneutral_slopes does not set without an
+                                                            !! equation of state (#86)
   ! Local variables
   real :: drdz ! The vertical density gradient [kg m-4]
   logical :: do_drdx ! True if the horizontal density gradients are checked
@@ -440,7 +466,8 @@ end subroutine test_stanley
 
 !> Computing on a halo of one point gives the same values in the computational domain, and a vertical smoothing of
 !! the temperature and salinity, which does not change profiles that are uniform in the horizontal and nearly linear
-!! in the vertical, changes the slopes by very little.
+!! in the vertical, changes the slopes by very little.  The profiles of all columns differ by a constant, so the
+!! smoothed slopes are the same everywhere, including at the faces in the halo, which use smoothed halo columns.
 subroutine test_halo(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -467,6 +494,14 @@ subroutine test_halo(error)
   enddo
   call check(error, o_smooth%slope_x(fx%G%isc,fx%G%jsc,3) /= o%slope_x(fx%G%isc,fx%G%jsc,3), &
              more="smoothing changes the slope")
+  do K=2,fx%GV%ke
+    call check_real(error, o_smooth%slope_x(fx%G%isc-2,fx%G%jsc,K) * fx%US%Z_to_m * fx%US%m_to_L, &
+                    o_smooth%slope_x(fx%G%isc,fx%G%jsc,K) * fx%US%Z_to_m * fx%US%m_to_L, thr=1.0e-12, rel=.true., &
+                    more="the smoothed slope at a face in the halo")
+    call check_real(error, o_smooth%slope_y(fx%G%isc,fx%G%jsc-2,K) * fx%US%Z_to_m * fx%US%m_to_L, &
+                    o_smooth%slope_y(fx%G%isc,fx%G%jsc,K) * fx%US%Z_to_m * fx%US%m_to_L, thr=1.0e-12, rel=.true., &
+                    more="the smoothed meridional slope at a face in the halo")
+  enddo
   call test_fixture_end(fx)
 end subroutine test_halo
 
@@ -529,22 +564,24 @@ end subroutine free_test_obc
 
 !> At an open boundary face the slope is zero, if the segment is open, and, if the interior stratification is to be
 !! used, the vertical density gradient is that of the one layer column inside the domain instead of the mean of the
-!! two sides.  With a density that changes by dstep per cell in the zonal direction below the second layer, the
-!! density step across interface 3 at the face between columns i and i+1 is drho + dstep (i - isc) at the column
-!! i and drho + dstep (i + 1 - isc) at column i+1, and the mean of the two is the value at the face of a point
-!! that is not on a boundary.
+!! two sides.  With a density that changes by dstep per cell in the zonal direction and dstep_y per cell in the
+!! meridional direction below the second layer, the density step across interface 3 of column (i,j) is
+!! drho + dstep (i - isc) + dstep_y (j - jsc), and the mean of the values in the two columns is the value at a face
+!! that is not on a boundary.  The southern face, where the stratification of the column outside the domain is used
+!! (#262), is only checked to differ from the mean of the two sides here; test_obc_south checks it.
 subroutine test_obc(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(iso_state), target :: st
   type(iso_output) :: o, o_obc, o_n2
   type(ocean_OBC_type), pointer :: OBC => NULL() ! The open boundary conditions
-  real, parameter :: dstep = 0.4 ! The change in the density of the lower layers per grid cell [kg m-3]
   real :: gr, to_N2 ! The ratio of gravity to the reference density [m4 s-2 kg-1] and a conversion [nondim]
+  real :: ds, dsy   ! The changes in the density step per grid cell in x and y [kg m-3]
   integer :: isc, jsc
 
   call test_fixture_init(fx, "iso_obc", eos_lines)
-  call set_state(fx, st, 0.5, -0.25, 0.0, 0.0, dstep=dstep)
+  ds = dstep_obc ; dsy = dstep_y_obc
+  call set_state(fx, st, 0.5, -0.25, 0.0, 0.0, dstep=ds, dstep_y=dsy)
   isc = fx%G%isc ; jsc = fx%G%jsc
   gr = g_over_rho0(fx)
   to_N2 = (fx%US%L_to_m * fx%US%m_to_Z * fx%US%s_to_T)**2
@@ -562,19 +599,47 @@ subroutine test_obc(error)
                   more="the slope is unchanged away from the boundaries")
   call check_real(error, o_obc%N2_u(isc+1,jsc+1,3), o%N2_u(isc+1,jsc+1,3), thr=0.0, &
                   more="the stratification is unchanged if the interior stratification is not requested")
-  call check_real(error, o_n2%N2_u(isc+1,jsc+1,3) * to_N2, gr * (drho_k(2) + dstep) / dz_m, thr=1.0e-12, &
+  call check_real(error, o_n2%N2_u(isc+1,jsc+1,3) * to_N2, gr * (drho_k(2) + ds + dsy) / dz_m, thr=1.0e-12, &
                   rel=.true., more="the stratification at an eastern face is that of the column to its west")
-  call check_real(error, o_n2%N2_u(isc+2,jsc,3) * to_N2, gr * (drho_k(2) + 3.0*dstep) / dz_m, thr=1.0e-12, &
+  call check_real(error, o_n2%N2_u(isc+2,jsc,3) * to_N2, gr * (drho_k(2) + 3.0*ds) / dz_m, thr=1.0e-12, &
                   rel=.true., more="the stratification at a western face is that of the column to its east")
-  call check_real(error, o_n2%N2_u(isc,jsc+1,3) * to_N2, gr * (drho_k(2) + 0.5*dstep) / dz_m, thr=1.0e-12, &
-                  rel=.true., more="the stratification away from a boundary is the mean of the two sides")
-  call check_real(error, o_n2%N2_v(isc+1,jsc,3) * to_N2, gr * (drho_k(2) + dstep) / dz_m, thr=1.0e-12, &
-                  rel=.true., more="the stratification at a northern face")
-  call check_real(error, o_n2%N2_v(isc+2,jsc+1,3) * to_N2, gr * (drho_k(2) + 2.0*dstep) / dz_m, thr=1.0e-12, &
-                  rel=.true., more="the stratification at a southern face")
+  call check_real(error, o_n2%N2_u(isc,jsc+1,3) * to_N2, gr * (drho_k(2) + 0.5*ds + dsy) / dz_m, thr=1.0e-12, &
+                  rel=.true., more="the stratification at a u-face away from a boundary is the mean of the two sides")
+  call check_real(error, o_n2%N2_v(isc,jsc+1,3) * to_N2, gr * (drho_k(2) + 1.5*dsy) / dz_m, thr=1.0e-12, &
+                  rel=.true., more="the stratification at a v-face away from a boundary is the mean of the two sides")
+  call check_real(error, o_n2%N2_v(isc+1,jsc,3) * to_N2, gr * (drho_k(2) + ds) / dz_m, thr=1.0e-12, &
+                  rel=.true., more="the stratification at a northern face is that of the column to its south")
+  call check(error, abs(o_n2%N2_v(isc+2,jsc+1,3) - o%N2_v(isc+2,jsc+1,3)) > 1.0e-3*abs(o%N2_v(isc+2,jsc+1,3)), &
+             more="the stratification at a southern face is not the mean of the two sides")
   call free_test_obc(OBC)
   call test_fixture_end(fx)
 end subroutine test_obc
+
+!> The stratification at a southern open boundary face with the interior stratification is that of the column to its
+!! north, inside the domain, which has the density step drho + 2 dstep + 2 dstep_y across interface 3 at the face
+!! (isc+2, jsc+1) of make_test_obc.  This fails because calc_isoneutral_slopes uses the column to the south, outside
+!! the domain (#262).
+subroutine test_obc_south(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(iso_state), target :: st
+  type(iso_output) :: o_n2
+  type(ocean_OBC_type), pointer :: OBC => NULL() ! The open boundary conditions
+  real :: to_N2 ! A conversion to MKS units [nondim]
+  integer :: isc, jsc
+
+  call test_fixture_init(fx, "iso_obc_south", eos_lines)
+  call set_state(fx, st, 0.5, -0.25, 0.0, 0.0, dstep=dstep_obc, dstep_y=dstep_y_obc)
+  isc = fx%G%isc ; jsc = fx%G%jsc
+  to_N2 = (fx%US%L_to_m * fx%US%m_to_Z * fx%US%s_to_T)**2
+  call make_test_obc(fx, OBC)
+  call run_slopes(fx, st, o_n2, OBC=OBC, OBC_N2=.true.)
+  call check_real(error, o_n2%N2_v(isc+2,jsc+1,3) * to_N2, &
+                  g_over_rho0(fx) * (drho_k(2) + 2.0*dstep_obc + 2.0*dstep_y_obc) / dz_m, thr=1.0e-12, rel=.true., &
+                  more="the stratification at a southern face is that of the column to its north [s-2]")
+  call free_test_obc(OBC)
+  call test_fixture_end(fx)
+end subroutine test_obc_south
 
 !> In a fluid that is not Boussinesq, the buoyancy frequency uses the specific volume of the layers instead of the
 !! reference density, N2 = g (SpV_k + SpV_{k-1}) / 2 * drho/dz, and the slopes of the flat layers are as before.
@@ -634,11 +699,13 @@ subroutine test_non_boussinesq(error)
                     gradx(K1) / sqrt(gradx(K1)**2 + drdz**2), thr=1.0e-12, more="the slope does not depend on it")
   enddo
   ! At open boundary faces with the interior stratification the specific volume is that of the column inside the domain,
-  ! averaged between the layers above and below the interface.  Here the specific volume of each column differs.
+  ! averaged between the layers above and below the interface.  Here the specific volume of each column differs, in
+  ! both directions.  The density varies only in the zonal direction, so that the stratification at the southern face
+  ! does not depend on which column it is taken from (#262).
   call set_state(fx, st, 0.0, 0.0, 0.0, 0.0, dstep=dstep)
-  do k=1,fx%GV%ke ; do i=fx%G%isd,fx%G%ied
-    st%tv%SpV_avg(i,:,k) = fx%US%R_to_kg_m3 * (1.0 + 0.01*(i-fx%G%isc) + 0.003*k) / 1030.0
-  enddo ; enddo
+  do k=1,fx%GV%ke ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    st%tv%SpV_avg(i,j,k) = fx%US%R_to_kg_m3 * (1.0 + 0.01*(i-fx%G%isc) + 0.002*(j-fx%G%jsc) + 0.003*k) / 1030.0
+  enddo ; enddo ; enddo
   call make_test_obc(fx, OBC)
   call run_slopes(fx, st, o, OBC=OBC, OBC_N2=.true.)
   isc = fx%G%isc ; jsc = fx%G%jsc
@@ -646,7 +713,7 @@ subroutine test_non_boussinesq(error)
   do K1=2,fx%GV%ke
     ! Only the second interface has a horizontal change, of dstep per cell, in the density step
     drdz = (drho_k(K1-1) + merge(dstep*1.0, 0.0, K1 == 3)) / dz_m
-    spv = 0.5 * (2.0 + 0.02*1.0 + 0.003*(K1 + K1-1)) / 1030.0
+    spv = 0.5 * (2.0 + 0.02*1.0 + 0.004*1.0 + 0.003*(K1 + K1-1)) / 1030.0
     call check_real(error, o%N2_u(isc+1,jsc+1,K1) * to_N2, g_mks(fx) * spv * drdz, thr=1.0e-12, rel=.true., &
                     more="N2 at an eastern face uses the specific volume of the column to its west")
     drdz = (drho_k(K1-1) + merge(dstep*3.0, 0.0, K1 == 3)) / dz_m
@@ -658,9 +725,18 @@ subroutine test_non_boussinesq(error)
     call check_real(error, o%N2_v(isc+1,jsc,K1) * to_N2, g_mks(fx) * spv * drdz, thr=1.0e-12, rel=.true., &
                     more="N2 at a northern face uses the specific volume of the column to its south")
     drdz = (drho_k(K1-1) + merge(dstep*2.0, 0.0, K1 == 3)) / dz_m
-    spv = 0.5 * (2.0 + 0.04*1.0 + 0.003*(K1 + K1-1)) / 1030.0
+    spv = 0.5 * (2.0 + 0.04*1.0 + 0.004*2.0 + 0.003*(K1 + K1-1)) / 1030.0
     call check_real(error, o%N2_v(isc+2,jsc+1,K1) * to_N2, g_mks(fx) * spv * drdz, thr=1.0e-12, rel=.true., &
                     more="N2 at a southern face uses the specific volume of the column to its north")
+    ! Away from the boundaries the specific volume is the mean of the four values around the face.
+    drdz = (drho_k(K1-1) + merge(dstep*0.5, 0.0, K1 == 3)) / dz_m
+    spv = 0.5 * (2.0 + 0.01 + 0.004 + 0.003*(K1 + K1-1)) / 1030.0
+    call check_real(error, o%N2_u(isc,jsc+1,K1) * to_N2, g_mks(fx) * spv * drdz, thr=1.0e-12, rel=.true., &
+                    more="N2 at an interior u-face uses the mean specific volume of the columns on both sides")
+    drdz = (drho_k(K1-1) + merge(dstep*1.0, 0.0, K1 == 3)) / dz_m
+    spv = 0.5 * (2.0 + 0.02 + 0.006 + 0.003*(K1 + K1-1)) / 1030.0
+    call check_real(error, o%N2_v(isc+1,jsc+1,K1) * to_N2, g_mks(fx) * spv * drdz, thr=1.0e-12, rel=.true., &
+                    more="N2 at an interior v-face uses the mean specific volume of the columns on both sides")
   enddo
   call free_test_obc(OBC)
   call restore_shared_grid(fx, gcopy)
@@ -668,18 +744,237 @@ subroutine test_non_boussinesq(error)
   call test_fixture_end(fx)
 end subroutine test_non_boussinesq
 
+!> Give the layers of the state thicknesses that differ between layers, hk(k) = 150, 250, 100, 300 and 200 m, and
+!! between neighboring columns, by the factor 1 + 0.25 mod(i + j + k, 2), and set the interfaces from them with a flat
+!! surface at z = 0.  The factor alternates with k as well, so that the thicknesses of neighboring columns are not
+!! proportional to each other, which would make the weights of the two columns equal.
+subroutine set_unequal_thickness(fx, st)
+  type(test_fixture_type), intent(in)    :: fx !< The model setup
+  type(iso_state),         intent(inout) :: st !< The state, which has been allocated by set_state
+  ! Local variables
+  real, parameter :: hk(5) = [150.0, 250.0, 100.0, 300.0, 200.0] ! The layer thicknesses [m]
+  integer :: i, j, k
+
+  do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    st%e(i,j,1) = 0.0
+    do k=1,fx%GV%ke
+      st%h(i,j,k) = (hk(k) * (1.0 + 0.25*real(modulo(i+j+k, 2)))) * fx%GV%m_to_H
+      st%e(i,j,k+1) = st%e(i,j,k) - st%h(i,j,k) * fx%GV%H_to_Z
+    enddo
+  enddo ; enddo
+end subroutine set_unequal_thickness
+
+!> The expected slope, stratification and thickness at interface K of the face between the columns L = (iL,jL) and
+!! R = (iR,jR), in MKS units, from the documented discretization of calc_isoneutral_slopes for a Boussinesq fluid:
+!! the derivatives of density with temperature and salinity are evaluated at the mean temperature and salinity of the
+!! four points around the face and at the mean of the interface pressures of the two columns (with the Stanley
+!! correction from the second derivative at the interface of each column, if requested).  The gradient along the
+!! layers is the mean of those in the layers above and below, weighted by the harmonic mean of their thicknesses
+!! across the face, and the vertical gradient is the mean of those in the two columns, weighted by the harmonic mean
+!! of the thicknesses of the two layers in each column.  This is written in the normalized form, not the rearranged
+!! form of the code.
+subroutine expected_face(fx, st, p_surf, iL, jL, iR, jR, K, Idx, stanley, slope, N2, dz)
+  type(test_fixture_type), intent(in)  :: fx  !< The model setup
+  type(iso_state),         intent(in)  :: st  !< The state
+  real,                    intent(in)  :: p_surf !< The surface pressure [R L2 T-2 ~> Pa]
+  integer,                 intent(in)  :: iL  !< The i-index of the first column
+  integer,                 intent(in)  :: jL  !< The j-index of the first column
+  integer,                 intent(in)  :: iR  !< The i-index of the second column
+  integer,                 intent(in)  :: jR  !< The j-index of the second column
+  integer,                 intent(in)  :: K   !< The interface
+  real,                    intent(in)  :: Idx !< The inverse of the distance between the columns [L-1 ~> m-1]
+  logical,                 intent(in)  :: stanley !< If true, add the Stanley correction
+  real,                    intent(out) :: slope !< The expected slope [nondim]
+  real,                    intent(out) :: N2    !< The expected buoyancy frequency squared [s-2]
+  real,                    intent(out) :: dz    !< The expected thickness at the face [m]
+  ! Local variables
+  real :: pL, pR       ! The pressures at interface K of the two columns [R L2 T-2 ~> Pa]
+  real :: T_f, S_f     ! The temperature [C ~> degC] and salinity [S ~> ppt] at the face
+  real :: dR_dT, dR_dS ! The derivatives of density with temperature [R C-1 ~> kg m-3 degC-1] and
+                       ! salinity [R S-1 ~> kg m-3 ppt-1]
+  real :: d2L, d2R     ! The second derivatives of density with temperature in the columns [R C-2 ~> kg m-3 degC-2]
+  real :: x1, x2, x4   ! Unused second derivatives [R S-2 ~> kg m-3 ppt-2], [R S-1 C-1 ~> kg m-3 ppt-1 degC-1] and
+                       ! [T2 S-1 L-2 ~> kg m-3 ppt-1 Pa-1]
+  real :: x5           ! An unused second derivative [T2 C-1 L-2 ~> kg m-3 degC-1 Pa-1]
+  real :: drdiA, drdiB ! The density differences along the layers above and below [R ~> kg m-3]
+  real :: drdkL, drdkR ! The density differences across the interface in the two columns [R ~> kg m-3]
+  real :: HA, HB       ! Harmonic means across the face of the thicknesses of the layers [H ~> m or kg m-2]
+  real :: HL, HR       ! Harmonic means of the thicknesses of the two layers in each column [H ~> m or kg m-2]
+  real :: dzL, dzR     ! The distances between the layer centers in each column [Z ~> m]
+  real :: drdz         ! The vertical density gradient [R Z-1 ~> kg m-4]
+  real :: drdx         ! The horizontal density gradient at constant height [R L-1 ~> kg m-4]
+  integer :: kk
+
+  pL = p_surf ; pR = p_surf
+  do kk=1,K-1
+    pL = pL + fx%GV%g_Earth * fx%GV%H_to_RZ * st%h(iL,jL,kk)
+    pR = pR + fx%GV%g_Earth * fx%GV%H_to_RZ * st%h(iR,jR,kk)
+  enddo
+  T_f = 0.25*((st%T(iL,jL,K) + st%T(iR,jR,K)) + (st%T(iL,jL,K-1) + st%T(iR,jR,K-1)))
+  S_f = 0.25*((st%S(iL,jL,K) + st%S(iR,jR,K)) + (st%S(iL,jL,K-1) + st%S(iR,jR,K-1)))
+  call calculate_density_derivs(T_f, S_f, 0.5*(pL + pR), dR_dT, dR_dS, st%EOS)
+  drdiA = dR_dT * (st%T(iR,jR,K-1) - st%T(iL,jL,K-1)) + dR_dS * (st%S(iR,jR,K-1) - st%S(iL,jL,K-1))
+  drdiB = dR_dT * (st%T(iR,jR,K) - st%T(iL,jL,K)) + dR_dS * (st%S(iR,jR,K) - st%S(iL,jL,K))
+  drdkL = dR_dT * (st%T(iL,jL,K) - st%T(iL,jL,K-1)) + dR_dS * (st%S(iL,jL,K) - st%S(iL,jL,K-1))
+  drdkR = dR_dT * (st%T(iR,jR,K) - st%T(iR,jR,K-1)) + dR_dS * (st%S(iR,jR,K) - st%S(iR,jR,K-1))
+  if (stanley) then
+    call calculate_density_second_derivs(0.5*(st%T(iL,jL,K) + st%T(iL,jL,K-1)), &
+             0.5*(st%S(iL,jL,K) + st%S(iL,jL,K-1)), pL, x1, x2, d2L, x4, x5, st%EOS)
+    call calculate_density_second_derivs(0.5*(st%T(iR,jR,K) + st%T(iR,jR,K-1)), &
+             0.5*(st%S(iR,jR,K) + st%S(iR,jR,K-1)), pR, x1, x2, d2R, x4, x5, st%EOS)
+    drdiA = drdiA + 0.5*(d2R * st%varT(iR,jR,K-1) - d2L * st%varT(iL,jL,K-1))
+    drdiB = drdiB + 0.5*(d2R * st%varT(iR,jR,K) - d2L * st%varT(iL,jL,K))
+  endif
+  HA = 2.0 * st%h(iL,jL,K-1) * st%h(iR,jR,K-1) / (st%h(iL,jL,K-1) + st%h(iR,jR,K-1))
+  HB = 2.0 * st%h(iL,jL,K) * st%h(iR,jR,K) / (st%h(iL,jL,K) + st%h(iR,jR,K))
+  HL = 2.0 * st%h(iL,jL,K-1) * st%h(iL,jL,K) / (st%h(iL,jL,K-1) + st%h(iL,jL,K))
+  HR = 2.0 * st%h(iR,jR,K-1) * st%h(iR,jR,K) / (st%h(iR,jR,K-1) + st%h(iR,jR,K))
+  dzL = 0.5*(st%h(iL,jL,K-1) + st%h(iL,jL,K)) * fx%GV%H_to_Z
+  dzR = 0.5*(st%h(iR,jR,K-1) + st%h(iR,jR,K)) * fx%GV%H_to_Z
+  drdz = (HL * (drdkL / dzL) + HR * (drdkR / dzR)) / (HL + HR)
+  drdx = ((HA * drdiA + HB * drdiB) / (HA + HB) - drdz * (st%e(iL,jL,K) - st%e(iR,jR,K))) * Idx
+  slope = (drdx / sqrt((fx%US%Z_to_L * drdx)**2 + drdz**2)) * (fx%US%Z_to_m * fx%US%m_to_L)
+  N2 = g_over_rho0(fx) * (drdz * fx%US%R_to_kg_m3 * fx%US%m_to_Z)
+  dz = 0.5*(dzL + dzR) * fx%US%Z_to_m
+end subroutine expected_face
+
+!> Compare the slopes, stratification and thicknesses at all faces of the computational domain with expected_face.
+!! The stratification is zero at the faces on the walls.
+subroutine check_faces(error, fx, st, o, p_surf, stanley, label)
+  type(error_type), allocatable, intent(inout) :: error !< Accumulated failures for the test
+  type(test_fixture_type),       intent(in)    :: fx    !< The model setup
+  type(iso_state),               intent(in)    :: st    !< The state
+  type(iso_output),              intent(in)    :: o     !< The outputs of the calculation
+  real,                          intent(in)    :: p_surf !< The surface pressure [R L2 T-2 ~> Pa]
+  logical,                       intent(in)    :: stanley !< True if the Stanley correction is used
+  character(len=*),              intent(in)    :: label !< A description of the case
+  ! Local variables
+  real :: slope, N2, dz ! The expected slope [nondim], stratification [s-2] and thickness [m]
+  real :: to_slope, to_N2 ! Conversions from model units to MKS [nondim]
+  integer :: i, j, K
+
+  to_slope = fx%US%Z_to_m * fx%US%m_to_L ; to_N2 = (fx%US%L_to_m * fx%US%m_to_Z * fx%US%s_to_T)**2
+  do K=2,fx%GV%ke
+    do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
+      call expected_face(fx, st, p_surf, i, j, i+1, j, K, fx%G%IdxCu(i,j), stanley, slope, N2, dz)
+      call check_real(error, o%slope_x(i,j,K) * to_slope, slope, thr=1.0e-12, more=label//": zonal slope")
+      call check_real(error, o%N2_u(i,j,K) * to_N2, N2 * fx%G%mask2dCu(i,j), thr=1.0e-10, rel=.true., &
+                      more=label//": N2 at u-points")
+      call check_real(error, o%dzu(i,j,K) * fx%US%Z_to_m, dz, thr=1.0e-12, rel=.true., more=label//": dz at u-points")
+    enddo ; enddo
+    do j=fx%G%jsc-1,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+      call expected_face(fx, st, p_surf, i, j, i, j+1, K, fx%G%IdyCv(i,j), stanley, slope, N2, dz)
+      call check_real(error, o%slope_y(i,j,K) * to_slope, slope, thr=1.0e-12, more=label//": meridional slope")
+      call check_real(error, o%N2_v(i,j,K) * to_N2, N2 * fx%G%mask2dCv(i,j), thr=1.0e-10, rel=.true., &
+                      more=label//": N2 at v-points")
+      call check_real(error, o%dzv(i,j,K) * fx%US%Z_to_m, dz, thr=1.0e-12, rel=.true., more=label//": dz at v-points")
+    enddo ; enddo
+  enddo
+end subroutine check_faces
+
+!> With layers whose thicknesses differ between layers and between neighboring columns, the gradients along the layers
+!! and across the interfaces are weighted by harmonic means of the thicknesses, as in expected_face.  The density
+!! changes along the layers below the second differ from those above, so the weights of the two layers make a
+!! difference, as do those of the two columns.
+subroutine test_unequal_thickness(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(iso_state), target :: st
+  type(iso_output) :: o
+
+  call test_fixture_init(fx, "iso_unequal", eos_lines)
+  call set_state(fx, st, 0.5, -0.25, 0.0, 0.0, dstep=0.4, dstep_y=0.3)
+  call set_unequal_thickness(fx, st)
+  call run_slopes(fx, st, o)
+  call check_faces(error, fx, st, o, 0.0, .false., "unequal thicknesses")
+  call test_fixture_end(fx)
+end subroutine test_unequal_thickness
+
+!> With a nonlinear equation of state (WRIGHT), unequal thicknesses and a surface pressure, the derivatives of density
+!! are those at the averages of temperature, salinity and pressure around each face, as in expected_face, and the
+!! Stanley correction adds the difference between the columns of the second derivative of density with temperature
+!! times the temperature variance.
+subroutine test_nonlinear_eos(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(iso_state), target :: st
+  type(iso_output) :: o, o_stanley
+  real, allocatable, target :: p_surf(:,:) ! The surface pressure [R L2 T-2 ~> Pa]
+  integer :: i, j, k
+
+  call test_fixture_init(fx, "iso_nonlinear", wright_lines)
+  call set_state(fx, st, 0.5, -0.25, 0.0, 0.0, dstep=0.4, dstep_y=0.3)
+  call set_unequal_thickness(fx, st)
+  do k=1,fx%GV%ke ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    st%varT(i,j,k) = (0.1 + 0.01*real(i + 2*j + 3*k)) * fx%US%degC_to_C**2
+  enddo ; enddo ; enddo
+  st%tv%varT => st%varT
+  allocate(p_surf(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=1.0e6*fx%US%Pa_to_RL2_T2)
+  st%tv%p_surf => p_surf
+  call run_slopes(fx, st, o)
+  call check_faces(error, fx, st, o, 1.0e6*fx%US%Pa_to_RL2_T2, .false., "nonlinear EOS")
+  call run_slopes(fx, st, o_stanley, use_stanley=.true.)
+  call check_faces(error, fx, st, o_stanley, 1.0e6*fx%US%Pa_to_RL2_T2, .true., "nonlinear EOS with Stanley")
+  call check(error, abs(o_stanley%slope_x(fx%G%isc,fx%G%jsc,3) - o%slope_x(fx%G%isc,fx%G%jsc,3)) > &
+                    1.0e-6*abs(o%slope_x(fx%G%isc,fx%G%jsc,3)), more="the Stanley correction changes the slope")
+  nullify(st%tv%p_surf, st%tv%varT)
+  call test_fixture_end(fx)
+end subroutine test_nonlinear_eos
+
+!> The stratification and the growth rate at faces on land are zero, as they are multiplied by the face masks.  With
+!! open boundary conditions in the domain, the slope at a face is multiplied by the larger of the masks of its two
+!! columns, so a face between an ocean column and a land column keeps its slope, while a face between two land
+!! columns has none.  The land columns here are (isc, jsc+2) and (isc+1, jsc+2).
+subroutine test_land(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(iso_state), target :: st
+  type(iso_output) :: o, o_land
+  type(ocean_OBC_type), pointer :: OBC => NULL() ! The open boundary conditions
+  type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
+  integer :: isc, jsc
+
+  call test_fixture_init(fx, "iso_land", eos_lines)
+  call save_shared_grid(fx, gcopy)
+  isc = fx%G%isc ; jsc = fx%G%jsc
+  call set_state(fx, st, 0.5, -0.25, 1.0e-3, -2.0e-3)
+  call make_test_obc(fx, OBC)
+  call run_slopes(fx, st, o, OBC=OBC)
+  fx%G%mask2dT(isc:isc+1,jsc+2) = 0.0
+  fx%G%mask2dCu(isc-1:isc+1,jsc+2) = 0.0
+  fx%G%mask2dCv(isc:isc+1,jsc+1:jsc+2) = 0.0
+  call run_slopes(fx, st, o_land, OBC=OBC)
+  call check_real(error, o_land%N2_u(isc,jsc+2,3), 0.0, thr=0.0, more="no stratification at a u-face on land")
+  call check_real(error, o_land%N2_v(isc,jsc+1,3), 0.0, thr=0.0, more="no stratification at a v-face on land")
+  call check_real(error, o_land%dzSxN(isc+1,jsc+2,3), 0.0, thr=0.0, more="no growth rate at a u-face on land")
+  call check_real(error, o_land%dzSyN(isc+1,jsc+1,3), 0.0, thr=0.0, more="no growth rate at a v-face on land")
+  call check(error, o%dzSxN(isc+1,jsc+2,3) /= 0.0, more="there is a growth rate without the land")
+  call check_real(error, o_land%slope_x(isc+1,jsc+2,3), o%slope_x(isc+1,jsc+2,3), thr=0.0, &
+                  more="a u-face between land and ocean keeps its slope")
+  call check(error, o%slope_x(isc+1,jsc+2,3) /= 0.0, more="the slope at that face is not zero")
+  call check_real(error, o_land%slope_y(isc+1,jsc+1,3), o%slope_y(isc+1,jsc+1,3), thr=0.0, &
+                  more="a v-face between ocean and land keeps its slope")
+  call check_real(error, o_land%slope_x(isc,jsc+2,3), 0.0, thr=0.0, more="no slope between two land columns")
+  call check_real(error, o_land%N2_u(isc+2,jsc+1,3), o%N2_u(isc+2,jsc+1,3), thr=0.0, &
+                  more="the stratification away from the land is unchanged")
+  call free_test_obc(OBC)
+  call restore_shared_grid(fx, gcopy)
+  call test_fixture_end(fx)
+end subroutine test_land
+
 ! ----------------------------------------------------------------------------------------------------------------
 !  Filling of massless layers
 ! ----------------------------------------------------------------------------------------------------------------
 
-!> Fill the arrays of a column set that has a massless third layer
-subroutine set_fill_state(fx, h, T, S)
+!> Fill the arrays of a column set that has a massless third layer, or, if group is true, massless layers 2 to 4.
+subroutine set_fill_state(fx, h, T, S, group)
   type(test_fixture_type), intent(in)  :: fx !< The model setup
   real, allocatable,       intent(out) :: h(:,:,:) !< The layer thicknesses [H ~> m or kg m-2]
-  real, allocatable,       intent(out) :: T(:,:,:) !< The temperatures, with a meaningless value in the massless
-                                                   !! layer [C ~> degC]
-  real, allocatable,       intent(out) :: S(:,:,:) !< The salinities, with a meaningless value in the massless
-                                                   !! layer [S ~> ppt]
+  real, allocatable,       intent(out) :: T(:,:,:) !< The temperatures, with meaningless values in the massless
+                                                   !! layers [C ~> degC]
+  real, allocatable,       intent(out) :: S(:,:,:) !< The salinities, with meaningless values in the massless
+                                                   !! layers [S ~> ppt]
+  logical, optional,       intent(in)  :: group !< If true, layers 2 to 4 are massless
   real, parameter :: T_prof(5) = [10.0, 12.0, 999.0, 16.0, 20.0] ! The temperatures [degC]
   real, parameter :: S_prof(5) = [35.0, 35.5, -9.0, 36.5, 37.0] ! The salinities [ppt]
   integer :: k
@@ -688,89 +983,112 @@ subroutine set_fill_state(fx, h, T, S)
   allocate(T(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), source=0.0)
   allocate(S(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), source=0.0)
   h(:,:,3) = 0.0
+  if (present(group)) then ; if (group) then
+    h(:,:,2) = 0.0 ; h(:,:,4) = 0.0
+  endif ; endif
   do k=1,fx%GV%ke
     T(:,:,k) = T_prof(k) * fx%US%degC_to_C
     S(:,:,k) = S_prof(k) * fx%US%ppt_to_S
   enddo
 end subroutine set_fill_state
 
-!> A zero diffusivity gives the input back, bit for bit.
+!> A zero diffusivity gives the input back, bit for bit, in the whole computational domain.
 subroutine test_fill_copy(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   real, allocatable :: h(:,:,:), T(:,:,:), S(:,:,:), Tf(:,:,:), Sf(:,:,:) ! The state and the filled temperature
                                                                            ! [C ~> degC] and salinity [S ~> ppt]
-  integer :: k, i0, j0
+  integer :: is, ie, js, je
 
   call test_fixture_init(fx, "iso_fill_copy")
   call set_fill_state(fx, h, T, S)
   allocate(Tf, mold=T) ; allocate(Sf, mold=S)
   call vert_fill_TS(h, T, S, 0.0, Tf, Sf, fx%G, fx%GV, fx%US)
-  i0 = fx%G%isd - 1 ; j0 = fx%G%jsd - 1
-  do k=1,fx%GV%ke
-    call check_real(error, Tf(fx%G%isc-i0,fx%G%jsc-j0,k), T(fx%G%isc-i0,fx%G%jsc-j0,k), thr=0.0, &
-                    more="temperature is copied")
-    call check_real(error, Sf(fx%G%iec-i0,fx%G%jec-j0,k), S(fx%G%iec-i0,fx%G%jec-j0,k), thr=0.0, &
-                    more="salinity is copied")
-  enddo
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
+  call check_real_array(error, pack(Tf(is:ie,js:je,:), .true.), pack(T(is:ie,js:je,:), .true.), thr=0.0, &
+                        more="temperature is copied")
+  call check_real_array(error, pack(Sf(is:ie,js:je,:), .true.), pack(S(is:ie,js:je,:), .true.), thr=0.0, &
+                        more="salinity is copied")
   call test_fixture_end(fx)
 end subroutine test_fill_copy
 
 !> A massless layer has a negligible weight in the implicit diffusion, whose balance is
-!! (h_k + e_k + e_{k+1}) T_k - e_k T_{k-1} - e_{k+1} T_{k+1} = h_k T_k(old) with e_K = 2 kappa dt / (h_{k-1} + h_k)
+!! (h_k + e_k + e_{k+1}) T_k - e_k T_{k-1} - e_{k+1} T_{k+1} = h_k T_k(old) with e_K = 2 kappa dt / (h_{k-1} + h_k + h0)
 !! and so takes the properties of its neighbors, which here are weighted equally.  The thick layers, which are
-!! 100 m thick, change very little by a diffusivity times time of 0.01 m2.
+!! 100 m thick, change very little by a diffusivity times time of 0.01 m2.  With halo_here, the halo points are filled
+!! as well.  The larger thickness floor h0 of larger_h_denom only matters in a group of adjacent massless layers, and
+!! with a diffusivity so small that the mixing between those layers is comparable to the negligible thickness, which
+!! it is with h0 when 2e16 sqrt(kappa dt) is H_subroundoff: the massless layers then exchange their properties, while
+!! with the default floor they keep them.
 subroutine test_fill_massless(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   real, allocatable :: h(:,:,:), T(:,:,:), S(:,:,:), Tf(:,:,:), Sf(:,:,:) ! The state and the filled temperature
                                                                            ! [C ~> degC] and salinity [S ~> ppt]
+  real, allocatable :: Tf4(:,:,:) ! The filled temperature of the group of massless layers with larger_h_denom
+                                  ! [C ~> degC]
   real :: A(5,5), b(5), e(6) ! The matrix [H ~> m or kg m-2], right hand side and mixing across interfaces [H]
   real :: kap2, h0 ! Twice the diffusivity times time [H2 ~> m2 or kg2 m-4] and the minimum thickness [H]
+  real :: kappa_dt ! The diffusivity times time [H Z ~> m2 or kg m-1]
   real :: expect(5) ! The expected filled temperature [degC]
-  integer :: i, j, k, m, i0, j0
+  integer :: i, j, k, m, hl
 
   call test_fixture_init(fx, "iso_fill_massless")
-  call set_fill_state(fx, h, T, S)
-  allocate(Tf, mold=T) ; allocate(Sf, mold=S)
-  i0 = fx%G%isd - 1 ; j0 = fx%G%jsd - 1
-  kap2 = 2.0 * 1.0e-2 * fx%GV%m_to_H**2
-  do m=1,3
+  do m=1,5
+    call set_fill_state(fx, h, T, S, group=(m >= 4))
+    if (.not.allocated(Tf)) then ; allocate(Tf, mold=T) ; allocate(Sf, mold=S) ; endif
+    Tf(:,:,:) = -999.0 ; Sf(:,:,:) = -999.0
+    kappa_dt = 1.0e-2*fx%GV%m_to_H*fx%US%m_to_Z
+    ! The diffusivity for which 2e16 sqrt(kappa dt) is H_subroundoff, in the units of the routine
+    if (m >= 4) kappa_dt = (fx%GV%H_subroundoff / 2.0e16)**2 / (fx%US%Z_to_m * fx%GV%m_to_H)
+    kap2 = 2.0 * kappa_dt * (fx%US%Z_to_m * fx%GV%m_to_H)
+    hl = 0
     select case (m)
-      case (1) ; call vert_fill_TS(h, T, S, 1.0e-2*fx%GV%m_to_H*fx%US%m_to_Z, Tf, Sf, fx%G, fx%GV, fx%US)
-      case (2) ; call vert_fill_TS(h, T, S, 1.0e-2*fx%GV%m_to_H*fx%US%m_to_Z, Tf, Sf, fx%G, fx%GV, fx%US, &
-                                   halo_here=1)
-      case (3) ; call vert_fill_TS(h, T, S, 1.0e-2*fx%GV%m_to_H*fx%US%m_to_Z, Tf, Sf, fx%G, fx%GV, fx%US, &
-                                   larger_h_denom=.true.)
+      case (1) ; call vert_fill_TS(h, T, S, kappa_dt, Tf, Sf, fx%G, fx%GV, fx%US)
+      case (2) ; call vert_fill_TS(h, T, S, kappa_dt, Tf, Sf, fx%G, fx%GV, fx%US, halo_here=1) ; hl = 1
+      case (3,4) ; call vert_fill_TS(h, T, S, kappa_dt, Tf, Sf, fx%G, fx%GV, fx%US, larger_h_denom=.true.)
+      case (5) ; call vert_fill_TS(h, T, S, kappa_dt, Tf, Sf, fx%G, fx%GV, fx%US)
     end select
     h0 = fx%GV%H_subroundoff
-    if (m == 3) h0 = 1.0e-16 * sqrt(0.5 * kap2)
-    do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    if ((m == 3) .or. (m == 4)) h0 = 1.0e-16 * sqrt(0.5 * kap2)
+    do j=fx%G%jsc-hl,fx%G%jec+hl ; do i=fx%G%isc-hl,fx%G%iec+hl
       e(1) = 0.0 ; e(6) = 0.0
-      do k=2,5 ; e(k) = kap2 / ((h(i-i0,j-j0,k-1) + h(i-i0,j-j0,k)) + h0) ; enddo
+      do k=2,5 ; e(k) = kap2 / ((h(i,j,k-1) + h(i,j,k)) + h0) ; enddo
       A(:,:) = 0.0
       do k=1,5
-        A(k,k) = (h(i-i0,j-j0,k) + fx%GV%H_subroundoff) + e(k) + e(k+1)
+        A(k,k) = (h(i,j,k) + fx%GV%H_subroundoff) + e(k) + e(k+1)
         if (k > 1) A(k,k-1) = -e(k)
         if (k < 5) A(k,k+1) = -e(k+1)
-        b(k) = (h(i-i0,j-j0,k) + fx%GV%H_subroundoff) * (T(i-i0,j-j0,k) * fx%US%C_to_degC)
+        b(k) = (h(i,j,k) + fx%GV%H_subroundoff) * (T(i,j,k) * fx%US%C_to_degC)
       enddo
       expect = solve_dense(A, b) ! This is a different algorithm from the tridiagonal solver in the routine.
-      call check_real_array(error, Tf(i-i0,j-j0,:) * fx%US%C_to_degC, expect, thr=1.0e-8, &
+      call check_real_array(error, Tf(i,j,:) * fx%US%C_to_degC, expect, thr=1.0e-8, &
                             more="filled temperature agrees with the implicit solution")
-      do k=1,5 ; b(k) = (h(i-i0,j-j0,k) + fx%GV%H_subroundoff) * (S(i-i0,j-j0,k) * fx%US%S_to_ppt) ; enddo
+      do k=1,5 ; b(k) = (h(i,j,k) + fx%GV%H_subroundoff) * (S(i,j,k) * fx%US%S_to_ppt) ; enddo
       expect = solve_dense(A, b)
-      call check_real_array(error, Sf(i-i0,j-j0,:) * fx%US%S_to_ppt, expect, thr=1.0e-8, &
+      call check_real_array(error, Sf(i,j,:) * fx%US%S_to_ppt, expect, thr=1.0e-8, &
                             more="filled salinity agrees with the implicit solution")
-      call check_real(error, Tf(i-i0,j-j0,3) * fx%US%C_to_degC, 14.0, thr=1.0e-3, &
-                      more="the massless layer is the mean of its neighbors, not the value it had")
-      call check_real(error, Sf(i-i0,j-j0,3) * fx%US%S_to_ppt, 36.0, thr=1.0e-3, &
-                      more="the massless layer has the mean salinity of its neighbors")
-      call check_real(error, Tf(i-i0,j-j0,1) * fx%US%C_to_degC, 10.0, thr=1.0e-3, &
-                      more="a thick layer is not changed much")
-      call check_real(error, Tf(i-i0,j-j0,5) * fx%US%C_to_degC, 20.0, thr=1.0e-3, &
-                      more="the bottom thick layer is not changed much")
+      if (m <= 3) then
+        call check_real(error, Tf(i,j,3) * fx%US%C_to_degC, 14.0, thr=1.0e-3, &
+                        more="the massless layer is the mean of its neighbors, not the value it had")
+        call check_real(error, Sf(i,j,3) * fx%US%S_to_ppt, 36.0, thr=1.0e-3, &
+                        more="the massless layer has the mean salinity of its neighbors")
+        call check_real(error, Tf(i,j,1) * fx%US%C_to_degC, 10.0, thr=1.0e-3, &
+                        more="a thick layer is not changed much")
+        call check_real(error, Tf(i,j,5) * fx%US%C_to_degC, 20.0, thr=1.0e-3, &
+                        more="the bottom thick layer is not changed much")
+      endif
     enddo ; enddo
+    if (m == 4) then
+      Tf4 = Tf
+      call check(error, abs(Tf(fx%G%isc,fx%G%jsc,3) - T(fx%G%isc,fx%G%jsc,3)) > 1.0*fx%US%degC_to_C, &
+                 more="with larger_h_denom the massless layers of a group exchange their properties")
+    elseif (m == 5) then
+      call check_real(error, Tf(fx%G%isc,fx%G%jsc,3) * fx%US%C_to_degC, 999.0, thr=1.0e-6, &
+                      more="with the default floor the massless layers of a group keep their properties")
+      call check(error, abs(Tf4(fx%G%isc,fx%G%jsc,3) - Tf(fx%G%isc,fx%G%jsc,3)) > 1.0*fx%US%degC_to_C, &
+                 more="larger_h_denom changes the filled values of a group of massless layers")
+    endif
   enddo
   call test_fixture_end(fx)
 end subroutine test_fill_massless

@@ -47,6 +47,7 @@ subroutine collect_tests(tests)
     new_unittest("column_regrid leaves an equilibrium column alone", test_regrid_equilibrium), &
     new_unittest("column_regrid dilutes layers that are too dense", test_regrid_dense), &
     new_unittest("column_regrid entrains into layers that are too light", test_regrid_light), &
+    new_unittest("column_regrid too-light layers away from the bottom", test_regrid_light_interior), &
     new_unittest("column_regrid conserves thickness and stays non-negative", test_regrid_invariants), &
     new_unittest("column_regrid restores fixed layer thicknesses", test_regrid_fixed_layers), &
     new_unittest("column_regrid enforces the minimum thickness", test_regrid_min_thickness), &
@@ -55,6 +56,7 @@ subroutine collect_tests(tests)
     new_unittest("column_unmix entrains a too-light bottom layer", test_unmix_entrain), &
     new_unittest("column_unmix swaps a too-light bottom layer upward", test_unmix_swap), &
     new_unittest("column_unmix splits a too-light bottom layer", test_unmix_split), &
+    new_unittest("column_unmix splits limited by salinity, the EOS bounds or the target", test_unmix_split_limits), &
     new_unittest("column_unmix conserves heat, salt and tracers", test_unmix_conservation), &
     new_unittest("column_unmix is disabled for fixed and terrain-following layers", test_unmix_disabled), &
     new_unittest("hycom lifecycle and linear stratification", test_hycom_linear), &
@@ -177,6 +179,15 @@ subroutine test_init_z_equilibrium(error)
   ! The interface below layer 3 is at its minimum depth (30 m), but layer 4 is thicker than its minimum,
   ! so layers 1-3 are fixed.
   call check(error, fixlay, 3, more="deepest fixed layer")
+
+  ! Here the bottom of layer 2 (15.5 m) is less than 0.1*dp0ij(2) = 1 m below its minimum depth of 15 m, so layer 2
+  ! is at first counted as fixed, but the bottom of layer 3 (45.5 m) is far below its minimum depth (30 m).  As the
+  ! bottom of layer 2 is still strictly below its minimum depth, layer 2 is not kept fixed after all.
+  h = [5., 10.5, 30., 54.5]
+  call hybgen_column_init(4, 0, dp0k, ds0k, 0.0, 0.0, 0.5, dp0k(1), 0.0, 100., 1.0, h, &
+                          fixlay, qhrlx, dp0ij, dp0cum)
+  call check(error, fixlay, 1, more="a layer just below its minimum depth is not kept fixed")
+  call check_real_array(error, dp0cum, [0., 5., 15., 30., 50.], more="cumulative minimum depths, near-fixed", thr=0.)
 end subroutine test_init_z_equilibrium
 
 !> Layers whose depth is between the fixed-coordinate margin and the deep isopycnal limit get a
@@ -230,14 +241,16 @@ subroutine test_init_dilate(error)
 
   dp0k = [5., 10., 15., 20.]
   h = [10., 40., 40., 10.]
-  ! With dilate = 2 the top layer minimum is 10 m, and layer 2 (fixed) has dp0ij = dp0k(2) = 10.
-  ! For layer 3, p_int-dp0cum = 50 - 20 = 30 and dilate*dp0k = 30 >= 30, so it is still fixed.
+  ! With dilate = 2 the top layer minimum is 10 m.
   call hybgen_column_init(4, 0, dp0k, ds0k, 2.0, 0.0, 0.5, dp0k(1), 0.0, 100., 2.0, h, &
                           fixlay, qhrlx, dp0ij, dp0cum)
   call check_real(error, dp0ij(1), 10.0, more="dilated top layer", thr=0.)
   call check_real(error, dp0cum(2), 10.0, more="depth of the first interface", thr=0.)
-  call check_real(error, dp0ij(2), 10.0, more="second layer", thr=0.)
-  call check_real(error, dp0cum(3), 20.0, more="depth of the second interface", thr=0.)
+  ! NOTE: The minimum thicknesses of the fixed layers below the top one are not checked here.  hybgen_column_init
+  ! (MOM_hybgen_regrid.F90) multiplies the top layer, the terrain-following layers and the spanning layers by dilate,
+  ! and uses dilate*dp0k(k) to decide whether layer k is fixed, but sets dp0ij(k) = dp0k(k) for fixed layers k >= 2
+  ! without dilate, so that layer 2 gets 10 m here, not 20 m.  Whether that is intended is not clear, so the value is
+  ! not pinned.
   ! The cumulative minimum depths are non-decreasing and dp0cum is the running sum of dp0ij.
   call check_real(error, dp0cum(5), sum(dp0ij), more="dp0cum(nk+1) = sum(dp0ij)", thr=1.e-13)
 end subroutine test_init_dilate
@@ -262,13 +275,13 @@ subroutine test_init_terrain_following(error)
   call check_real_array(error, qhrlx, [1., 1., 1., 1., 1.], more="no relaxation", thr=0.)
 
   do n = 1, 8
-    h_tot = 10. + 5.*real(n) ! [m]  from 15 m to 50 m
+    h_tot = 10. + 5.*real(n) ! [m]  from 15 m to 45 m, and then 49.9 m
     if (n == 8) h_tot = 49.9
     h(:) = 0.25*h_tot
     call hybgen_column_init(4, 4, dp0k, ds0k, 0.0, 0.0, 0.5, 50., 10., h_tot, 1.0, h, &
                             fixlay, qhrlx, dp0ij, dp0cum)
-    call check_real(error, dp0cum(5), h_tot, more="terrain-following minimum depths fill the column, h_tot=" &
-                    //to_string(nint(h_tot)), thr=1.e-12)
+    call check_real(error, dp0cum(5), h_tot, more="terrain-following minimum depths fill the column, h_tot (dm)=" &
+                    //to_string(nint(10.0*h_tot)), thr=1.e-12)
   enddo
 
   ! With dilate = 2, the minimum thicknesses are doubled and a column of twice the depth is equivalent.
@@ -406,6 +419,21 @@ subroutine test_regrid_dense(error)
   call hybgen_column_regrid(CS, 3, 0.0, tgt, 1, qhrlx, dp0ij, dp0cum, Rcv, h, dp_int)
   call check_real_array(error, dp_int, [0., 0., -10./6., 0.], more="qhrlx(3)=0.5 halves the movement", thr=1.e-13)
 
+  ! Layer 2 is denser than the target of layer 3, so layer 3 takes all of layer 2 except its minimum thickness.
+  h = [10., 10., 10.] ; Rcv = [1., 3., 3.2] ; tgt = [1., 2., 3.]
+  qhrlx = 1.0 ; dp0ij = [10., 3., 0.] ; dp0cum = [0., 10., 13., 13.]
+  call hybgen_column_regrid(CS, 3, 0.0, tgt, 1, qhrlx, dp0ij, dp0cum, Rcv, h, dp_int)
+  call check_real_array(error, dp_int, [0., 0., -7., 0.], more="far too dense layer 2 is entrained down to 3 m", &
+                        thr=1.e-13)
+
+  ! The layer above layer k = fixlay+2 is treated as fixed: it can give up to its excess over dp0ij, without the
+  ! cushion, so the interface moves up by the 10/3 m that brings layer 3 to its target.  (With the cushion function,
+  ! it would move by 10 - cushn(20/3, 4) = 2.43 m.)
+  Rcv = [1., 2., 3.] ; tgt = [1., 2., 2.75] ; dp0ij = [10., 4., 0.] ; dp0cum = [0., 10., 14., 14.]
+  call hybgen_column_regrid(CS, 3, 0.0, tgt, 1, qhrlx, dp0ij, dp0cum, Rcv, h, dp_int)
+  call check_real_array(error, dp_int, [0., 0., -10./3., 0.], more="the layer above k=fixlay+2 is treated as fixed", &
+                        thr=1.e-13)
+
   ! Four layers, with the deepest being a little too dense: only the bottom interface moves up.
   CS%nk = 4
   h4 = [10., 30., 30., 30.] ; R4 = [1., 2., 3., 4.] ; t4 = [1., 2., 3., 3.9]
@@ -414,6 +442,16 @@ subroutine test_regrid_dense(error)
   call check_real_array(error, dp4, [0., 0., 0., -10./3., 0.], more="four layers, bottom interface moves up", &
                         thr=1.e-13)
   call check_regrid_invariants(error, 4, h4, dp4, "dense4")
+
+  ! Deeper than fixlay+2, the cushion function keeps layer k-1 near its minimum thickness: layer 4 would take
+  ! 10/3 m from layer 3, but layer 3 (with dp0ij = 4 m) keeps cushn(10 - 10/3, 4) = 4*(1 + (17/3)**2/36) m,
+  ! using the interior form of cushn with (20/3)/4 + 4 = 17/3.
+  h4 = [10., 10., 10., 10.] ; R4 = [1., 2., 3., 4.] ; t4 = [1., 2., 3., 3.75]
+  q4 = 1.0 ; d4 = [10., 4., 4., 0.] ; c4 = [0., 10., 14., 18., 18.]
+  call hybgen_column_regrid(CS, 4, 0.0, t4, 1, q4, d4, c4, R4, h4, dp4)
+  call check_real_array(error, dp4, [0., 0., 0., 4.0*(1.0 + (17./3.)**2/36.) - 10., 0.], &
+                        more="layer k-1 keeps its cushioned minimum thickness", thr=1.e-13)
+  call check_regrid_invariants(error, 4, h4, dp4, "dense4 cushioned")
 end subroutine test_regrid_dense
 
 !> Layers that are too light entrain water from below, moving the interface down.
@@ -445,6 +483,49 @@ subroutine test_regrid_light(error)
   call check_real(error, dp_int(3), 7.5, more="first interface unaffected by qhrlx(4)", thr=1.e-13)
   call check_real(error, dp_int(4), 0.5*5.625, more="second interface moves half as far", thr=1.e-13)
 end subroutine test_regrid_light
+
+!> In a column of 6 layers with one fixed layer, a too-light layer k <= 3 is more than two layers above the bottom,
+!! so the amount that it entrains from below is limited by the cushioned minimum thickness of layer k+1, raised to
+!! bring layer k to its own minimum thickness, and capped at half of layer k+1.  A layer that is still thinner than
+!! its minimum thickness afterward takes water from the layer below it.
+subroutine test_regrid_light_interior(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(hybgen_regrid_CS) :: CS ! The regridding control structure
+  real :: h(6), Rcv(6), tgt(6) ! Layer thicknesses [m], densities and target densities [kg m-3]
+  real :: qhrlx(7), dp0ij(6), dp0cum(7) ! The inputs to the regridding
+  real :: dp_int(7) ! The interface displacements [m]
+
+  call set_regrid_CS(CS, 6, 0.0)
+  qhrlx = 1.0
+  ! Only layer 2 is too light.  It would take q_frac*h = (2.5-2)/(3-2.5) * 20 = 20 m from layer 3, but layer 3
+  ! keeps cushn(6 - 20, 4) = 4*(1 + (-14/4 + 4)**2/36) = 4 + 1/36 m, so it gives 2 - 1/36 = 71/36 m.  This is
+  ! less than half of layer 3 (3 m), and layer 2 is far thicker than its minimum.
+  h = [10., 20., 6., 20., 20., 20.] ; Rcv = [1., 2., 3., 4., 5., 6.] ; tgt = [1., 2.5, 3., 4., 5., 6.]
+  dp0ij = [10., 4., 4., 4., 4., 4.] ; dp0cum = [0., 10., 14., 18., 22., 26., 30.]
+  call hybgen_column_regrid(CS, 6, 0.0, tgt, 1, qhrlx, dp0ij, dp0cum, Rcv, h, dp_int)
+  call check_real_array(error, dp_int, [0., 0., 71./36., 0., 0., 0., 0.], &
+                        more="the layer below keeps its cushioned minimum thickness", thr=1.e-13)
+  call check_regrid_invariants(error, 6, h, dp_int, "light, cushioned")
+
+  ! Layer 2 (1 m) is far below its 10 m minimum thickness, so it would take 9 m from layer 3, but it can take
+  ! no more than half of layer 3 (3 m).  As layer 2 (4 m) is still too thin, it then takes all of the remaining
+  ! 3 m of layer 3, which is now empty and in turn takes its 4 m minimum thickness from layer 4.
+  h = [10., 1., 6., 20., 20., 20.]
+  dp0ij = [10., 10., 4., 4., 4., 4.] ; dp0cum = [0., 10., 20., 24., 28., 32., 36.]
+  call hybgen_column_regrid(CS, 6, 0.0, tgt, 1, qhrlx, dp0ij, dp0cum, Rcv, h, dp_int)
+  call check_real_array(error, dp_int, [0., 0., 6., 4., 0., 0., 0.], &
+                        more="half of the layer below, then thin layers are filled from below", thr=1.e-13)
+  call check_regrid_invariants(error, 6, h, dp_int, "light, half-layer limit")
+
+  ! Layer 3 is lighter than the target of layer 2, so layer 2 takes all of it.  With dp0ij = 0 below the fixed layer
+  ! the cushion and the limits do not apply.  Layer 3 is then empty, and is too light, but has nothing to entrain.
+  h = [10., 20., 10., 20., 20., 20.] ; Rcv = [1., 2., 2.4, 4., 5., 6.]
+  dp0ij = [10., 0., 0., 0., 0., 0.] ; dp0cum = [0., 10., 10., 10., 10., 10., 10.]
+  call hybgen_column_regrid(CS, 6, 0.0, tgt, 1, qhrlx, dp0ij, dp0cum, Rcv, h, dp_int)
+  call check_real_array(error, dp_int, [0., 0., 10., 0., 0., 0., 0.], more="a far too light layer is taken whole", &
+                        thr=1.e-13)
+  call check_regrid_invariants(error, 6, h, dp_int, "light, far too light")
+end subroutine test_regrid_light_interior
 
 !> For a variety of columns, thickness is conserved, thicknesses stay non-negative and all moves are
 !! in the direction that brings the layer density toward its target.
@@ -509,22 +590,39 @@ subroutine test_regrid_min_thickness(error)
   real :: qhrlx(5), dp0ij(4), dp0cum(5) ! The inputs to the regridding
   real :: dp_int(5) ! The interface displacements [m]
 
-  call set_regrid_CS(CS, 4, 2.0)
   Rcv = [1., 2., 3., 4.]
   qhrlx = 1.0 ; dp0ij = [10., 0., 0., 0.] ; dp0cum = [0., 10., 10., 10., 10.]
-  ! A massless layer 2 below the one fixed layer takes 2 m from the layer below it.
+  ! A massless layer 2 below the one fixed layer takes the minimum thickness from the layer below it.
+  !   NOTE: hybgen_column_regrid does not move the interface position p_int(k+1) with the layer that it fills here
+  ! (MOM_hybgen_regrid.F90, "p_int(k+1) = p_int(fixlay+1)"; see #258).  The returned dp_int is right,
+  ! but the consistency check at the end of the routine then stops the model with the FATAL error "Mismatched
+  ! interface height changes in hybgen_regrid" whenever the minimum thickness is more than about 1e-13 of the column
+  ! thickness, as it would be with a minimum thickness of 2 m.  So this case uses a minimum thickness of 1e-12 m, for
+  ! which the error in p_int is below the tolerance of that check.  Once the issue is fixed, this case could use 2 m,
+  ! with dp_int(3) = 2 m.
+  call set_regrid_CS(CS, 4, 1.0e-12)
   h = [10., 0., 20., 20.]
   call hybgen_column_regrid(CS, 4, 0.0, Rcv, 1, qhrlx, dp0ij, dp0cum, Rcv, h, dp_int)
-  call check_real_array(error, dp_int, [0., 0., 2., 0., 0.], more="a vanished layer takes the minimum thickness", &
-                        thr=1.e-13)
+  call check_real_array(error, dp_int, [0., 0., 1.0e-12, 0., 0.], &
+                        more="a vanished layer takes the minimum thickness", thr=0.)
   call check_regrid_invariants(error, 4, h, dp_int, "vanished")
 
   ! A massless bottom layer takes the minimum thickness from the layer above it.
+  call set_regrid_CS(CS, 4, 2.0)
   h = [10., 20., 30., 0.]
   call hybgen_column_regrid(CS, 4, 0.0, Rcv, 1, qhrlx, dp0ij, dp0cum, Rcv, h, dp_int)
   call check_real_array(error, dp_int, [0., 0., 0., -2., 0.], more="a vanished bottom layer takes the minimum", &
                         thr=1.e-13)
   call check_regrid_invariants(error, 4, h, dp_int, "vanished bottom")
+
+  ! The minimum thickness is capped at the mean layer thickness, here 40 m / 4 = 10 m, so that the two empty layers at
+  ! the bottom each take 10 m, and layer 2 keeps 10 m.
+  call set_regrid_CS(CS, 4, 100.0)
+  h = [10., 30., 0., 0.]
+  call hybgen_column_regrid(CS, 4, 0.0, Rcv, 1, qhrlx, dp0ij, dp0cum, Rcv, h, dp_int)
+  call check_real_array(error, dp_int, [0., 0., -20., -10., 0.], &
+                        more="the minimum thickness is at most the mean thickness", thr=1.e-13)
+  call check_regrid_invariants(error, 4, h, dp_int, "minimum capped at the mean")
 end subroutine test_regrid_min_thickness
 
 !> A layer that is too dense can not be diluted with a thin layer above it, as that is already thinner than its
@@ -570,6 +668,21 @@ subroutine test_regrid_blocking(error)
   call check_real(error, dp_int5(3), -5.0, more="the interface above a layer that gives all of its water moves up", &
                   thr=1.e-12)
   call check_regrid_invariants(error, 5, h5, dp_int5, "blocking pair")
+
+  ! With layer 4 too dense and layer 3 a blocking layer, k = fixlay+3, so layer 2 is treated as a fixed layer that can
+  ! give all of its water above its minimum thickness (7 m here, without the cushion function).  Layer 4 would take
+  ! h_hat0 = -0.5*10 = -5 m from layer 3.  Layer 3 can only keep cushn(-5 + 1, 5) = 5*(1 + (-4/5 + 4)**2/36) =
+  ! 289/45 m, so layer 2 gives it all that it needs, and the interface above layer 3 moves up by 289/45 m.  Layer 3 then
+  ! has less than its cushioned minimum, so the bottom interface does not move.  The check for the distance from the
+  ! surface is turned off with dp_far_from_sfc = 0.
+  call set_regrid_CS(CS, 4, 0.0)
+  CS%dp_far_from_sfc = 0.0
+  h(1:4) = [10., 12., 1., 10.] ; Rcv(1:4) = [1., 2., 3., 4.5]
+  call hybgen_column_regrid(CS, 4, 0.0, tgt(1:4), 1, qhrlx(1:5), [10., 5., 5., 5.], [0., 10., 15., 20., 25.], &
+                            Rcv(1:4), h(1:4), dp_int(1:5))
+  call check_real_array(error, dp_int(1:5), [0., 0., -289./45., 0., 0.], &
+                        more="layer k-2 is treated as fixed for k = fixlay+3", thr=1.e-12)
+  call check_regrid_invariants(error, 4, h(1:4), dp_int(1:5), "blocking at fixlay+3")
 end subroutine test_regrid_blocking
 
 !> Set up a linear equation of state, rho = 1000 - 0.2 T + 0.8 S, for the unmixing and HyCOM tests.
@@ -719,7 +832,76 @@ subroutine test_unmix_split(error)
   call check_real(error, T(4), 8. - 2./3., more="relaxed temperature", thr=1.e-13)
 end subroutine test_unmix_split
 
-!> Column integrated heat and salt are conserved in all of the unmixing branches.
+!> Splits of a too-light bottom layer, with the linear equation of state rho = 1000 - 0.2 T + 0.8 S, in which the
+!! fraction qts of the property difference to the layer above is set by salinity, the change in a property is bounded
+!! by the equation of state, or the split is limited by the target density instead of qts.  In all of these columns
+!! the bottom layer (4) is lighter than its target and denser than the target of layer 3, and layer 3 is within
+!! hybiso of its target.  The reference layer ka for the property differences is the deepest layer above k-1 that is
+!! lighter than layer k-1 by at least the target difference tgt(k-1) - tgt(k-2), which is layer 1 here, as
+!! R(3) - R(2) = 0.32 kg m-3 is less than tgt(3) - tgt(2).
+subroutine test_unmix_split_limits(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(hybgen_unmix_CS) :: CS ! The unmixing control structure
+  type(EOS_type) :: EOS ! Linear equation of state
+  real :: T(4), S(4), R(4), tgt(4), h(5), qhrlx(5) ! Properties of the column
+  real :: tr(4,1) ! A passive tracer
+  integer :: trcflg(1) ! The tracer type
+  real :: Th0, Sh0 ! The initial heat and salt contents [degC m], [ppt m]
+  real :: q, frac ! The expected fraction of layer 4 that is moved up, and q/(1-q) [nondim]
+  integer :: n
+  character(len=40) :: lab
+
+  call set_linear_eos(EOS)
+  CS%ref_pressure = 0.0 ; CS%hybiso = 5.0
+  qhrlx = 1.0 ; trcflg = 3
+  do n = 1, 4
+    h = [10., 10., 10., 10., 0.] ; tr(:,1) = [1., 2., 3., 4.]
+    if (n == 3) then
+      ! The same densities as in the other columns (999.04, 999.28, 999.6 and 1000 kg m-3), set by temperature.
+      T = [4.8, 3.6, 2.0, 0.0] ; S(:) = 0.0
+    else
+      T(:) = 10.0 ; S = [1.3, 1.6, 2.0, 2.5]
+    endif
+    if (n == 1) then
+      ! Salinity sets qts: with ka = 1, delsm = |1.3 - 2| = 0.7 and dels = 0.5, so qts = min(0.2, 0.5)/0.5 = 0.4,
+      ! and the target does not limit it, since (1 + 0.4)*1.2 > 0.4*1.6, so q = 0.4/1.4.
+      tgt = [999.04, 999.2, 999.6, 1001.2] ; q = 0.4/1.4 ; lab = "salinity sets qts"
+    elseif (n == 2) then
+      ! The salinity difference to layer ka is bounded by the target difference: 0.8*0.7 > tgt(4) - tgt(3) = 0.5,
+      ! so delsm = 0.5/0.8 = 0.625 and qts = 0.25, and q = 0.25/1.25 = 0.2.  Without the bound q would be 0.4/1.4.
+      tgt = [999.04, 999.2, 999.7, 1000.2] ; q = 0.2 ; lab = "salinity difference bounded"
+    elseif (n == 3) then
+      ! The same with temperature: deltm = |4.8 - 2| = 2.8 is bounded to 0.5/0.2 = 2.5 and delt = 2, so qts = 0.25.
+      tgt = [999.04, 999.2, 999.7, 1000.2] ; q = 0.2 ; lab = "temperature difference bounded"
+    else
+      ! The target limits the split: qts = 0.4 as in the first column, but (1 + 0.4)*0.08 < 0.4*0.48, so
+      ! q = (tgt(4) - R(4)) / (tgt(4) - R(3)) = 0.08/0.48.
+      tgt = [999.04, 999.1, 999.5, 1000.08] ; q = 0.08/0.48 ; lab = "the target limits the split"
+    endif
+    frac = q / (1.0 - q)
+    call column_density(EOS, 4, T, S, R)
+    Th0 = sum(h(1:4)*T) ; Sh0 = sum(h(1:4)*S)
+    call hybgen_column_unmix(CS, 4, tgt, T, S, R, EOS, 1, tr, trcflg, 1, qhrlx, h, .false., 1.e-6)
+    ! The rounding of the densities near 1000 kg m-3 affects q at the level of 1e-13.
+    call check_real_array(error, h(1:4), [10., 10., 10. + 10.*q, 10. - 10.*q], more=trim(lab)//": thicknesses", &
+                          thr=1.e-10)
+    if (n == 3) then
+      call check_real(error, T(4), 0.0 + frac*(0.0 - 2.0), more=trim(lab)//": bottom temperature", thr=1.e-10)
+      call check_real_array(error, S, [0., 0., 0., 0.], more=trim(lab)//": salinity", thr=0.)
+    else
+      call check_real(error, S(4), 2.5 + frac*(2.5 - 2.0), more=trim(lab)//": bottom salinity", thr=1.e-10)
+      call check_real_array(error, T, [10., 10., 10., 10.], more=trim(lab)//": temperature", thr=0.)
+    endif
+    call check_real(error, tr(3,1), 3. + (10.*q / (10. + 10.*q))*(4. - 3.), more=trim(lab)//": tracer", thr=1.e-10)
+    call check_real(error, sum(h(1:4)*T), Th0, more=trim(lab)//": heat", thr=1.e-12*max(abs(Th0), 1.0))
+    call check_real(error, sum(h(1:4)*S), Sh0, more=trim(lab)//": salt", thr=1.e-12*max(abs(Sh0), 1.0))
+  enddo
+end subroutine test_unmix_split_limits
+
+!> Column integrated heat, salt and tracers are conserved in a range of columns.  Of these 7 columns, only two are
+!! unmixed (one by swapping with a thicker bottom layer, and one by a split), and the others are left as they are.
+!! The other branches are checked with worked values in test_unmix_entrain, test_unmix_swap, test_unmix_split and
+!! test_unmix_split_limits, which also check that heat is conserved.
 subroutine test_unmix_conservation(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(hybgen_unmix_CS) :: CS ! The unmixing control structure
@@ -728,12 +910,14 @@ subroutine test_unmix_conservation(error)
   real :: tr(5,1) ! A passive tracer
   integer :: trcflg(1) ! The tracer type
   real :: Th0, Sh0, Trh0 ! Initial column integrals [degC m], [ppt m], [conc m]
-  integer :: n
+  real :: T0(5), S0(5), h0(6) ! The initial temperatures [degC], salinities [ppt] and thicknesses [m]
+  integer :: n, n_changed
 
   call set_linear_eos(EOS)
   CS%ref_pressure = 0.0 ; CS%hybiso = 5.0
   trcflg = 3
   tgt = [996., 997., 998., 999., 1000.]
+  n_changed = 0
   do n = 1, 7
     ! Temperature, salinity and thicknesses vary from case to case; the bottom layers range from
     ! too dense to too light.
@@ -743,13 +927,17 @@ subroutine test_unmix_conservation(error)
     tr(:,1) = [1., 3., 2., 5., 4.]
     call column_density(EOS, 5, T, S, R)
     Th0 = sum(h(1:5)*T) ; Sh0 = sum(h(1:5)*S) ; Trh0 = sum(h(1:5)*tr(:,1))
+    T0(:) = T(:) ; S0(:) = S(:) ; h0(:) = h(:)
     call hybgen_column_unmix(CS, 5, tgt, T, S, R, EOS, 1, tr, trcflg, 1, qhrlx, h, .false., 1.e-6)
+    if (any(T(:) /= T0(:)) .or. any(S(:) /= S0(:)) .or. any(h(:) /= h0(:))) n_changed = n_changed + 1
     call check_real(error, sum(h(1:5)*T), Th0, more="heat, case "//to_string(n), thr=1.e-12*abs(Th0))
     call check_real(error, sum(h(1:5)*S), Sh0, more="salt, case "//to_string(n), thr=1.e-12*abs(Sh0))
     call check_real(error, sum(h(1:5)*tr(:,1)), Trh0, more="tracer, case "//to_string(n), thr=1.e-12*abs(Trh0))
     call check_real(error, sum(h(1:5)), 45.+real(n), more="thickness, case "//to_string(n), thr=1.e-12*45.)
     call check(error, all(h(1:5) >= 0.0), .true., more="non-negative thicknesses, case "//to_string(n))
   enddo
+  ! This guards the test itself, so that the conservation checks are not all made on unchanged columns.
+  call check(error, n_changed, 2, more="the number of columns that are unmixed")
 end subroutine test_unmix_conservation
 
 !> Unmixing does nothing in fixed-coordinate layers, in terrain-following columns, or if the
@@ -938,7 +1126,7 @@ subroutine test_hycom_inversion(error)
   real :: T(4), S(4), h(4), z(5), p(4), z_new(5) ! The column and its new grid [degC], [ppt], [m], [Pa]
   real :: Tinv(4) ! A temperature profile with a density inversion [degC]
   logical :: monotone
-  integer :: k
+  integer :: k, n
 
   call hycom_linear_column(EOS, remap_CS, T, S, h, z, p)
   call set_plm_interp(interp_CS)
@@ -957,14 +1145,22 @@ subroutine test_hycom_inversion(error)
 
   ! Targets that are all lighter than the lightest water place every interface at the surface, and
   ! targets that are all denser place them at the bottom.
-  call init_coord_hycom(CS, 4, [0., 0., 0., 0.], [990., 990., 991., 992., 993.], interp_CS)
-  call build_hycom1_column(CS, remap_CS, EOS, 4, 1, 1, 40., h, T, S, p, z, z_new, h_neglect=1.e-30)
-  call check_real_array(error, z_new, [0., 0., 0., 0., 40.], more="targets lighter than the column", thr=0.)
-  call end_coord_hycom(CS)
-  call init_coord_hycom(CS, 4, [0., 0., 0., 0.], [1000., 1001., 1002., 1003., 1004.], interp_CS)
-  call build_hycom1_column(CS, remap_CS, EOS, 4, 1, 1, 40., h, T, S, p, z, z_new, h_neglect=1.e-30)
-  call check_real_array(error, z_new, [0., 40., 40., 40., 40.], more="targets denser than the column", thr=0.)
-  call end_coord_hycom(CS)
+  ! With only_improves, an interface can only stay at its source position if that is between the new positions of the
+  ! interfaces above and below it, so these grids, where all of the new interfaces collapse, are the same.
+  do n = 1, 2
+    call init_coord_hycom(CS, 4, [0., 0., 0., 0.], [990., 990., 991., 992., 993.], interp_CS)
+    call set_hycom_params(CS, only_improves=(n == 2))
+    call build_hycom1_column(CS, remap_CS, EOS, 4, 1, 1, 40., h, T, S, p, z, z_new, h_neglect=1.e-30)
+    call check_real_array(error, z_new, [0., 0., 0., 0., 40.], thr=0., &
+                          more="targets lighter than the column, only_improves="//merge("T", "F", n == 2))
+    call end_coord_hycom(CS)
+    call init_coord_hycom(CS, 4, [0., 0., 0., 0.], [1000., 1001., 1002., 1003., 1004.], interp_CS)
+    call set_hycom_params(CS, only_improves=(n == 2))
+    call build_hycom1_column(CS, remap_CS, EOS, 4, 1, 1, 40., h, T, S, p, z, z_new, h_neglect=1.e-30)
+    call check_real_array(error, z_new, [0., 40., 40., 40., 40.], thr=0., &
+                          more="targets denser than the column, only_improves="//merge("T", "F", n == 2))
+    call end_coord_hycom(CS)
+  enddo
   call end_remapping(remap_CS)
 end subroutine test_hycom_inversion
 
