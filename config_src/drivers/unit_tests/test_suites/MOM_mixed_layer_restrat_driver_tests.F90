@@ -41,7 +41,7 @@ public :: collect_tests
 
 ! These are shared with the tests of the diagnostics of the same module.
 public :: mle_state, init_restrat, set_up_state, run_restrat, mks_flux, fk_psi, bodner_psi, zhang_psi, layer_shape
-public :: rho_diff, zhang_dxi, set_strain
+public :: rho_diff, zhang_dxi, set_strain, g_over_rho0, fk_tau
 public :: dt_s, layer_m, coef_fk, ustar_m_s, rel_tol, base_lines, register_only, set_non_boussinesq
 
 type(shared_grid_copy) :: saved_grids !< The copy of the shared grids made while the model is non-Boussinesq
@@ -110,7 +110,10 @@ subroutine collect_tests(tests)
     new_unittest("Bodner restratification with a detected MLD and wave enhancement", test_bodner_options), &
     new_unittest("Bodner running means of the depths", test_bodner_filters), &
     new_unittest("Bodner with fields read from files", test_bodner_files), &
-    new_unittest("Bodner transports are zero on closed faces", test_bodner_closed), &
+    new_unittest("transports of all schemes are zero on closed faces", test_closed_faces), &
+    new_unittest("the thickness limiters draw on the cell that the water leaves", test_limiter_sides), &
+    new_unittest("Fox-Kemper and Bodner average the cell values to the faces", test_face_averages), &
+    new_unittest("Zhang shear strain, F_MIN and running means", test_zhang_more), &
     new_unittest("semi-Boussinesq mode agrees with Boussinesq mode", test_semi_boussinesq), &
     new_unittest("Zhang restratification", test_zhang), &
     new_unittest("meridional transports follow the same formulas", test_meridional), &
@@ -260,13 +263,9 @@ real function fk_psi(fx, CS, dir, I, j, coef, hvel, ustar, rho_a, rho_b)
   real,                        intent(in) :: rho_a !< The mixed layer density at the lower index side [kg m-3]
   real,                        intent(in) :: rho_b !< The mixed layer density at the higher index side [kg m-3]
   ! Local variables
-  real :: absf, u_s, mixrate, timescale, geom ! The Coriolis parameter [s-1], friction velocity [m s-1], mixing rate
-                                              ! [s-1], growth timescale [s] and ratio of the face length to the spacing
+  real :: timescale, geom ! The growth timescale [s] and ratio of the face length to the spacing [nondim]
 
-  absf = absf_face(fx, dir, i, j)
-  u_s = max(CS%ustar_min * fx%GV%H_to_m * fx%US%s_to_T, ustar)
-  mixrate = (CS%vonKar * 9.8696) * u_s**2 / (absf*hvel**2 + 4.0*hvel*u_s)
-  timescale = coef * 0.0625 * (absf + 2.0*mixrate) / (absf**2 + mixrate**2)
+  timescale = fk_tau(fx, CS, dir, I, j, coef, hvel, ustar)
   if (dir == 1) then
     geom = fx%G%dyCu(I,j) * fx%G%IdxCu_OBCmask(I,j)
   else
@@ -274,6 +273,26 @@ real function fk_psi(fx, CS, dir, I, j, coef, hvel, ustar, rho_a, rho_b)
   endif
   fk_psi = (timescale * geom) * dbuoy(fx, rho_a, rho_b) * hvel**2
 end function fk_psi
+
+!> The Fox-Kemper growth timescale at a face in MKS units [s], coef (f + 2 m) / (16 (f**2 + m**2)), with the mixing
+!! rate m = pi**2 kappa / h**2 and the peak viscosity kappa = vonKar u* (h u*) / (f h + 4 u*).
+real function fk_tau(fx, CS, dir, I, j, coef, hvel, ustar)
+  type(test_fixture_type),     intent(in) :: fx    !< The model setup
+  type(mixedlayer_restrat_CS), intent(in) :: CS    !< The control structure
+  integer,                     intent(in) :: dir   !< 1 for a zonal face and 2 for a meridional face
+  integer,                     intent(in) :: I     !< The i-index of the face
+  integer,                     intent(in) :: j     !< The j-index of the face
+  real,                        intent(in) :: coef  !< The restratification coefficient [nondim]
+  real,                        intent(in) :: hvel  !< The thickness of the mixed layer [m]
+  real,                        intent(in) :: ustar !< The friction velocity [m s-1]
+  ! Local variables
+  real :: absf, u_s, mixrate ! The Coriolis parameter [s-1], friction velocity [m s-1] and mixing rate [s-1]
+
+  absf = absf_face(fx, dir, i, j)
+  u_s = max(CS%ustar_min * fx%GV%H_to_m * fx%US%s_to_T, ustar)
+  mixrate = (CS%vonKar * 9.8696) * u_s**2 / (absf*hvel**2 + 4.0*hvel*u_s)
+  fk_tau = coef * 0.0625 * (absf + 2.0*mixrate) / (absf**2 + mixrate**2)
+end function fk_tau
 
 !> The change in mu() across a layer of a mixed layer, for the layers of the column at the face, where the layers
 !! each have the thickness hk [m] and the mixed layer is mld [m] thick.
@@ -734,12 +753,24 @@ subroutine test_growth_time(error)
   call check_real(error, growth_time(u, h, f, vk, 1.0e-30, coef), tau, more="growth_time with a tiny viscosity", &
                   thr=rel_tol, rel=.true.)
   ! A laminar viscosity that dominates sets the mixing rate pi**2 Kv / h**2, much greater than f, so that the
-  ! timescale is coef / (8 m).
+  ! timescale approaches coef / (8 m).
   Kv = 1.0e3
   m = 9.8696*Kv / h**2
   call check_real(error, growth_time(u, h, f, vk, Kv, coef), coef / (8.0*m), &
-                  more="growth_time with a large viscosity", &
+                  more="growth_time with a large viscosity approaches coef / (8 m)", &
                   thr=1.0e-2, rel=.true.)
+  ! With rotation and a laminar viscosity, the mixing rate is pi**2 Kv_eff / h**2 with the sum of the viscosities
+  ! Kv_eff = Kv + vonKar u*^2 h / (f h + 4 u*), in the Fox-Kemper expression for the timescale.  This is checked for
+  ! the large viscosity and for one that is comparable to the turbulent viscosity (about 4e-3 m2 s-1 here).
+  Kv_eff = 9.8696 * (Kv + vk*u**2*h / (f*h + 4.0*u))
+  m = Kv_eff / h**2
+  call check_real(error, growth_time(u, h, f, vk, Kv, coef), coef * 0.0625 * (f + 2.0*m) / (f**2 + m**2), &
+                  more="growth_time with a large viscosity and rotation", thr=1.0e-12, rel=.true.)
+  Kv = 3.0e-3
+  Kv_eff = 9.8696 * (Kv + vk*u**2*h / (f*h + 4.0*u))
+  m = Kv_eff / h**2
+  call check_real(error, growth_time(u, h, f, vk, Kv, coef), coef * 0.0625 * (f + 2.0*m) / (f**2 + m**2), &
+                  more="growth_time with a moderate viscosity and rotation", thr=1.0e-12, rel=.true.)
   ! Without rotation the timescale is coef h**2 / (8 Kv_eff) with Kv_eff = pi**2 (Kv + vonKar h u / 4).
   Kv = 1.0e-2
   Kv_eff = 9.8696 * (Kv + 0.25*vk*h*u)
@@ -1262,7 +1293,8 @@ end subroutine test_bml
 !! depth, the friction velocity and the surface buoyancy flux, from psi = Cr ds dy f h (H**2) (db/dx) / w'u', where
 !! w'u' = max((mstar u*^3 + nstar w*^3)^(2/3), min_wstar2) and w*^3 = max(0, -B0) BLD.  The momentum flux is divided
 !! by the factor wp_fac, which is 1 unless the model is not Boussinesq and has the specific volume.
-real function bodner_psi(fx, CS, dir, I, j, hbig, hsmall, ustar, bflux, bld, rho_a, rho_b, enhance, wp_fac, cr)
+real function bodner_psi(fx, CS, dir, I, j, hbig, hsmall, ustar, bflux, bld, rho_a, rho_b, enhance, wp_fac, cr, &
+                         wpup_in)
   type(test_fixture_type),     intent(in) :: fx     !< The model setup
   type(mixedlayer_restrat_CS), intent(in) :: CS     !< The control structure
   integer,                     intent(in) :: dir    !< 1 for a zonal face and 2 for a meridional face
@@ -1279,6 +1311,8 @@ real function bodner_psi(fx, CS, dir, I, j, hbig, hsmall, ustar, bflux, bld, rho
                                                     !! by waves [nondim]
   real,              optional, intent(in) :: wp_fac !< A factor that divides the momentum flux [nondim]
   real,              optional, intent(in) :: cr     !< The efficiency coefficient at the face, by default CS%Cr [nondim]
+  real,              optional, intent(in) :: wpup_in !< The momentum flux at the face, which is used in place of the
+                                                    !! one from ustar, bflux and bld if present [m2 s-2]
   ! Local variables
   real :: absf, wpup, grd_b, ds ! The Coriolis parameter [s-1], momentum flux [m2 s-2], buoyancy gradient [s-2]
                                 ! and combination of grid spacings [m2]
@@ -1287,6 +1321,7 @@ real function bodner_psi(fx, CS, dir, I, j, hbig, hsmall, ustar, bflux, bld, rho
   absf = absf_face(fx, dir, i, j)
   wpup = max((CS%mstar * (enhance*ustar)**3 + CS%nstar * (max(0.0, -bflux) * bld))**(2.0/3.0), &
              CS%min_wstar2 * (fx%US%Z_to_m * fx%US%s_to_T)**2)
+  if (present(wpup_in)) wpup = wpup_in
   if (present(wp_fac)) wpup = wpup * wp_fac
   if (dir == 1) then
     grd_b = dbuoy(fx, rho_a, rho_b) * (fx%G%IdxCu(I,j) * fx%US%m_to_L)
@@ -1346,10 +1381,13 @@ subroutine test_bodner(error)
       'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', &
                                                    'MLE%CR = 0.1']))
   call init_restrat(fx, CS, restart_CS, used)
+  ! The convective velocity uses the boundary layer depth, BLD, which is set to 60 m here so that it differs from the
+  ! 40 m mixed layer thickness h_MLD that sets the other depths.
   call set_up_state(fx, st_c, 2, 0.1, 40.0)
+  st_c%BLD(:,:) = 60.0 * fx%US%m_to_Z
   allocate(st_c%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=B0*fx%US%m_to_Z**2*fx%US%T_to_s**3)
   call run_restrat(fx, st_c, CS, dt_s)
-  psi_c = bodner_psi(fx, CS, 1, i, j, 40.0, 40.0, ustar_m_s, B0, 40.0, st_c%rho(i,j,1), st_c%rho(i+1,j,1), 1.0)
+  psi_c = bodner_psi(fx, CS, 1, i, j, 40.0, 40.0, ustar_m_s, B0, 60.0, st_c%rho(i,j,1), st_c%rho(i+1,j,1), 1.0)
   call check_real(error, mks_flux(fx, st_c%uhtr(i,j,1)), a(1) * psi_c, &
                   more="Bodner transport with a convective buoyancy flux", thr=1.0e-8*abs(psi_c))
   call check(error, abs(psi_c) < abs(psi), .true., more="convection reduces the Bodner stream function")
@@ -1361,6 +1399,7 @@ subroutine test_bodner(error)
                                                   'MLE%CR = 0.1', 'MLE%ML_RESTRAT_ANSWER_DATE = 20230101']))
   call init_restrat(fx, CS, restart_CS, used)
   call set_up_state(fx, st, 2, 0.1, 40.0)
+  st%BLD(:,:) = 60.0 * fx%US%m_to_Z
   allocate(st%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=B0*fx%US%m_to_Z**2*fx%US%T_to_s**3)
   call run_restrat(fx, st, CS, dt_s)
   call check_real(error, mks_flux(fx, st%uhtr(i,j,1)), mks_flux(fx, st_c%uhtr(i,j,1)), &
@@ -1378,6 +1417,7 @@ subroutine test_bodner_filters(error)
   type(mle_state), target :: st
   real :: a1, b1, a2, b2, little_h, big_H ! Weights of the old running mean and new value for the two filters [nondim]
                                           ! and the expected boundary layer and mixed layer depths [m]
+  real :: wp_old, wp_new ! The momentum fluxes of the two calls [m2 s-2]
   integer :: i, j
   logical :: used
 
@@ -1393,8 +1433,10 @@ subroutine test_bodner_filters(error)
                   more="a deepening BLD resets its running mean instantly [m]", thr=1.0e-12, rel=.true.)
   call check_real(error, CS%MLD_filtered_slow(i,j) * fx%GV%H_to_m, 80.0, &
                   more="a deepening MLD resets its running mean instantly [m]", thr=1.0e-12, rel=.true.)
-  ! A shallower BLD is averaged with the decay time scales.
+  ! A shallower BLD is averaged with the decay time scales.  The friction velocity is also halved, so that the
+  ! momentum flux decreases, and its running mean must use the decay time scale of the BLD, not that of the MLD.
   st%h_MLD(:,:) = 40.0 * fx%GV%m_to_H
+  st%ustar(:,:) = 0.5*ustar_m_s * fx%US%m_to_Z*fx%US%T_to_s
   call run_restrat(fx, st, CS, dt_s)
   a1 = 3600.0 / (dt_s + 3600.0) ; b1 = dt_s / (dt_s + 3600.0)
   little_h = a1*80.0 + b1*40.0
@@ -1404,6 +1446,11 @@ subroutine test_bodner_filters(error)
                   more="a shoaling BLD follows the decay time scale [m]", thr=1.0e-9, rel=.true.)
   call check_real(error, CS%MLD_filtered_slow(i,j) * fx%GV%H_to_m, big_H, &
                   more="a shoaling MLD follows the decay time scale [m]", thr=1.0e-9, rel=.true.)
+  ! With no buoyancy flux the momentum flux is (mstar u*^3)^(2/3).
+  wp_old = (CS%mstar * ustar_m_s**3)**(2.0/3.0) ; wp_new = (CS%mstar * (0.5*ustar_m_s)**3)**(2.0/3.0)
+  call check_real(error, CS%wpup_filtered(i,j) * (fx%US%L_to_m * fx%GV%H_to_m * fx%US%s_to_T**2), &
+                  a1*wp_old + b1*wp_new, more="a decreasing momentum flux follows the BLD decay time scale [m2 s-2]", &
+                  thr=rel_tol, rel=.true.)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 end subroutine test_bodner_filters
 
@@ -1550,6 +1597,7 @@ subroutine test_zhang(error)
   type(MOM_restart_CS), pointer :: restart_CS
   type(mle_state), target :: st, st0
   real :: alpha, psi, dxi(5) ! The strain rate [s-1], stream function [m3 s-1], and the structure function changes
+  real :: aFac, bFac ! The weights of the old running mean and of the new value [nondim]
   integer :: i, j, k
   logical :: used
 
@@ -1640,6 +1688,16 @@ subroutine test_zhang(error)
                   thr=1.0e-12, rel=.true.)
   call check_real(error, CS%MSR_filtered(i,j) * fx%US%s_to_T, alpha, &
                   more="the Zhang strain running mean starts from the strain rate [s-1]", thr=rel_tol, rel=.true.)
+  ! A second call with a shallower mixed layer and twice the strain rate updates both running means with the weights
+  ! tau / (dt + tau) for the old mean and dt / (dt + tau) for the new value.
+  st%h_MLD(:,:) = 30.0 * fx%GV%m_to_H
+  call set_strain(fx, st, 2.0*alpha, 1)
+  call run_restrat(fx, st, CS, dt_s)
+  aFac = 86400.0 / (dt_s + 86400.0) ; bFac = dt_s / (dt_s + 86400.0)
+  call check_real(error, CS%MLD_filtered(i,j) * fx%GV%H_to_m, bFac*30.0 + aFac*40.0, &
+                  more="the Zhang MLD running mean after a second call [m]", thr=1.0e-12, rel=.true.)
+  call check_real(error, CS%MSR_filtered(i,j) * fx%US%s_to_T, bFac*(2.0*alpha) + aFac*alpha, &
+                  more="the Zhang strain running mean after a second call [s-1]", thr=rel_tol, rel=.true.)
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 end subroutine test_zhang
 
@@ -1851,20 +1909,27 @@ end subroutine set_non_boussinesq
 !> Run one of the schemes in a fresh fixture, with the state used for the tests, and return the final state.
 !! The kinds are 1: Fox-Kemper with the PBL mixed layer depth, 2: Fox-Kemper with a detected mixed layer depth,
 !! 3: Bodner with the PBL, 4: Bodner with a detected mixed layer, 5: Zhang with the PBL, 6: Zhang with a
-!! detected MLD and 7: Fox-Kemper with a bulk mixed layer.
-subroutine run_case(name, kind, extra, st, stanley, semi)
+!! detected MLD and 7: Fox-Kemper with a bulk mixed layer.  If merid is true, the density and the strain vary in the
+!! meridional direction.  If close_face is true, the face of closed_face_index is closed for the run, as a land or open
+!! boundary face would be, by setting both of the masks that the schemes use there to zero.
+subroutine run_case(name, kind, extra, st, stanley, semi, merid, close_face)
   character(len=*),        intent(in)  :: name   !< A unique name for the test
   integer,                 intent(in)  :: kind   !< The scheme to run
   character(len=*),        intent(in)  :: extra(:) !< Further lines of MOM_input text
   type(mle_state), target, intent(out) :: st     !< The final state
   logical,       optional, intent(in)  :: stanley !< If true, use the Stanley parameterization with zero variance
   logical,       optional, intent(in)  :: semi    !< If true, run in semi-Boussinesq mode
+  logical,       optional, intent(in)  :: merid   !< If true, the gradients are meridional instead of zonal
+  logical,       optional, intent(in)  :: close_face !< If true, close the face given by closed_face_index
   ! Local variables
   type(test_fixture_type), target :: fx
   type(mixedlayer_restrat_CS), target :: CS
   type(MOM_restart_CS), pointer :: restart_CS
   character(len=60), allocatable :: lines(:)
-  logical :: used
+  real :: mask_save(2) ! The saved masks of the face that is closed, OBCmask and its product with the inverse
+                       ! spacing [nondim] and [L-1 ~> m-1]
+  logical :: used, mer, shut
+  integer :: i, j ! The indices of the face that is closed
 
   select case (kind)
     case (1) ; lines = [character(len=60) :: base_lines, 'MLE_USE_PBL_MLD = True', &
@@ -1886,10 +1951,22 @@ subroutine run_case(name, kind, extra, st, stanley, semi)
   call test_fixture_init(fx, name, lines)
   if (kind == 7) fx%GV%nkml = 2
   call init_restrat(fx, CS, restart_CS, used)
-  call set_up_state(fx, st, 2, 0.1, 40.0)
+  mer = .false. ; if (present(merid)) mer = merid
+  shut = .false. ; if (present(close_face)) shut = close_face
+  call set_up_state(fx, st, 2, 0.1, 40.0, merid=mer)
   if ((kind == 3) .or. (kind == 4)) &
     allocate(st%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=-1.0e-7*fx%US%m_to_Z**2*fx%US%T_to_s**3)
-  if ((kind == 5) .or. (kind == 6)) call set_strain(fx, st, 1.0e-5, 1)
+  if ((kind == 5) .or. (kind == 6)) call set_strain(fx, st, 1.0e-5, merge(2, 1, mer))
+  call closed_face_index(fx, mer, i, j)
+  if (shut) then
+    if (mer) then
+      mask_save(:) = [fx%G%OBCmaskCv(i,j), fx%G%IdyCv_OBCmask(i,j)]
+      fx%G%OBCmaskCv(i,j) = 0.0 ; fx%G%IdyCv_OBCmask(i,j) = 0.0
+    else
+      mask_save(:) = [fx%G%OBCmaskCu(i,j), fx%G%IdxCu_OBCmask(i,j)]
+      fx%G%OBCmaskCu(i,j) = 0.0 ; fx%G%IdxCu_OBCmask(i,j) = 0.0
+    endif
+  endif
   if (present(stanley)) then
     if (stanley) then
       allocate(st%varT(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), source=0.0)
@@ -1900,12 +1977,31 @@ subroutine run_case(name, kind, extra, st, stanley, semi)
     if (semi) call set_non_boussinesq(fx, .true., .true.)
   endif
   call run_restrat(fx, st, CS, dt_s)
+  if (shut) then
+    if (mer) then
+      fx%G%OBCmaskCv(i,j) = mask_save(1) ; fx%G%IdyCv_OBCmask(i,j) = mask_save(2)
+    else
+      fx%G%OBCmaskCu(i,j) = mask_save(1) ; fx%G%IdxCu_OBCmask(i,j) = mask_save(2)
+    endif
+  endif
   if (present(semi)) then
     if (semi) call set_non_boussinesq(fx, .false.)
   endif
   fx%GV%nkml = 0
   call restart_end(restart_CS) ; call test_fixture_end(fx)
 end subroutine run_case
+
+!> The indices of the face that run_case closes, a zonal face (I,j) between two interior columns of the middle row, or
+!! a meridional face (i,J) between the first two rows.
+subroutine closed_face_index(fx, merid, i, j)
+  type(test_fixture_type), intent(in)  :: fx    !< The model setup
+  logical,                 intent(in)  :: merid !< If true, return a meridional face, otherwise a zonal face
+  integer,                 intent(out) :: i     !< The i-index of the face
+  integer,                 intent(out) :: j     !< The j-index of the face
+
+  i = fx%G%isc + 1 ; j = fx%G%jsc + 1
+  if (merid) j = fx%G%jsc
+end subroutine closed_face_index
 
 !> Check that the Stanley parameterization of the subgrid variance, which does nothing with a linear equation of state
 !! and no variance, gives the same answers as the plain calculation of the density.
@@ -2082,36 +2178,254 @@ subroutine test_bodner_files(error)
   call remove_files(files)
 end subroutine test_bodner_files
 
-!> Check that there is no Bodner transport across a face that is closed, as at a land boundary or an open boundary.
-subroutine test_bodner_closed(error)
+!> Check that each scheme puts no transport across a face that is closed, as at a land boundary or an open boundary,
+!! for zonal and meridional faces, and that closing the face changes no other transport.  The Fox-Kemper and bulk
+!! mixed layer schemes close faces through IdxCu_OBCmask and IdyCv_OBCmask, and the Bodner and Zhang schemes through
+!! OBCmaskCu and OBCmaskCv.  The transports are worked out from the state before any thicknesses change, so the
+!! transports across the other faces must be identical to those of a run with the face open.
+subroutine test_closed_faces(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(mle_state), target :: st_r, st_c ! The states of the runs with the face open and closed
+  integer, parameter :: kinds(4) = [1, 7, 3, 5] ! Fox-Kemper, bulk mixed layer, Bodner and Zhang
+  character(len=10), parameter :: names(4) = [character(len=10) :: "FK", "BML", "Bodner", "Zhang"] ! For messages
+  character(len=40) :: desc ! A description of the case
+  integer :: fi(2), fj(2) ! The indices of the zonal and meridional faces that are closed
+  integer :: n, dir, i, j
+
+  call test_fixture_init(fx, "mlr_closed_idx", base_lines)
+  call closed_face_index(fx, .false., fi(1), fj(1)) ; call closed_face_index(fx, .true., fi(2), fj(2))
+  call test_fixture_end(fx)
+  do n=1,4 ; do dir=1,2
+    i = fi(dir) ; j = fj(dir)
+    desc = trim(names(n))//merge(" meridional", " zonal     ", dir == 2)
+    call run_case("mlr_closed_ref", kinds(n), [character(len=60) ::], st_r, merid=(dir == 2))
+    call run_case("mlr_closed", kinds(n), [character(len=60) ::], st_c, merid=(dir == 2), close_face=.true.)
+    if (dir == 1) then
+      call check(error, maxval(abs(st_r%uhtr(i,j,:))) > 0.0, .true., &
+                 more=trim(desc)//": there is a transport across the face when it is open")
+      call check_real(error, maxval(abs(st_c%uhtr(i,j,:))), 0.0, thr=0.0, &
+                      more=trim(desc)//": no transport across a closed face")
+      st_c%uhtr(i,j,:) = st_r%uhtr(i,j,:)
+    else
+      call check(error, maxval(abs(st_r%vhtr(i,j,:))) > 0.0, .true., &
+                 more=trim(desc)//": there is a transport across the face when it is open")
+      call check_real(error, maxval(abs(st_c%vhtr(i,j,:))), 0.0, thr=0.0, &
+                      more=trim(desc)//": no transport across a closed face")
+      st_c%vhtr(i,j,:) = st_r%vhtr(i,j,:)
+    endif
+    call check_real(error, maxval(abs(st_c%uhtr - st_r%uhtr)) + maxval(abs(st_c%vhtr - st_r%vhtr)), 0.0, thr=0.0, &
+                    more=trim(desc)//": the transports across the other faces do not change")
+  enddo ; enddo
+end subroutine test_closed_faces
+
+!> Check that the thickness limiters of all four schemes draw on the cell that the water leaves.  The time step is so
+!! long and the restratification so strong that the transports are limited by the volume of the layers, and the upper
+!! layer of the cell that the upper layer transport leaves is 10 m thick, while the other layers are 20 m thick.  The
+!! density is the same throughout each column (nuni = 5), so that the thin layer does not change the buoyancy.  With
+!! the dense water to the east, the upper layer moves east and the limit is a quarter of the volume of the thin layer
+!! of the western cell; with the dense water to the west, it is that of the eastern cell.  For each scheme the upper
+!! layer is the one that sets the limit, as the other layers have more volume and smaller shape factors.
+subroutine test_limiter_sides(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(mixedlayer_restrat_CS), target :: CS
   type(MOM_restart_CS), pointer :: restart_CS
   type(mle_state), target :: st
-  real :: psi, a(5) ! The stream function [m3 s-1] and the transport shape [nondim]
-  real :: mask_u, mask_v ! The saved masks of the faces that are closed [nondim]
+  real :: avail    ! A quarter of the volume above the minimum thickness of the thin layer, divided by the time step
+                   ! [m3 s-1]
+  real :: psi_free ! The magnitude of the stream function without the limit [m3 s-1]
+  real :: sgn      ! The expected sign of the upper layer transport [nondim]
+  real :: drho     ! The coefficient of the zonal density variation [kg m-3]
+  real, parameter :: dt_lim = 1.0e6 ! A long time step, so that the limit is reached [s]
+  real, parameter :: h_thin = 10.0  ! The thickness of the thin upper layer [m]
+  character(len=60), allocatable :: lines(:)
+  character(len=10), parameter :: names(4) = [character(len=10) :: "FK", "BML", "Bodner", "Zhang"] ! For messages
+  character(len=40) :: desc ! A description of the case
+  integer :: i, j, it, n, side
+  logical :: used
+
+  do n=1,4 ; do side=1,2
+    select case (n)
+      case (1, 2) ; lines = [character(len=60) :: base_lines, 'MLE_USE_PBL_MLD = True', &
+                             'FOX_KEMPER_ML_RESTRAT_COEF = 100.0']
+      case (3) ; lines = [character(len=60) :: base_lines, 'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', &
+                          'MLE%CR = 0.1']
+      case default ; lines = [character(len=60) :: base_lines, 'MLE_USE_PBL_MLD = True', &
+                              'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0']
+    end select
+    desc = trim(names(n))//merge(", dense to the east", ", dense to the west", side == 1)
+    call test_fixture_init(fx, "mlr_limit", lines)
+    if (n == 2) fx%GV%nkml = 2
+    call init_restrat(fx, CS, restart_CS, used)
+    drho = 1.0 ; if (side == 2) drho = -1.0
+    call set_up_state(fx, st, 5, drho, 40.0)
+    i = fx%G%isc + 1 ; j = fx%G%jsc
+    it = i ; if (side == 2) it = i + 1
+    st%h(it,:,1) = h_thin * fx%GV%m_to_H
+    if (n == 3) allocate(st%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+    if (n == 4) call set_strain(fx, st, 1.0e-5, 1)
+    call run_restrat(fx, st, CS, dt_lim)
+    fx%GV%nkml = 0
+    avail = 0.25 * (fx%G%areaT(it,j) * fx%US%L_to_m**2) * (h_thin - fx%GV%Angstrom_H*fx%GV%H_to_m) / dt_lim
+    sgn = 1.0 ; if (side == 2) sgn = -1.0
+    call check_real(error, mks_flux(fx, st%uhtr(i,j,1), dt_lim), sgn*avail, &
+                    more=trim(desc)//": the upper layer transport is limited by the thin layer it leaves", &
+                    thr=rel_tol, rel=.true.)
+    select case (n)
+      case (1) ; psi_free = fk_psi(fx, CS, 1, i, j, 100.0, 40.0, ustar_m_s, st%rho(i,j,1), st%rho(i+1,j,1))
+      case (2) ; psi_free = 0.5 * fk_psi(fx, CS, 1, i, j, 100.0, 40.0, ustar_m_s, st%rho(i,j,1), st%rho(i+1,j,1))
+      case (3) ; psi_free = bodner_psi(fx, CS, 1, i, j, 40.0, 40.0, ustar_m_s, 0.0, 40.0, st%rho(i,j,1), &
+                                       st%rho(i+1,j,1), 1.0)
+      case default ; psi_free = zhang_psi(fx, 1, i, j, 1.0e-5, 1.0, 4.0, 1.27e-5, 40.0, st%rho(i,j,1), st%rho(i+1,j,1))
+    end select
+    call check(error, abs(psi_free) > 10.0*avail, .true., &
+               more=trim(desc)//": the transport without the limit would be much larger than the limit")
+    call check(error, minval(st%h(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,:)) > 0.0, .true., &
+               more=trim(desc)//": thicknesses stay positive")
+    call restart_end(restart_CS) ; call test_fixture_end(fx)
+  enddo ; enddo
+end subroutine test_limiter_sides
+
+!> Check that the Fox-Kemper and Bodner schemes average the mixed layer depths, friction velocities, layer thicknesses
+!! and (for Fox-Kemper) the resolution function Rd/dx of the two cells to the face between them.  These all vary from
+!! cell to cell, linearly in i, while the density of each column is uniform with depth, so that the buoyancy of the
+!! mixed layer does not depend on its depth.  Rd/dx exceeds 1 next to two of the faces, where the face average is
+!! capped at 1.
+subroutine test_face_averages(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(mixedlayer_restrat_CS), target :: CS
+  type(MOM_restart_CS), pointer :: restart_CS
+  type(mle_state), target :: st
+  real, allocatable :: mld_m(:) ! The mixed layer thickness of each column [m]
+  real, allocatable :: hk_m(:)  ! The thickness of the layers of each column [m]
+  real, allocatable :: us_m(:)  ! The friction velocity of each column [m s-1]
+  real, allocatable :: rd(:)    ! The ratio of the deformation radius to the grid spacing of each column [nondim]
+  real, allocatable :: wp(:)    ! The Bodner momentum flux of each column [m2 s-2]
+  real :: hvel, us, hav, fac ! The face averages of the mixed layer thickness [m], friction velocity [m s-1] and layer
+                             ! thickness [m], and the factor by which the front length scales the transport [nondim]
+  real :: psi, a(5) ! The stream function [m3 s-1] and the shape of the transports [nondim]
+  real :: di ! The distance from the first column in grid points [nondim]
+  integer :: i, j, k, scheme
+  logical :: used
+
+  do scheme=1,2
+    if (scheme == 1) then
+      call test_fixture_init(fx, "mlr_face_fk", ([character(len=60) :: base_lines, 'MLE_USE_PBL_MLD = True', &
+          'FOX_KEMPER_ML_RESTRAT_COEF = 0.01', 'MLE_FRONT_LENGTH = 10000.0']))
+    else
+      call test_fixture_init(fx, "mlr_face_bod", ([character(len=60) :: base_lines, 'MLE_USE_PBL_MLD = True', &
+          'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1']))
+    endif
+    call init_restrat(fx, CS, restart_CS, used)
+    call set_up_state(fx, st, 5, merge(1.0, 0.1, scheme == 1), 40.0)
+    allocate(mld_m(fx%G%isd:fx%G%ied), hk_m(fx%G%isd:fx%G%ied), us_m(fx%G%isd:fx%G%ied), rd(fx%G%isd:fx%G%ied), &
+             wp(fx%G%isd:fx%G%ied))
+    do i=fx%G%isd,fx%G%ied
+      di = real(i - fx%G%isc)
+      mld_m(i) = 40.0 + 4.0*di ; hk_m(i) = 20.0 + di ; us_m(i) = ustar_m_s * (1.0 + 0.1*di)
+      rd(i) = max(0.1, 0.4 + 0.3*di)
+      wp(i) = (CS%mstar * us_m(i)**3)**(2.0/3.0)
+    enddo
+    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+      st%h(i,j,:) = hk_m(i) * fx%GV%m_to_H
+      st%h_MLD(i,j) = mld_m(i) * fx%GV%m_to_H
+      st%BLD(i,j) = mld_m(i) * fx%US%m_to_Z
+      st%ustar(i,j) = us_m(i) * fx%US%m_to_Z * fx%US%T_to_s
+    enddo ; enddo
+    if (scheme == 1) then
+      allocate(st%VarMix%Rd_dx_h(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+      do j=fx%G%jsd,fx%G%jed ; st%VarMix%Rd_dx_h(:,j) = rd(:) ; enddo
+    else
+      allocate(st%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+    endif
+    call run_restrat(fx, st, CS, dt_s)
+    do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
+      hvel = 0.5*(mld_m(i) + mld_m(i+1)) ; us = 0.5*(us_m(i) + us_m(i+1)) ; hav = 0.5*(hk_m(i) + hk_m(i+1))
+      if (scheme == 1) then
+        fac = (sqrt(0.5*(fx%G%dxCu(i,j)**2 + fx%G%dyCu(i,j)**2)) * fx%US%L_to_m / 1.0e4) * &
+              min(1.0, 0.5*(rd(i) + rd(i+1)))
+        psi = fac * fk_psi(fx, CS, 1, i, j, coef_fk, hvel, us, st%rho(i,j,1), st%rho(i+1,j,1))
+      else
+        psi = bodner_psi(fx, CS, 1, i, j, hvel, hvel, us, 0.0, hvel, st%rho(i,j,1), st%rho(i+1,j,1), 1.0, &
+                         wpup_in=0.5*(wp(i) + wp(i+1)))
+      endif
+      call layer_shape(5, hav, hvel, 0.0, a)
+      do k=1,5
+        call check_real(error, mks_flux(fx, st%uhtr(i,j,k)), a(k)*psi, thr=1.0e-8*abs(psi), &
+                        more=merge("Fox-Kemper", "Bodner    ", scheme == 1)//" transport with face averages, face "// &
+                             to_string(i-fx%G%isc)//", layer "//to_string(k))
+      enddo
+    enddo ; enddo
+    deallocate(mld_m, hk_m, us_m, rd, wp)
+    call restart_end(restart_CS) ; call test_fixture_end(fx)
+  enddo
+end subroutine test_face_averages
+
+!> Check the Zhang et al. scheme with a shear strain, with a Coriolis parameter that is below ZHANG23%F_MIN, and the
+!! running means of the mixed layer depth and the strain rate after a second call.
+subroutine test_zhang_more(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(mixedlayer_restrat_CS), target :: CS
+  type(MOM_restart_CS), pointer :: restart_CS
+  type(mle_state), target :: st
+  real :: a_u, a_v ! The shear rates du/dy and dv/dx [s-1]
+  real :: msr ! The expected mixed-layer strain rate at the face [s-1]
+  real :: psi, dxi(5) ! The stream function [m3 s-1] and the changes in the structure function [nondim]
+  real :: wsum ! The sum of the masks of the four corners of a column [nondim]
   integer :: i, j, k
   logical :: used
 
-  call test_fixture_init(fx, "mlr_bod_closed", ([character(len=60) :: base_lines, &
-      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = BODNER23', 'MLE%CR = 0.1']))
+  ! A zonal velocity that varies with y and a meridional velocity that varies with x give the shear strain
+  ! du/dy + dv/dx = a_u + a_v, with no normal strain.  The shear strain is found at the corners where the mask is 1 and
+  ! is zero at the corners on the walls to the north and south, and it is averaged from the four corners of each
+  ! column, so the strain rate is a_u + a_v in the middle row and half of that in the rows next to the walls.
+  a_u = 0.75e-5 ; a_v = 0.25e-5
+  call test_fixture_init(fx, "mlr_zhang_shear", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0']))
   call init_restrat(fx, CS, restart_CS, used)
-  call set_up_state(fx, st, 2, 0.1, 40.0, merid=.true.)
-  allocate(st%bflux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
-  i = fx%G%isc + 1 ; j = fx%G%jsc + 1
-  mask_u = fx%G%OBCmaskCu(i,j) ; mask_v = fx%G%OBCmaskCv(i,j)
-  fx%G%OBCmaskCu(i,j) = 0.0 ; fx%G%OBCmaskCv(i,j) = 0.0
+  call set_up_state(fx, st, 2, 1.0, 40.0)
+  do k=1,fx%GV%ke
+    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%IsdB,fx%G%IedB
+      st%u(i,j,k) = (a_u * real(j) * (fx%G%dyCu(i,j) * fx%US%L_to_m)) * fx%US%m_s_to_L_T
+    enddo ; enddo
+    do j=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied
+      st%v(i,j,k) = (a_v * real(i) * (fx%G%dxCv(i,j) * fx%US%L_to_m)) * fx%US%m_s_to_L_T
+    enddo ; enddo
+  enddo
   call run_restrat(fx, st, CS, dt_s)
-  fx%G%OBCmaskCu(i,j) = mask_u ; fx%G%OBCmaskCv(i,j) = mask_v
-  call check_real(error, maxval(abs(st%vhtr(i,j,:))), 0.0, more="no transport across a closed meridional face", thr=0.0)
-  call layer_shape(5, layer_m, 40.0, 0.0, a)
-  psi = bodner_psi(fx, CS, 2, i, j-1, 40.0, 40.0, ustar_m_s, 0.0, 40.0, st%rho(i,j-1,1), st%rho(i,j,1), 1.0)
-  do k=1,5
-    call check_real(error, mks_flux(fx, st%vhtr(i,j-1,k)), a(k)*psi, more="transport across an open face next to it", &
-                    thr=1.0e-8*abs(psi))
+  call zhang_dxi(40.0, dxi)
+  i = fx%G%isc + 1
+  do j=fx%G%jsc,fx%G%jec
+    wsum = (fx%G%mask2dBu(i,j) + fx%G%mask2dBu(i-1,j-1)) + (fx%G%mask2dBu(i-1,j) + fx%G%mask2dBu(i,j-1))
+    msr = (a_u + a_v) * (0.25 * wsum)
+    psi = zhang_psi(fx, 1, i, j, msr, 1.0, 4.0, 1.27e-5, 40.0, st%rho(i,j,1), st%rho(i+1,j,1))
+    call check(error, abs(psi) > 0.0, .true., more="the shear strain drives the Zhang scheme, row "//to_string(j))
+    do k=1,5
+      call check_real(error, mks_flux(fx, st%uhtr(i,j,k)), dxi(k) * psi, thr=1.0e-8*abs(psi), &
+                      more="Zhang transport driven by a shear strain, row "//to_string(j-fx%G%jsc)//", layer "// &
+                           to_string(k))
+    enddo
   enddo
   call restart_end(restart_CS) ; call test_fixture_end(fx)
-end subroutine test_bodner_closed
+
+  ! A Coriolis parameter of about 1e-4 s-1, below ZHANG23%F_MIN = 2e-4 s-1, is replaced by F_MIN.
+  call test_fixture_init(fx, "mlr_zhang_fmin", ([character(len=60) :: base_lines, &
+      'MLE_USE_PBL_MLD = True', 'RESTRAT_SCHEME = ZHANG23', 'ZHANG23%C_Z = 1.0', 'ZHANG23%F_MIN = 2.0e-4']))
+  call init_restrat(fx, CS, restart_CS, used)
+  call set_up_state(fx, st, 2, 1.0, 40.0)
+  call set_strain(fx, st, 1.0e-5, 1)
+  call run_restrat(fx, st, CS, dt_s)
+  i = fx%G%isc + 1 ; j = fx%G%jsc
+  call check(error, abs(fx%G%CoriolisBu(i,j)) * fx%US%s_to_T < 2.0e-4, .true., more="f is below ZHANG23%F_MIN")
+  psi = zhang_psi(fx, 1, i, j, 1.0e-5, 1.0, 4.0, 2.0e-4, 40.0, st%rho(i,j,1), st%rho(i+1,j,1))
+  do k=1,5
+    call check_real(error, mks_flux(fx, st%uhtr(i,j,k)), dxi(k) * psi, thr=1.0e-8*abs(psi), &
+                    more="Zhang transport with f below ZHANG23%F_MIN, layer "//to_string(k))
+  enddo
+  call restart_end(restart_CS) ; call test_fixture_end(fx)
+end subroutine test_zhang_more
 
 end module MOM_mixed_layer_restrat_driver_tests
