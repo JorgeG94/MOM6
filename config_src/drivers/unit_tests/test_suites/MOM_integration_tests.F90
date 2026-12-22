@@ -372,7 +372,10 @@ subroutine test_layered(error)
   call check(error, res%saw_unsynced, more="layered: not synchronized between dynamics and thermodynamics calls")
 end subroutine test_layered
 
-!> The description of the ALE z* run with split RK2, ePBL and many optional parameterizations
+!> The description of the ALE z* run with split RK2, ePBL and many optional parameterizations.  Without variable
+!! mixing, tracer_hordiff never sets KhTr_use_vert_struct, and it tests it in the neutral diffusion branch (issue
+!! #7): if the undefined flag is true, as it is in some optimized builds, the runs that use this description crash
+!! reading the unallocated VarMix%khtr_struct.
 function ale_spec(name, rescaled) result(spec)
   character(len=*), intent(in) :: name !< The name of the run
   logical, intent(in) :: rescaled !< If true, the model's internal units are rescaled from MKS

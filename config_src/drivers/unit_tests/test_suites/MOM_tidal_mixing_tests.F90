@@ -143,6 +143,15 @@ subroutine begin(fx, c, name, params, no_h2, h2_scale, lee, amp, tide_E, pre_fil
   real :: scale_h2 ! The factor for the roughness [nondim]
 
   c = fresh
+  ! The profile codes have no default, and tidal_mixing_init does not set Int_tide_profile with the CVMix Simmons
+  ! scheme, but it then tests it for POLZIN_09 (#270), so whether it stops depends on the memory.
+  ! They are given a value that is neither profile, so that the tests do not depend on it.  The tests of the other
+  ! schemes check that the initialization sets the profile.
+  c%CS%Int_tide_profile = 0 ; c%CS%Lee_wave_profile = 0
+  ! For the CVMix Schmittner scheme, CVMix_init_tidal does not store the depth cutoff (MIN_ZBOT_ITIDES) in
+  ! c%CS%CVMix_tidal_params, so the scheme compares the ocean depth with an undefined cutoff (#271)
+  ! and the Schmittner tests pass only while that memory holds a cutoff that is not deeper than the column.  The
+  ! cutoff can only be set with the CVMix module, which the suites do not use.
   write_h2 = .true. ; if (present(no_h2)) write_h2 = .not.no_h2
   scale_h2 = 1.0 ; if (present(h2_scale)) scale_h2 = h2_scale
   if (write_h2) then
