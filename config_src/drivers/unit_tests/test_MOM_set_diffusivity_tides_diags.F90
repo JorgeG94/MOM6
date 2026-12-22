@@ -1,5 +1,6 @@
-!> Run the tests of the internal tide mixing of the diffusivity driver with its diagnostics of the tidal mixing
-!! and the bottom boundary layer registered, so that the driver stores and posts them
+!> Run the test of the low-mode internal tide mixing of the diffusivity driver with its diagnostics of the tidal
+!! mixing and the bottom boundary layer registered, so that the driver stores and posts them.  The posted diffusivities
+!! and profiles of the mechanisms and the bottom boundary layer index and thickness are read back.
 program test_MOM_set_diffusivity_tides_diags
 
 use MOM_set_diffusivity_tides_tests, only : collect_lowmode_test, n_max_cases
