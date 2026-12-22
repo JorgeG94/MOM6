@@ -1,0 +1,21 @@
+! This file is part of MOM6, the Modular Ocean Model version 6.
+! See the LICENSE file for licensing information.
+! SPDX-License-Identifier: Apache-2.0
+
+!> Driver for the unit tests of the thickness-weighted means of the vertex diffusivities in the vertex driver of
+!! the Jackson, Hallberg and Legg shear-driven mixing parameterization.  These are kept apart from the other
+!! tests of the drivers because VERTEX_SHEAR_THICKNESS_MEAN accesses arrays beyond their bounds (#139), which
+!! stops a build with bounds checking.
+program test_MOM_kappa_shear_driver_thickness_mean
+
+use MOM_kappa_shear_driver_tests, only : collect_thickness_mean_tests
+use MOM_test_fixture, only : test_infra_end, test_infra_init
+use MOM_testdrive_utils, only : run_unit_test_driver
+
+implicit none
+
+call test_infra_init()
+call run_unit_test_driver(collect_thickness_mean_tests, "test_MOM_kappa_shear_driver_thickness_mean")
+call test_infra_end()
+
+end program test_MOM_kappa_shear_driver_thickness_mean

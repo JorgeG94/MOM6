@@ -1,3 +1,7 @@
+! This file is part of MOM6, the Modular Ocean Model version 6.
+! See the LICENSE file for licensing information.
+! SPDX-License-Identifier: Apache-2.0
+
 !> Run the tests of the kappa shear drivers in non-Boussinesq mode
 program test_MOM_kappa_shear_driver_nonbous
 
