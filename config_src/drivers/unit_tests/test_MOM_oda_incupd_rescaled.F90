@@ -2,7 +2,7 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
-!> Driver for the unit tests of the sponges of the ALE mode, with dimensional rescaling of the grid,
+!> Driver for the unit tests of the incremental update of data assimilation, with dimensional rescaling of the grid,
 !! so that the tests check that the results in MKS units do not depend on the units.
 program test_MOM_oda_incupd_rescaled
 
