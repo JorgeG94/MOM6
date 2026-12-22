@@ -21,7 +21,7 @@ use MOM_testdrive_utils, only : check, check_real, check_real_array, to_string
 
 implicit none ; private
 
-public :: collect_tests
+public :: collect_tests, collect_zero_thickness_tests
 
 integer, parameter :: NZ_COL = 5 !< The number of layers in the columns used by the kernel tests
 real, parameter :: dt_s = 1000.0 !< The time step used in the kernel tests [s]
@@ -56,6 +56,14 @@ subroutine collect_tests(tests)
     new_unittest("sumSWoverBands agrees with absorbRemainingSW", test_sum_vs_absorb), &
     new_unittest("sumSWoverBands weak flux with old and new answers", test_sum_weak) ]
 end subroutine collect_tests
+
+!> Collect the test of sumSWoverBands with a layer of zero thickness, which fails on purpose until the
+!! issue it cites is fixed.
+subroutine collect_zero_thickness_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("sumSWoverBands flux below a layer of zero thickness", test_sum_zero_thickness) ]
+end subroutine collect_zero_thickness_tests
 
 !> Allocate a 2-d array that spans the data domain, and fill it with a constant
 subroutine alloc_2d(G, a, val)
@@ -147,6 +155,22 @@ subroutine test_single_exp(error)
 
   call opacity_end(CS, optics)
   call test_fixture_end(fx)
+
+  ! With PEN_SW_SCALE = 0 (the default) nothing penetrates, even with a nonzero PEN_SW_FRAC, and the opacity is that
+  ! of a tenth of an Angstrom.
+  call test_fixture_init(fx, "opac_single0", [character(len=60) :: 'VAR_PEN_SW = False', &
+      'EXP_OPACITY_SCHEME = "SINGLE_EXP"', 'PEN_SW_SCALE = 0.0', 'PEN_SW_FRAC = 0.4', 'PEN_SW_NBANDS = 1'])
+  call opacity_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS, optics)
+  call alloc_2d(fx%G, sw_total, 250.0*fx%US%W_m2_to_QRZ_T)
+  optics%sw_pen_band(:,:,:) = 7.0
+  call set_opacity(optics, sw_total, no_sw, no_sw, no_sw, no_sw, fx%G, fx%GV, fx%US, CS)
+  call check(error, all(optics%sw_pen_band(1,fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec) == 0.0), &
+             more="nothing penetrates with PEN_SW_SCALE = 0")
+  call check_real(error, optics%opacity_band(1,fx%G%isc,fx%G%jsc,2) * fx%US%m_to_Z, &
+                  1.0 / (0.1 * fx%GV%Angstrom_Z * fx%US%Z_to_m), thr=1.0e-12, rel=.true., &
+                  more="the opacity with PEN_SW_SCALE = 0 is that of a tenth of an Angstrom [m-1]")
+  call opacity_end(CS, optics)
+  call test_fixture_end(fx)
 end subroutine test_single_exp
 
 !> A double exponential scheme splits the total into two bands by SW_1ST_EXP_RATIO, each with its own scale.
@@ -177,6 +201,21 @@ subroutine test_double_exp(error)
   call set_opacity(optics, sw_total, no_sw, no_sw, no_sw, no_sw, fx%G, fx%GV, fx%US, CS)
   call check_real_array(error, optics%sw_pen_band(:,i,j), [0.0, 0.0], thr=0.0, &
                         more="no penetrating flux in either band without a shortwave flux")
+  call opacity_end(CS, optics)
+  call test_fixture_end(fx)
+
+  ! With PEN_SW_SCALE = 0 nothing penetrates in either band, even though the second scale is not zero.
+  call test_fixture_init(fx, "opac_double0", [character(len=60) :: 'VAR_PEN_SW = False', &
+      'EXP_OPACITY_SCHEME = "DOUBLE_EXP"', 'PEN_SW_SCALE = 0.0', 'PEN_SW_SCALE_2ND = 50.0', &
+      'SW_1ST_EXP_RATIO = 0.3', 'PEN_SW_NBANDS = 2'])
+  call opacity_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS, optics)
+  call alloc_2d(fx%G, sw_total, 180.0*fx%US%W_m2_to_QRZ_T)
+  optics%sw_pen_band(:,:,:) = 7.0
+  call set_opacity(optics, sw_total, no_sw, no_sw, no_sw, no_sw, fx%G, fx%GV, fx%US, CS)
+  call check(error, all(optics%sw_pen_band(:,fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec) == 0.0), &
+             more="nothing penetrates in either band with PEN_SW_SCALE = 0")
+  call check_real(error, optics%opacity_band(2,i,j,3) * fx%US%m_to_Z, 0.02, thr=1.0e-13, &
+                  more="the second band still has the second scale [m-1]")
   call opacity_end(CS, optics)
   call test_fixture_end(fx)
 end subroutine test_double_exp
@@ -269,6 +308,8 @@ subroutine test_manizza_multiband(error)
                   more="the fourth band has the properties of the third [m-1]")
 
   allocate(chl(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), source=0.3)
+  ! The chlorophyll increases with depth, so that the opacity of each layer is from its own chlorophyll.
+  do k=1,fx%GV%ke ; chl(:,:,k) = 0.3 * (1.0 + 0.5*real(k-1)) ; enddo
   call alloc_2d(fx%G, no_sw)
   call alloc_2d(fx%G, vis_dir, 30.0*fx%US%W_m2_to_QRZ_T) ; call alloc_2d(fx%G, vis_dif, 20.0*fx%US%W_m2_to_QRZ_T)
   call alloc_2d(fx%G, nir_dir, 25.0*fx%US%W_m2_to_QRZ_T) ; call alloc_2d(fx%G, nir_dif, 5.0*fx%US%W_m2_to_QRZ_T)
@@ -279,6 +320,10 @@ subroutine test_manizza_multiband(error)
   do k=1,fx%GV%ke
     call check_real(error, optics%opacity_band(4,i,j,k) * fx%US%m_to_Z, 2.86, thr=1.0e-12, &
                     more="opacity of the fourth band [m-1]")
+    call check_real(error, optics%opacity_band(1,i,j,k) * fx%US%m_to_Z, 0.0232 + 0.074 * chl(i,j,k)**0.674, &
+                    thr=1.0e-12, more="blue opacity from the chlorophyll of each layer [m-1]")
+    call check_real(error, optics%opacity_band(2,i,j,k) * fx%US%m_to_Z, 0.225 + 0.037 * chl(i,j,k)**0.629, &
+                    thr=1.0e-12, more="red opacity from the chlorophyll of each layer [m-1]")
   enddo
   call opacity_end(CS, optics)
   call test_fixture_end(fx)
@@ -323,6 +368,16 @@ subroutine test_morel_chl3d(error)
                   thr=1.0e-12, rel=.true., more="penetrating flux from visible direct plus diffuse [W m-2]")
   call check_real(error, optics%opacity_band(2,i,j,4) * fx%US%m_to_Z, morel_opacity_mks(chl(i,j,1)), &
                   thr=1.0e-12, rel=.true., more="uniform chlorophyll gives the surface opacity at every depth [m-1]")
+  ! A land point has the land opacity in every band and layer, and no penetrating flux.
+  fx%G%mask2dT(i,j) = 0.0
+  call set_opacity(optics, sw_total, no_sw, no_sw, no_sw, no_sw, fx%G, fx%GV, fx%US, CS, chl_3d=chl)
+  fx%G%mask2dT(i,j) = 1.0
+  call check(error, all(optics%opacity_band(:,i,j,:) == CS%opacity_land_value), &
+             more="Morel opacity over land is OPACITY_LAND_VALUE")
+  call check_real(error, CS%opacity_land_value * fx%US%m_to_Z, 10.0, thr=1.0e-12, more="default land opacity [m-1]")
+  call check_real_array(error, optics%sw_pen_band(:,i,j), [0.0, 0.0], thr=0.0, more="no Morel flux over land")
+  call check_real(error, optics%opacity_band(1,i+1,j,3) * fx%US%m_to_Z, morel_opacity_mks(chl(i+1,j,3)), &
+                  thr=1.0e-12, rel=.true., more="the neighbor of the land point has its Morel opacity [m-1]")
   call opacity_end(CS, optics)
   call test_fixture_end(fx)
 end subroutine test_morel_chl3d
@@ -337,8 +392,9 @@ subroutine test_ohlmann(error)
   real, pointer :: sw_total(:,:), no_sw(:,:), vis_dir(:,:), vis_dif(:,:), nir_dir(:,:), nir_dif(:,:) ! Shortwave
                                     ! inputs [Q R Z T-1 ~> W m-2]
   real, allocatable :: chl(:,:) ! The chlorophyll concentration [mg m-3]
+  real, allocatable :: chl3(:,:,:) ! A chlorophyll concentration that varies with depth [mg m-3]
   real :: A(2), B(2) ! The table coefficients [nondim] and decay scales [m-1] at a point
-  integer :: i, j
+  integer :: i, j, k
 
   call test_fixture_init(fx, "opac_ohlmann", [character(len=60) :: 'VAR_PEN_SW = True', &
       'OPACITY_SCHEME = "OHLMANN_03"', 'PEN_SW_NBANDS = 2'])
@@ -394,6 +450,18 @@ subroutine test_ohlmann(error)
   call check_real_array(error, optics%sw_pen_band(:,i+1,j), [0.0, 0.0], thr=0.0, more="no flux over land")
   call check_real_array(error, optics%opacity_band(:,i+1,j,2) * fx%US%m_to_Z, [10.0, 10.0], thr=1.0e-12, &
                         more="land opacity is OPACITY_LAND_VALUE [m-1]")
+  ! With 3-d chlorophyll, the fluxes are from the surface chlorophyll and the opacity of each layer is from its own.
+  allocate(chl3(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), source=0.0)
+  do k=1,fx%GV%ke ; chl3(:,:,k) = 0.05 * 3.0**(k-1) ; enddo
+  call set_opacity(optics, sw_total, vis_dir, vis_dif, nir_dir, nir_dif, fx%G, fx%GV, fx%US, CS, chl_3d=chl3)
+  A = lookup_ohlmann_swpen(chl3(i,j,1), optics)
+  call check_real_array(error, optics%sw_pen_band(:,i,j) * fx%US%QRZ_T_to_W_m2, 300.0*A, thr=1.0e-10, &
+                        more="fluxes with 3-d chlorophyll are from the surface chlorophyll [W m-2]")
+  do k=1,fx%GV%ke
+    B = lookup_ohlmann_opacity(chl3(i,j,k), optics)
+    call check_real_array(error, optics%opacity_band(:,i,j,k) * fx%US%m_to_Z, B, thr=1.0e-12, &
+                          more="opacities from the chlorophyll of each layer [m-1]")
+  enddo
   call opacity_end(CS, optics)
   call test_fixture_end(fx)
 end subroutine test_ohlmann
@@ -565,7 +633,10 @@ subroutine absorb_column(error, fx, optics, nsw, h_m, kappa, pen_in, hlim_m, adj
     htot(:) = 0.0 ; Ttot(:) = 0.0
     if (present(htot_m)) htot(:) = htot_m * GV%m_to_H
     if (present(ksort)) then ; do k=1,NZ_COL ; ks(:,k) = ksort(k) ; enddo ; endif
-    if (present(htot_m)) then
+    if (present(htot_m) .and. present(ksort)) then
+      call absorbRemainingSW(G, GV, US, h, op, nsw, optics, G%jsc, dt_s * US%s_to_T, hlim_m * GV%m_to_H, &
+                             adjust, absorb_all, T, pen, htot=htot, Ttot=Ttot, ksort=ks)
+    elseif (present(htot_m)) then
       call absorbRemainingSW(G, GV, US, h, op, nsw, optics, G%jsc, dt_s * US%s_to_T, hlim_m * GV%m_to_H, &
                              adjust, absorb_all, T, pen, htot=htot, Ttot=Ttot)
     elseif (present(ksort)) then
@@ -614,6 +685,78 @@ subroutine exp_heating(h_m, kappa, pen_in, T_exp, pen_exp)
   do n=1,size(kappa) ; pen_exp(n) = pen_in(n) * exp(-kappa(n)*z_bot) ; enddo
 end subroutine exp_heating
 
+!> The first moment about the surface of the heating of a column, sum over k of T(k) h(k) z_mid(k) [degC m2]
+real function heat_moment(T, h_m)
+  real, intent(in) :: T(NZ_COL)   !< The heating of each layer [degC]
+  real, intent(in) :: h_m(NZ_COL) !< The layer thicknesses [m]
+  real :: z_top ! The depth of the top of a layer [m]
+  integer :: k
+
+  heat_moment = 0.0 ; z_top = 0.0
+  do k=1,NZ_COL
+    heat_moment = heat_moment + (T(k) * h_m(k)) * (z_top + 0.5*h_m(k))
+    z_top = z_top + h_m(k)
+  enddo
+end function heat_moment
+
+!> The first moment about the surface of the heating that adjustAbsorptionProfile gives for a unit surface flux
+!! [m], when the limit on the heat moved upward is not active.  The adjustment moves heat from each layer to the
+!! layers above it so that the mean depth of the heating is that of the exponential profile, except for the top layer,
+!! which has no water above it and whose heating stays at its middle.  The moment of the exponential absorption in a
+!! layer of optical depth x whose top is at z_top is exp(-kappa z_top) (z_top (1 - e) + (1 - e - x e) / kappa), with
+!! e = exp(-x).  1 - e and 1 - e - x e are evaluated by their power series for small x, where the direct forms
+!! lose precision by cancellation.
+real function adjusted_moment(h_m, kappa)
+  real, intent(in) :: h_m(NZ_COL) !< The layer thicknesses [m]
+  real, intent(in) :: kappa       !< The opacity [m-1]
+  real :: x      ! The optical depth of a layer [nondim]
+  real :: a      ! 1 - exp(-x) [nondim]
+  real :: b      ! 1 - exp(-x) - x exp(-x) [nondim]
+  real :: term   ! A term x**n / n! of the series [nondim]
+  real :: sgn    ! The sign (-1)**(n+1) [nondim]
+  real :: z_top  ! The depth of the top of a layer [m]
+  integer :: k, n
+
+  adjusted_moment = 0.0 ; z_top = 0.0
+  do k=1,NZ_COL
+    x = kappa * h_m(k)
+    if (x < 0.01) then
+      a = 0.0 ; b = 0.0 ; term = 1.0 ; sgn = 1.0
+      do n=1,12
+        term = term * x / real(n)
+        a = a + sgn * term
+        b = b - sgn * real(n-1) * term
+        sgn = -sgn
+      enddo
+    else
+      a = 1.0 - exp(-x) ; b = a - x * exp(-x)
+    endif
+    if (k == 1) then
+      adjusted_moment = a * (0.5 * h_m(k))
+    else
+      adjusted_moment = adjusted_moment + exp(-kappa*z_top) * (z_top * a + b / kappa)
+    endif
+    z_top = z_top + h_m(k)
+  enddo
+end function adjusted_moment
+
+!> The fraction of the heat absorbed in a layer of thickness h_m [m] and opacity kappa [m-1] that would be moved
+!! into the h_above_m [m] of water above it to keep the mean depth of the heating that of the exponential profile,
+!! before any limit [nondim].  Moving a fraction f of the heat from the middle of the layer to the middle of the
+!! water above it raises the mean depth by f (h_above + h) / 2, and the exponential profile has its mean depth
+!! d = ((1 - e) / kappa - h e) / (1 - e) below the top of the layer, with e = exp(-kappa h), so f = (h - 2 d) /
+!! (h_above + h).
+real function unlimited_moved_fraction(h_m, kappa, h_above_m)
+  real, intent(in) :: h_m       !< The layer thickness [m]
+  real, intent(in) :: kappa     !< The opacity [m-1]
+  real, intent(in) :: h_above_m !< The thickness of the water above the layer that is heated [m]
+  real :: e, d ! exp(-kappa h) [nondim] and the mean depth of the heating below the top of the layer [m]
+
+  e = exp(-kappa*h_m)
+  d = ((1.0 - e) / kappa - h_m * e) / (1.0 - e)
+  unlimited_moved_fraction = (h_m - 2.0*d) / (h_above_m + h_m)
+end function unlimited_moved_fraction
+
 !> With one band of shortwave, the heating of each layer is the flux absorbed in it, and the flux that leaves the
 !! bottom is P exp(-kappa H).  Heat is conserved: the heat content change plus the flux out equals the input.
 subroutine test_absorb_exponential(error)
@@ -648,6 +791,7 @@ subroutine test_absorb_two_bands(error)
   real, parameter :: h_m(NZ_COL) = [5.0, 10.0, 10.0, 15.0, 20.0] ! Layer thicknesses [m]
   real :: T(NZ_COL), pen_out(2), T_exp(NZ_COL), pen_exp(2) ! Heating [degC] and flux out [degC m]
   real :: Tb(NZ_COL), pb(1) ! The heating from a single band [degC] and its flux out [degC m]
+  real :: pb2(2) ! The flux out of each band with absorbAllSW [degC m]
   integer :: k
 
   call init_kernel_optics(fx, "opac_abs2", 2, 'PEN_SW_FLUX_ABSORB = 0.0', CS, optics)
@@ -667,6 +811,13 @@ subroutine test_absorb_two_bands(error)
   call absorb_column(error, fx, optics, 1, h_m, [0.5], [0.3], 1.0e-3, .false., .false., Tb, pb)
   call check_real(error, T(1) - Tb(1), 0.2*(1.0 - exp(-0.02*5.0))/5.0, thr=1.0e-12, &
                   more="the second band adds its own absorption in the top layer [degC]")
+  ! With absorbAllSW the flux from the bottom in both bands, nearly all of it in the second, is spread over the 60 m.
+  call absorb_column(error, fx, optics, 2, h_m, [0.5, 0.02], [0.3, 0.2], 1.0e-3, .false., .true., Tb, pb2)
+  do k=1,NZ_COL
+    call check_real(error, Tb(k) - T(k), (pen_out(1) + pen_out(2)) / 60.0, thr=1.0e-13, &
+                    more="the flux from the bottom in both bands is spread over the column [degC]")
+  enddo
+  call check_real_array(error, pb2, [0.0, 0.0], thr=1.0e-14, more="no flux is left in either band [degC m]")
   call opacity_end(CS, optics)
   call test_fixture_end(fx)
 end subroutine test_absorb_two_bands
@@ -757,6 +908,8 @@ subroutine test_absorb_adjust(error)
   type(opacity_CS) :: CS ! The opacity control structure
   type(optics_type) :: optics ! The optics
   real, parameter :: h_m(NZ_COL) = [10.0, 10.0, 10.0, 10.0, 10.0] ! Layer thicknesses [m]
+  real, parameter :: h_var(NZ_COL) = [5.0, 10.0, 10.0, 15.0, 20.0] ! Unequal layer thicknesses [m]
+  real, parameter :: h_thin(NZ_COL) = [0.5, 10.0, 10.0, 15.0, 14.5] ! Layer thicknesses with a thin top [m]
   real :: T(NZ_COL), pen_out(1), T_plain(NZ_COL), p_plain(1) ! Heating [degC] and flux out [degC m]
 
   call init_kernel_optics(fx, "opac_abs_adj", 1, 'OPACITY_LAND_VALUE = 10.0', CS, optics)
@@ -773,18 +926,37 @@ subroutine test_absorb_adjust(error)
   call absorb_column(error, fx, optics, 1, h_m, [0.1], [1.0], 1.0e-3, .true., .false., T, pen_out)
   call check_real(error, sum(T * h_m) + pen_out(1), 1.0, thr=1.0e-12, &
                   more="adjusting the profile without absorbing all shortwave conserves heat [degC m]")
-  ! Very weak absorption uses a series expansion for the part of the heating that is moved upward.
+  ! The adjustment keeps the mean depth of the heating below the top layer that of the exponential profile.
+  call check_real(error, heat_moment(T, h_m), adjusted_moment(h_m, 0.1), thr=1.0e-12, rel=.true., &
+                  more="the adjusted heating has the moment of the exponential profile, equal layers [degC m2]")
+  call check(error, abs(heat_moment(T_plain - p_plain(1)/50.0, h_m) - adjusted_moment(h_m, 0.1)) > &
+             1.0e-3 * adjusted_moment(h_m, 0.1), more="the unadjusted heating has a different moment")
+  call absorb_column(error, fx, optics, 1, h_var, [0.1], [1.0], 1.0e-3, .true., .false., T, pen_out)
+  call check_real(error, heat_moment(T, h_var), adjusted_moment(h_var, 0.1), thr=1.0e-12, rel=.true., &
+                  more="the adjusted heating has the moment of the exponential profile, unequal layers [degC m2]")
+  ! Very weak absorption uses a series expansion for the part of the heating that is moved upward.  The part that
+  ! is moved changes the moment by only about 3e-7 of itself here, so the tolerance is much smaller than that.
   call absorb_column(error, fx, optics, 1, h_m, [5.0e-7], [1.0], 1.0e-3, .true., .false., T, pen_out)
   call check_real(error, sum(T * h_m) + pen_out(1), 1.0, thr=1.0e-12, &
                   more="adjusting a weakly absorbed profile conserves heat [degC m]")
   call check_real(error, T(2) * h_m(2) + T(3) * h_m(3) + T(1) * h_m(1) + T(4) * h_m(4) + T(5) * h_m(5), &
                   1.0 - exp(-5.0e-7*50.0), thr=1.0e-12, more="the heat absorbed is the flux lost [degC m]")
+  call check_real(error, heat_moment(T, h_m), adjusted_moment(h_m, 5.0e-7), thr=1.0e-9, rel=.true., &
+                  more="the adjusted weak heating has the moment of the exponential profile [degC m2]")
   ! A thin top layer with a thick layer below, where the heat moved upward is limited by the thickness above.
-  call absorb_column(error, fx, optics, 1, [0.5, 10.0, 10.0, 15.0, 14.5], [0.1], [1.0], 1.0e-3, .true., &
+  call absorb_column(error, fx, optics, 1, h_thin, [0.1], [1.0], 1.0e-3, .true., &
                      .true., T, pen_out)
-  call check_real(error, sum(T * [0.5, 10.0, 10.0, 15.0, 14.5]), 1.0, thr=1.0e-12, &
+  call check_real(error, sum(T * h_thin), 1.0, thr=1.0e-12, &
                   more="adjusting with a thin top layer conserves heat [degC m]")
   call check(error, all(T > 0.0), more="every layer is heated")
+  ! Without the limit, layer 2 would move a fraction 0.156 of its heat into the 0.5 m above it.  The limit keeps the
+  ! rate of heating of the water above from exceeding that of the layer, so the heat moved up from layer 2 heats
+  ! both layers at the same rate, and the heat moved up from the layers below heats them equally.  The difference
+  ! between the first two layers is then the absorption of the first layer.
+  call check(error, unlimited_moved_fraction(h_thin(2), 0.1, h_thin(1)) > h_thin(1) / (h_thin(1) + h_thin(2)), &
+             more="the limit on the heat moved up from layer 2 is active")
+  call check_real(error, T(1) - T(2), (1.0 - exp(-0.05)) / 0.5, thr=1.0e-12, &
+                  more="the limited heat moved up from layer 2 heats the water above at its own rate [degC]")
   call opacity_end(CS, optics)
   call test_fixture_end(fx)
 end subroutine test_absorb_adjust
@@ -801,7 +973,9 @@ subroutine test_absorb_tke(error)
   real, parameter :: h_m(NZ_COL) = [10.0, 10.0, 10.0, 10.0, 10.0] ! Layer thicknesses [m]
   real, parameter :: eps_m(NZ_COL) = [0.0, 0.0, 0.0, 0.0, 8.0] ! Thicknesses that are not heated [m]
   real :: T(NZ_COL), pen_out(1), T0(NZ_COL), p0(1) ! Heating [degC] and flux out [degC m]
-  real :: tke(NZ_COL), tke_new(NZ_COL) ! The change in turbulent kinetic energy [J m-2]
+  real, parameter :: h_thin(NZ_COL) = [0.5, 10.0, 10.0, 15.0, 14.5] ! Layer thicknesses with a thin top [m]
+  real :: tke(NZ_COL), tke_new(NZ_COL), tke_adj(NZ_COL) ! The change in turbulent kinetic energy [J m-2]
+  real :: frac ! The unlimited fraction of the heat of layer 2 that the adjustment would move upward [nondim]
   real :: kappa, dsv, g_Hconv2, heat, od, e, z_top ! Test values
   integer :: k, pass
 
@@ -836,6 +1010,17 @@ subroutine test_absorb_tke(error)
                   more="the flux passes through the unheated layer and out of the bottom [degC m]")
   call check_real(error, tke(5), 0.0, thr=0.0, more="no TKE change in the unheated layer")
   call absorb_column(error, fx, optics, 1, h_m, [0.05], [1.0], 1.0e-3, .false., .false., T, pen_out, tke_new, dsv)
+  ! With the adjustment, no TKE is needed where the heat moved upward keeps the mean depth of the heating, and only
+  ! the part of the TKE for the heat that could not be moved remains where the limit is active, as in layer 2 here.
+  ! The top layer has no water above it and keeps all of its TKE.
+  call absorb_column(error, fx, optics, 1, h_thin, [0.1], [1.0], 1.0e-3, .false., .false., T, pen_out, tke, dsv)
+  call absorb_column(error, fx, optics, 1, h_thin, [0.1], [1.0], 1.0e-3, .true., .false., T, pen_out, tke_adj, dsv)
+  call check_real(error, tke_adj(1), tke(1), thr=1.0e-12*abs(tke(1)), more="the top layer keeps its TKE sink [J m-2]")
+  frac = unlimited_moved_fraction(h_thin(2), 0.1, h_thin(1))
+  call check_real(error, tke_adj(2) / tke(2), 1.0 - h_thin(1) / (frac * (h_thin(1) + h_thin(2))), thr=1.0e-10, &
+                  rel=.true., more="the TKE of the heat that could not be moved up remains in the limited layer")
+  call check_real_array(error, tke_adj(3:NZ_COL), [0.0, 0.0, 0.0], thr=0.0, &
+                        more="no TKE sink where the adjustment is complete [J m-2]")
   call opacity_end(CS, optics)
   call test_fixture_end(fx)
 
@@ -977,7 +1162,8 @@ subroutine test_absorb_weak(error)
   real, parameter :: h_m(NZ_COL) = [10.0, 10.0, 10.0, 10.0, 10.0] ! Layer thicknesses [m]
   real, parameter :: P = 2.6e-7 ! The surface flux [degC m]
   real :: kappa ! The opacity [m-1]
-  real :: T(NZ_COL), pen_out(1) ! Heating [degC] and flux out [degC m]
+  real :: T(NZ_COL), pen_out(1), pen2(2) ! Heating [degC] and flux out of one or two bands [degC m]
+  integer :: pass
 
   kappa = -log(0.07) / 10.0
   call init_kernel_optics(fx, "opac_weak_old", 1, 'OPTICS_ANSWER_DATE = 20181231', CS, optics)
@@ -1001,6 +1187,41 @@ subroutine test_absorb_weak(error)
                   more="heat is conserved [degC m]")
   call opacity_end(CS, optics)
   call test_fixture_end(fx)
+
+  ! With PEN_SW_ABSORB_MINTHICK = 2 m, the flux absorbed over the 10 m of layer 1 can be up to 2.5e-8 * 10 / 2 =
+  ! 1.25e-7 degC m, which is less than P, so layer 1 transmits its exponential 7%, which layer 2 absorbs.
+  call init_kernel_optics(fx, "opac_weak_minthick", 1, 'PEN_SW_ABSORB_MINTHICK = 2.0', CS, optics)
+  call absorb_column(error, fx, optics, 1, h_m, [kappa], [P], 1.0e-3, .false., .false., T, pen_out)
+  call check_real(error, T(1), 0.93 * P / 10.0, thr=1.0e-9, rel=.true., &
+                  more="layer 1 absorbs the exponential part with PEN_SW_ABSORB_MINTHICK = 2 m [degC]")
+  call check_real(error, T(2), 0.07 * P / 10.0, thr=1.0e-9, rel=.true., &
+                  more="layer 2 absorbs the remainder with PEN_SW_ABSORB_MINTHICK = 2 m [degC]")
+  call check_real_array(error, T(3:NZ_COL), [0.0, 0.0, 0.0], thr=0.0, more="nothing below layer 2 is heated")
+  call opacity_end(CS, optics)
+  call test_fixture_end(fx)
+
+  ! With two bands, it is the total of the bands that is compared with the limit.  Each band carries 1e-7 degC m,
+  ! of which layer 1 transmits 15%, so that the total transmitted, 3e-8 degC m, exceeds the 2.5e-8 limit, though
+  ! that of each band does not.  Layer 1 then absorbs 85%, and layer 2 absorbs the rest, as the total that reaches
+  ! it is weak.  This holds for both answer dates.
+  kappa = -log(0.15) / 10.0
+  do pass=1,2
+    if (pass == 1) then
+      call init_kernel_optics(fx, "opac_weak2_old", 2, 'OPTICS_ANSWER_DATE = 20181231', CS, optics)
+    else
+      call init_kernel_optics(fx, "opac_weak2_new", 2, 'OPTICS_ANSWER_DATE = 20240101', CS, optics)
+    endif
+    call absorb_column(error, fx, optics, 2, h_m, [kappa, kappa], [1.0e-7, 1.0e-7], 1.0e-3, .false., .false., &
+                       T, pen2)
+    call check_real(error, T(1), 2.0e-7 * 0.85 / 10.0, thr=1.0e-9, rel=.true., &
+                    more="two weak bands: layer 1 absorbs the exponential part of their total [degC]")
+    call check_real(error, T(2), 2.0e-7 * 0.15 / 10.0, thr=1.0e-9, rel=.true., &
+                    more="two weak bands: layer 2 absorbs the rest [degC]")
+    call check_real_array(error, T(3:NZ_COL), [0.0, 0.0, 0.0], thr=0.0, more="two weak bands: nothing below")
+    call check_real_array(error, pen2, [0.0, 0.0], thr=0.0, more="two weak bands: no flux out [degC m]")
+    call opacity_end(CS, optics)
+    call test_fixture_end(fx)
+  enddo
 end subroutine test_absorb_weak
 
 !> Layers that are only a few Angstroms thick are partly heated, and heat the surrounding layer, but conserve the heat;
@@ -1013,8 +1234,9 @@ subroutine test_absorb_special(error)
   type(optics_type) :: optics ! The optics
   real, parameter :: h_m(NZ_COL) = [10.0, 10.0, 10.0, 10.0, 10.0] ! Layer thicknesses [m]
   real :: h_thin(NZ_COL) ! Layer thicknesses with one very thin layer [m]
-  real :: T(NZ_COL), pen_out(1), T0(NZ_COL), p0(1) ! Heating [degC] and flux out [degC m]
-  real :: Ttot ! The heating of the mixed layer [degC m]
+  real :: T(NZ_COL), pen_out(1), T0(NZ_COL), p0(1), T1(NZ_COL), p1(1) ! Heating [degC] and flux out [degC m]
+  real :: Ttot, Ttot1 ! The heating of the mixed layer [degC m]
+  real :: h_min ! The minimum thickness of a layer that is heated [m]
   integer :: k
 
   call init_kernel_optics(fx, "opac_special", 1, 'OPACITY_LAND_VALUE = 10.0', CS, optics)
@@ -1025,6 +1247,18 @@ subroutine test_absorb_special(error)
   call check_real(error, sum(T * h_thin) + pen_out(1), 1.0, thr=1.0e-12, &
                   more="heat is conserved with a very thin layer [degC m]")
   call check_real(error, pen_out(1), 0.0, thr=1.0e-14, more="all shortwave is absorbed [degC m]")
+  ! The heat content of the thin layer is too small to see in the conservation of heat, but its heating is not.
+  ! Compared with the same column without absorbAllSW, the thin layer is heated by the fraction 2 - 2 h_min / h of
+  ! the others, where h_min is 2 Angstrom (and a subroundoff thickness), and it adds 2 h - 2 h_min to the thickness
+  ! over which the flux from the bottom is spread.
+  call absorb_column(error, fx, optics, 1, h_thin, [0.1], [1.0], 1.0e-3, .false., .false., T0, p0)
+  h_min = (2.0*fx%GV%Angstrom_H + fx%GV%H_subroundoff) * fx%GV%H_to_m
+  call check_real(error, (T(2) - T0(2)) / (T(1) - T0(1)), 2.0 - 2.0*h_min/h_thin(2), thr=1.0e-9, rel=.true., &
+                  more="a layer of 3 Angstrom is heated by 2/3 of the flux from the bottom")
+  do k=1,NZ_COL ; if (k /= 2) then
+    call check_real(error, T(k) - T0(k), p0(1) / (40.0 + (2.0*h_thin(2) - 2.0*h_min)), thr=1.0e-12, rel=.true., &
+                    more="the flux from the bottom is spread over the thick layers and part of the thin one [degC]")
+  endif ; enddo
 
   ! Skipping layer 3 means that it is neither heated nor attenuates the flux.
   call absorb_column(error, fx, optics, 1, h_m, [0.1], [1.0], 1.0e-3, .false., .false., T, pen_out, ksort=[1, &
@@ -1043,6 +1277,16 @@ subroutine test_absorb_special(error)
   call absorb_column(error, fx, optics, 1, h_m, [0.1], [1.0], 1.0e-3, .false., .false., T, pen_out, ksort=[1, &
                      2, 3, 4, 5])
   call check_real_array(error, T, T0, thr=0.0, more="the natural sort order gives the same heating [degC]")
+  ! Processing equal layers in the reverse order gives the reversed heating, as if layer 5 were at the surface.
+  call absorb_column(error, fx, optics, 1, h_m, [0.1], [1.0], 1.0e-3, .false., .false., T, pen_out, ksort=[5, &
+                     4, 3, 2, 1])
+  call check_real_array(error, T, T0(NZ_COL:1:-1), thr=0.0, more="the reverse sort order reverses the heating [degC]")
+  call check_real(error, pen_out(1), p0(1), thr=0.0, more="the reverse sort order gives the same flux out [degC m]")
+  call absorb_column(error, fx, optics, 1, h_m, [0.1], [1.0], 1.0e-3, .true., .true., T1, p1)
+  call absorb_column(error, fx, optics, 1, h_m, [0.1], [1.0], 1.0e-3, .true., .true., T, pen_out, ksort=[5, &
+                     4, 3, 2, 1])
+  call check_real_array(error, T, T1(NZ_COL:1:-1), thr=0.0, &
+                        more="the reverse sort order reverses the adjusted heating with absorbAllSW [degC]")
 
   ! A mixed layer of 20 m above shares the heat from the bottom with the layers: each gets the flux / 70 m.
   call absorb_column(error, fx, optics, 1, h_m, [0.1], [1.0], 1.0e-3, .false., .true., T, pen_out, &
@@ -1053,6 +1297,14 @@ subroutine test_absorb_special(error)
   enddo
   call check_real(error, Ttot, 20.0 * p0(1) / 70.0, thr=1.0e-13, more="the mixed layer gets its share [degC m]")
   call check_real(error, sum(T * h_m) + Ttot, 1.0, thr=1.0e-12, more="heat is conserved with a mixed layer [degC m]")
+  ! The bulk mixed layer passes a sort order together with the mixed layer.  Reversing the order reverses the
+  ! heating of the layers and gives the mixed layer the same heat.
+  T1(:) = T(:) ; Ttot1 = Ttot
+  call absorb_column(error, fx, optics, 1, h_m, [0.1], [1.0], 1.0e-3, .false., .true., T, pen_out, &
+                     ksort=[5, 4, 3, 2, 1], htot_m=20.0, Ttot_out=Ttot)
+  call check_real_array(error, T, T1(NZ_COL:1:-1), thr=0.0, &
+                        more="the reverse sort order with a mixed layer reverses the heating [degC]")
+  call check_real(error, Ttot, Ttot1, thr=0.0, more="the reverse sort order gives the mixed layer the same heat")
   call opacity_end(CS, optics)
   call test_fixture_end(fx)
 end subroutine test_absorb_special
@@ -1086,11 +1338,23 @@ subroutine test_init_corrections(error)
   call check_real(error, CS%opacity_coef(2,3), 0.0, thr=0.0, more="the chlorophyll coefficient is zeroed")
   call opacity_end(CS, optics)
   call test_fixture_end(fx)
+
+  call test_fixture_init(fx, "opac_wavelengths", [character(len=80) :: 'VAR_PEN_SW = True', &
+      'OPACITY_SCHEME = "MANIZZA_05"', 'PEN_SW_NBANDS = 3', 'OPACITY_BAND_WAVELENGTHS = 0.0, 500.0, 650.0, 2500.0'])
+  call opacity_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS, optics)
+  call check_real_array(error, optics%min_wavelength_band(:), [0.0, 500.0, 650.0], thr=1.0e-10, &
+                        more="lower wavelengths from OPACITY_BAND_WAVELENGTHS [nm]")
+  call check_real_array(error, optics%max_wavelength_band(:), [500.0, 650.0, 2500.0], thr=1.0e-10, &
+                        more="upper wavelengths from OPACITY_BAND_WAVELENGTHS [nm]")
+  call opacity_end(CS, optics)
+  call test_fixture_end(fx)
 end subroutine test_init_corrections
 
 !> The flux profile from sumSWoverBands agrees with the heating by absorbRemainingSW for weak fluxes with the old
 !! answers, which use the same absorption thickness in both.  With newer answers sumSWoverBands uses a fixed
-!! absorption thickness of 1 mm, rather than PEN_SW_ABSORB_MINTHICK, and only general properties are checked.
+!! absorption thickness of 1 mm (with PEN_SW_ABSORB_MINTHICK in a comment, MOM_opacity.F90 L940), rather than
+!! PEN_SW_ABSORB_MINTHICK as absorbRemainingSW does, so the two kernels differ slightly; the expected profiles of
+!! sumSWoverBands are those of a 1 mm absorption thickness.
 subroutine test_sum_weak(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1101,6 +1365,7 @@ subroutine test_sum_weak(error)
   real, pointer :: sw_total(:,:), no_sw(:,:) ! Shortwave inputs [Q R Z T-1 ~> W m-2]
   real, allocatable :: h(:,:), dz(:,:), ipen(:,:), net(:,:) ! Column fields in internal units
   real :: T(NZ_COL), pen_out(1) ! Heating [degC] and flux out [degC m]
+  real :: h_ex ! The thickness of the thin layer in excess of the minimum that is heated [m]
   integer :: k, pass, j, is
 
   do pass=1,2
@@ -1127,6 +1392,10 @@ subroutine test_sum_weak(error)
       call check(error, (net(is,k+1) >= 0.0) .and. (net(is,k+1) <= net(is,k)), &
                  more="the net flux is positive and does not increase with depth")
     enddo
+    ! The flux is weak enough to be absorbed over the 1 mm absorption thickness of sumSWoverBands, so all of it is
+    ! absorbed in the first layer, with either answer date.
+    call check_real_array(error, net(is,2:NZ_COL+1), [0.0, 0.0, 0.0, 0.0, 0.0], thr=0.0, &
+                          more="the weak flux is absorbed in layer 1")
     if (pass == 1) then
       call absorb_column(error, fx, optics, 1, h_m, [-log(0.07) / 10.0], [P], 1.0e-3, .false., .false., T, pen_out)
       do k=1,NZ_COL
@@ -1145,10 +1414,61 @@ subroutine test_sum_weak(error)
       call check(error, (net(is,k+1) >= 0.0) .and. (net(is,k+1) <= net(is,k)), &
                  more="the net flux is positive and does not increase with depth, with a thin layer")
     enddo
+    if (pass == 1) then
+      ! The old answers absorb all of a flux whose transmission, 3e-9 degC m, is below the 2.5e-8 limit.
+      call check_real_array(error, net(is,2:NZ_COL+1), [0.0, 0.0, 0.0, 0.0, 0.0], thr=0.0, &
+                            more="old answers: the transmitted flux below the limit is absorbed in layer 1")
+    else
+      ! The newer answers absorb at most 2.5e-8 degC m per mm, which is less than the flux, so layer 1 transmits
+      ! its exponential part, 3e-9 degC m.  The thin layer below transmits that less what 1 Angstrom (its thickness
+      ! above 2 Angstrom) can absorb at that rate, and layer 3 absorbs the rest.
+      h_ex = (fx%GV%Angstrom_H - fx%GV%H_subroundoff) * fx%GV%H_to_m
+      call check_real(error, (net(is,2) * fx%US%C_to_degC) * fx%GV%H_to_m, 3.0e-4 * 1.0e-5, thr=1.0e-12, rel=.true., &
+                      more="newer answers: layer 1 transmits its exponential part [degC m]")
+      call check_real(error, (net(is,3) * fx%US%C_to_degC) * fx%GV%H_to_m, 3.0e-9 - (2.5e-11*dt_s) * (1.0e3*h_ex), &
+                      thr=1.0e-12, rel=.true., &
+                      more="newer answers: the thin layer absorbs at the limiting rate [degC m]")
+      call check_real_array(error, net(is,4:NZ_COL+1), [0.0, 0.0, 0.0], thr=0.0, &
+                            more="newer answers: layer 3 absorbs the rest")
+    endif
     deallocate(h, dz, net, ipen)
     call opacity_end(CS, optics)
     call test_fixture_end(fx)
   enddo
 end subroutine test_sum_weak
+
+!> A layer of zero thickness absorbs nothing, so the net penetrating flux at its bottom should be that at its top.
+!! sumSWoverBands sets the flux at the bottom of a layer to zero before it tests whether the layer has a positive
+!! thickness, so the flux below a vanished layer is reported as zero, and it recovers at the next interface
+!! (#291).  This profile is used by calculateBuoyancyFlux1d for KPP.  This test fails until that
+!! is fixed.
+subroutine test_sum_zero_thickness(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(opacity_CS) :: CS ! The opacity control structure
+  type(optics_type) :: optics ! The optics
+  real, parameter :: h_m(NZ_COL) = [10.0, 10.0, 0.0, 10.0, 10.0] ! Layer thicknesses [m]
+  real, pointer :: sw_total(:,:), no_sw(:,:) ! Shortwave inputs [Q R Z T-1 ~> W m-2]
+  real, allocatable :: h(:,:), dz(:,:), ipen(:,:), net(:,:) ! Column fields in internal units
+  real :: net_mks(NZ_COL+1) ! The net flux at each interface [degC m]
+  integer :: k, j, is
+
+  call init_kernel_optics(fx, "opac_sum_zero", 1, 'PEN_SW_FLUX_ABSORB = 0.0', CS, optics)
+  call alloc_2d(fx%G, sw_total, 100.0*fx%US%W_m2_to_QRZ_T) ; call alloc_2d(fx%G, no_sw)
+  call set_opacity(optics, sw_total, no_sw, no_sw, no_sw, no_sw, fx%G, fx%GV, fx%US, CS)
+  is = fx%G%isc ; j = fx%G%jsc
+  allocate(h(fx%G%isd:fx%G%ied,NZ_COL), dz(fx%G%isd:fx%G%ied,NZ_COL), net(fx%G%isd:fx%G%ied,NZ_COL+1), source=0.0)
+  allocate(ipen(1,fx%G%isd:fx%G%ied), source=0.0)
+  do k=1,NZ_COL ; h(:,k) = h_m(k) * fx%GV%m_to_H ; dz(:,k) = h_m(k) * fx%US%m_to_Z ; enddo
+  ipen(1,:) = fx%US%degC_to_C * fx%GV%m_to_H ! A surface flux of 1 degC m
+  call sumSWoverBands(fx%G, fx%GV, fx%US, h, dz, 1, optics, j, dt_s * fx%US%s_to_T, 1.0e-3 * fx%GV%m_to_H, &
+                      .false., ipen, net)
+  net_mks(:) = (net(is,:) * fx%US%C_to_degC) * fx%GV%H_to_m
+  ! The opacity is 1 / PEN_SW_SCALE = 0.1 m-1.
+  call check_real_array(error, net_mks, [1.0, exp(-1.0), exp(-2.0), exp(-2.0), exp(-3.0), exp(-4.0)], &
+                        thr=1.0e-12, more="net flux with a layer of zero thickness (#291) [degC m]")
+  call opacity_end(CS, optics)
+  call test_fixture_end(fx)
+end subroutine test_sum_zero_thickness
 
 end module MOM_opacity_init_tests
