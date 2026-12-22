@@ -11,17 +11,26 @@
 !! that the increments are remapped as the piecewise constant overlap of the layers (with the scheme PCM) after
 !! the columns of the increment grid are scaled to the thickness of the model column, that the increments found
 !! from full fields are the difference of the field and the model state remapped to the grid of the increments, and
-!! that salinity is not allowed to go negative.  Inputs are set in MKS units and results are compared in MKS
-!! units, so that running the suite with dimensional rescaling tests dimensional consistency.
+!! that salinity is not allowed to go negative.  The thicknesses of the model and of the increment grid also differ
+!! between neighbouring columns in one test, so that those at the velocity points are the means of two columns.
+!! The diagnostics of the increments are read back from the diagnostic file.  Inputs are set in MKS units and
+!! results are compared in MKS units, so that running the suite with dimensional rescaling tests dimensional
+!! consistency.
+!!
+!! calc_oda_increments, which finds the increments from full fields, is only called with ODA_INCUPD_UV true, as it
+!! halo-updates the velocity increments even when there are none and then stops with a segmentation fault
+!! (#283).
 module MOM_oda_incupd_tests
 
-use MOM_diag_mediator, only : enable_averaging, disable_averaging
+use MOM_diag_mediator, only : enable_averaging, disable_averaging, diag_mediator_end
+use MOM_diag_mediator_tests, only : read_var, post_secs, missing
 use MOM_oda_incupd, only : oda_incupd_CS, initialize_oda_incupd_fixed, initialize_oda_incupd
 use MOM_oda_incupd, only : set_up_oda_incupd_field, set_up_oda_incupd_vel_field, calc_oda_increments
 use MOM_oda_incupd, only : apply_oda_incupd, oda_incupd_end, init_oda_incupd_diags, output_oda_incupd_inc
 use MOM_restart, only : MOM_restart_CS, restart_init, restart_end, set_initialized
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
-use MOM_testdrive_utils, only : check, check_real, remove_file, nc_check
+use MOM_testdrive_utils, only : check, check_real, check_real_array, remove_file, nc_check
+use MOM_time_manager, only : time_type, set_time
 use netcdf, only : nf90_open, nf90_close, nf90_inq_varid, nf90_get_var, nf90_inquire_variable, NF90_NOWRITE
 use MOM_variables, only : thermo_var_ptrs
 use testdrive, only : error_type, new_unittest, unittest_type, to_string
@@ -60,6 +69,7 @@ subroutine collect_tests(tests)
     new_unittest("direct insertion in one step", test_direct), &
     new_unittest("increments are remapped by overlap and scaled to the column", test_remap), &
     new_unittest("increments of full fields", test_full_fields), &
+    new_unittest("thicknesses that vary between columns", test_varying), &
     new_unittest("salinity does not become negative", test_salinity_floor), &
     new_unittest("velocities are not changed without ODA_INCUPD_UV", test_no_uv), &
     new_unittest("restart counter is used if not reset", test_ncount), &
@@ -88,8 +98,10 @@ end function overlap
 
 !> Set up the module, with the model state at the given temperature, salinity and velocities, increment grids of
 !! nzd layers whose thicknesses are the given multiple of those of equal layers of the whole model column, and
-!! the given extra lines of parameters.
-subroutine setup(fx, st, name, nzd, scale_h, lines)
+!! the given extra lines of parameters.  If vary is present and true, the columns where i+j is odd have model layers
+!! that thicken downwards, from 80 m to 160 m, and an increment grid whose layers are in proportion to 1, 2, ... nzd,
+!! so that the shapes of the profiles, and the totals of the columns, differ between neighbouring columns.
+subroutine setup(fx, st, name, nzd, scale_h, lines, vary)
   type(test_fixture_type), intent(inout) :: fx    !< The model setup
   type(oda_state), target, intent(inout) :: st    !< The state to set up
   character(len=*),        intent(in)    :: name  !< The name of the test
@@ -97,7 +109,9 @@ subroutine setup(fx, st, name, nzd, scale_h, lines)
   real,                    intent(in)    :: scale_h !< The ratio of the column thickness of the increment grid to
                                                   !! that of the model [nondim]
   character(len=*),        intent(in)    :: lines(:) !< Additional parameter lines
-  integer :: k ! A layer index
+  logical,       optional, intent(in)    :: vary  !< If true, the thicknesses differ between neighbouring columns
+  integer :: i, j, k ! Indices
+  logical :: do_vary ! True if the thicknesses differ between neighbouring columns
 
   call test_fixture_init(fx, name, ([ character(len=80) :: 'ODA_INCUPD = True', 'DT = 600.0', 'DT_THERM = 600.0', &
                          'ODA_REMAPPING_SCHEME = "PCM"', lines ]))
@@ -116,6 +130,17 @@ subroutine setup(fx, st, name, nzd, scale_h, lines)
       st%v(:,:,k) = -0.2 * real(k) * US%m_s_to_L_T
     enddo
     st%tv%T => st%T ; st%tv%S => st%S
+    do_vary = .false. ; if (present(vary)) do_vary = vary
+    if (do_vary) then
+      do j=G%jsd,G%jed ; do i=G%isd,G%ied ; if (modulo(i+j, 2) == 1) then
+        do k=1,GV%ke
+          st%h(i,j,k) = dz_m * (0.6 + 0.2*real(k)) * GV%m_to_H
+        enddo
+        do k=1,nzd
+          st%data_h(i,j,k) = (scale_h*real(GV%ke)*dz_m) * real(2*k) / real(nzd*(nzd+1)) * GV%m_to_H
+        enddo
+      endif ; enddo ; enddo
+    endif
     call initialize_oda_incupd_fixed(G, GV, US, st%CS, st%restart_CS)
     call initialize_oda_incupd(G, GV, US, fx%PF, st%CS, st%data_h, nzd, st%restart_CS)
   end associate
@@ -380,9 +405,122 @@ subroutine test_full_fields(error)
                   more="five updates of the increments of full zonal velocity add the whole increment")
   call check_real(error, max_dev(fx, st, 'v', pv, 1.0), 0.0, thr=tol, &
                   more="five updates of the increments of full meridional velocity add the whole increment")
-  ! A model with a single layer of the increment grid has uniform temperature after adding full-field increments.
   call teardown(fx, st)
 end subroutine test_full_fields
+
+!> The piecewise constant remapping of the values of source layers, whose thicknesses are first scaled to the same
+!! total as those of the destination layers, to the mean over each destination layer [the units of vs]
+function pcm_remap(hs, vs, hd) result(vd)
+  real, intent(in) :: hs(:) !< The thicknesses of the source layers [m]
+  real, intent(in) :: vs(:) !< The values of the source layers [various]
+  real, intent(in) :: hd(:) !< The thicknesses of the destination layers [m]
+  real :: vd(size(hd))      !< The mean values over the destination layers [various]
+  real :: zs_top, zs_bot, zd_top, zd_bot ! The depths of the interfaces of a source and destination layer [m]
+  real :: scl ! The scaling of the source thicknesses to the total of the destination [nondim]
+  integer :: k, d ! Layer indices
+
+  scl = sum(hd) / sum(hs)
+  zd_top = 0.0
+  do k=1,size(hd)
+    zd_bot = zd_top + hd(k)
+    vd(k) = 0.0 ; zs_top = 0.0
+    do d=1,size(hs)
+      zs_bot = zs_top + scl*hs(d)
+      vd(k) = vd(k) + max(0.0, min(zd_bot, zs_bot) - max(zd_top, zs_top)) * vs(d)
+      zs_top = zs_bot
+    enddo
+    vd(k) = vd(k) / hd(k)
+    zd_top = zd_bot
+  enddo
+end function pcm_remap
+
+!> The largest difference, relative to the size of the values, between the model's field after a direct insertion
+!! (or the first of the updates, with the given weight) and the initial state plus the increments remapped from
+!! the increment grid to the model layers at each point where the field is not masked.  The thicknesses at the
+!! velocity points are the means of those of the two neighbouring cells, for both grids.  With full fields, the
+!! increments on the increment grid are the full fields less the initial state remapped to that grid. [nondim]
+real function varying_dev(fx, st, field, vals, full, wt)
+  type(test_fixture_type), intent(in) :: fx    !< The model setup
+  type(oda_state),         intent(in) :: st    !< The state
+  character(len=1),        intent(in) :: field !< The field: T, S, u or v
+  real,                    intent(in) :: vals(:) !< The increments or full fields on the increment grid [MKS]
+  logical,                 intent(in) :: full  !< If true, vals are full fields
+  real,                    intent(in) :: wt    !< The weight of the update [nondim]
+  real, allocatable :: hm(:), ho(:) ! The model and increment grid thicknesses at the point [m]
+  real, allocatable :: f0(:), inc(:), want(:), got(:) ! The initial state, the increments on the increment grid,
+                                    ! and the expected and actual values of the column [MKS]
+  integer :: i, j, k, nk, is, ie, js, je, di, dj
+  real :: msk ! The mask of the point [nondim]
+
+  nk = fx%GV%ke
+  allocate(f0(nk), got(nk))
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec ; di = 0 ; dj = 0
+  if (field == 'u') then ; is = fx%G%IscB ; ie = fx%G%IecB ; di = 1 ; endif
+  if (field == 'v') then ; js = fx%G%JscB ; je = fx%G%JecB ; dj = 1 ; endif
+  varying_dev = 0.0
+  do j=js,je ; do i=is,ie
+    select case (field)
+      case ('T') ; msk = fx%G%mask2dT(i,j)
+      case ('S') ; msk = fx%G%mask2dT(i,j)
+      case ('u') ; msk = fx%G%mask2dCu(i,j)
+      case default ; msk = fx%G%mask2dCv(i,j)
+    end select
+    if (msk == 0.0) cycle
+    hm = 0.5 * (st%h(i,j,:) + st%h(i+di,j+dj,:)) * fx%GV%H_to_m
+    ho = 0.5 * (st%data_h(i,j,:) + st%data_h(i+di,j+dj,:)) * fx%GV%H_to_m
+    do k=1,nk
+      select case (field)
+        case ('T') ; f0(k) = 10.0 + real(k) ; got(k) = st%T(i,j,k) * fx%US%C_to_degC
+        case ('S') ; f0(k) = 35.0 + 0.1*real(k) ; got(k) = st%S(i,j,k) * fx%US%S_to_ppt
+        case ('u') ; f0(k) = 0.1*real(k) ; got(k) = st%u(i,j,k) * fx%US%L_T_to_m_s
+        case default ; f0(k) = -0.2*real(k) ; got(k) = st%v(i,j,k) * fx%US%L_T_to_m_s
+      end select
+    enddo
+    inc = vals
+    if (full) inc = vals - pcm_remap(hm, f0, ho)
+    want = f0 + wt * pcm_remap(ho, inc, hm)
+    varying_dev = max(varying_dev, maxval(abs(got - want) / (abs(f0) + maxval(abs(vals)))))
+  enddo ; enddo
+end function varying_dev
+
+!> The thicknesses of the model and of the increment grid differ between neighbouring columns, in the shapes of
+!! their profiles and in their totals, so that the thicknesses at the velocity points, which are the means of those
+!! of the two cells, differ from those of either cell.  The increments of each point are those of the increment
+!! grid, scaled to the thickness of the model column at that point, remapped to the model layers there, both at
+!! tracer and at velocity points.  In the second pass the increments are found from full fields, so the model state
+!! is first remapped to the increment grid in the same way.
+subroutine test_varying(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The test fixture
+  type(oda_state), target :: st ! The state
+  real :: vt(3), vs(3), vu(3), vv(3) ! The increments or full fields on the increment grid [MKS]
+  real :: dt ! The time step [T ~> s]
+  logical :: full
+  integer :: pass
+
+  do pass=1,2
+    full = (pass == 2)
+    if (full) then
+      vt = [20.0, 12.0, 8.0] ; vs = [34.0, 35.5, 36.0] ; vu = [0.5, -0.5, 0.2] ; vv = [0.25, 0.75, -0.1]
+    else
+      vt = [0.5, -0.25, 1.0] ; vs = [0.1, 0.2, -0.3] ; vu = [0.01, 0.02, 0.03] ; vv = [-0.01, 0.0, 0.04]
+    endif
+    call setup(fx, st, "oda_varying", 3, 1.2, [ character(len=80) :: 'ODA_INCUPD_NHOURS = 0.0' ], vary=.true.)
+    call set_increments(fx, st, vt, vs, vu, vv)
+    if (full) call calc_oda_increments(st%h, st%tv, st%u, st%v, fx%G, fx%GV, fx%US, st%CS)
+    dt = dt_s * fx%US%s_to_T
+    call apply_oda_incupd(st%h, st%tv, st%u, st%v, dt, fx%G, fx%GV, fx%US, st%CS)
+    call check_real(error, varying_dev(fx, st, 'T', vt, full, 1.0), 0.0, thr=1.0e-12, &
+                    more="temperature increments are remapped column by column, pass "//char(48+pass))
+    call check_real(error, varying_dev(fx, st, 'S', vs, full, 1.0), 0.0, thr=1.0e-12, &
+                    more="salinity increments are remapped column by column, pass "//char(48+pass))
+    call check_real(error, varying_dev(fx, st, 'u', vu, full, 1.0), 0.0, thr=1.0e-12, &
+                    more="zonal velocity increments use the mean thicknesses of the face, pass "//char(48+pass))
+    call check_real(error, varying_dev(fx, st, 'v', vv, full, 1.0), 0.0, thr=1.0e-12, &
+                    more="meridional velocity increments use the mean thicknesses of the face, pass "//char(48+pass))
+    call teardown(fx, st)
+  enddo
+end subroutine test_varying
 
 !> A salinity increment that would make the salinity negative sets it to zero
 subroutine test_salinity_floor(error)
@@ -406,16 +544,17 @@ subroutine test_no_uv(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
   type(oda_state), target :: st ! The state
-  real, allocatable :: u0(:,:,:) ! The initial zonal velocity [L T-1 ~> m s-1]
+  real, allocatable :: u0(:,:,:), v0(:,:,:) ! The initial velocities [L T-1 ~> m s-1]
   real :: dt ! The time step [T ~> s]
 
   call setup(fx, st, "oda_no_uv", 1, 1.0, [ character(len=80) :: 'ODA_INCUPD_NHOURS = 0.0', &
                                           'ODA_INCUPD_UV = False' ])
-  u0 = st%u
+  u0 = st%u ; v0 = st%v
   call set_increments(fx, st, [1.0], [0.1])
   dt = dt_s * fx%US%s_to_T
   call apply_oda_incupd(st%h, st%tv, st%u, st%v, dt, fx%G, fx%GV, fx%US, st%CS)
   call check_real(error, maxval(abs(st%u - u0)), 0.0, thr=0.0, more="the zonal velocity is not changed")
+  call check_real(error, maxval(abs(st%v - v0)), 0.0, thr=0.0, more="the meridional velocity is not changed")
   call check(error, maxval(abs(st%T(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,1) - &
                            (11.0 + 1.0) * fx%US%degC_to_C)) < 1.0e-9, more="the temperature is changed")
   call teardown(fx, st)
@@ -445,7 +584,8 @@ subroutine test_ncount(error)
     do n=1,3
       call apply_oda_incupd(st%h, st%tv, st%u, st%v, dt, fx%G, fx%GV, fx%US, st%CS)
     enddo
-    ! Initialize the module again, with the counter now marked as read from a restart.
+    ! Initialize the module again, with the counter now marked as read from a restart.  This allocates the
+    ! thicknesses of the increment grid again without freeing the first ones (#284).
     call set_initialized("oda_incupd_ncount", st%restart_CS)
     call initialize_oda_incupd(fx%G, fx%GV, fx%US, fx%PF, st%CS, st%data_h, 1, st%restart_CS)
     do n=1,3
@@ -466,19 +606,22 @@ subroutine test_ncount(error)
   enddo
 end subroutine test_ncount
 
-!> The increments are written to the file named by ODA_INCUPD_OUTPUT_FILE, which is removed at the start and the
-!! end, and are read back from it.  The increment grid must have the same number of layers as the model for the
-!! layer axis of the file.
+!> The increments, and the thicknesses of the increment grid, are written to the file named by ODA_INCUPD_OUTPUT_FILE,
+!! which is removed at the start and the end, and are read back from it.  The fields of the file are registered on
+!! the layer axis of the model, so the increment grid has the same number of layers as the model here.  With fewer
+!! layers, the layers of the file below those of the increment grid hold the fill value, so that the file could not
+!! be read back as increments.  Whether increment grids with a different number of layers are meant to be written
+!! is not clear, so that case is not tested.
 subroutine test_output(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
   type(oda_state), target :: st ! The state
   character(len=*), parameter :: fname = "oda_incupd_test_inc.nc" ! The name of the file
   real, allocatable :: val(:) ! The values of the increments in one column of the file [degC] or [ppt]
-  real :: inc_exp ! The expected increment [degC] or [ppt]
+  real :: inc_exp ! The expected increment [degC], [ppt], [m] or [m s-1]
   integer :: ncid, vid, nk, k, nd, q
   integer :: dimids(4)
-  character(len=5) :: vname(2) = [ character(len=5) :: "T_inc", "S_inc" ]
+  character(len=5) :: vname(5) = [ character(len=5) :: "T_inc", "S_inc", "h_obs", "u_inc", "v_inc" ]
 
   call remove_file(fname)
   call setup(fx, st, "oda_output", 5, 1.0, [ character(len=80) :: 'ODA_INCUPD_NHOURS = 1.0', &
@@ -490,7 +633,8 @@ subroutine test_output(error)
   call output_oda_incupd_inc(fx%Time, fx%G, fx%GV, fx%PF, st%CS, fx%US)
   allocate(val(nk))
   call nc_check(nf90_open(fname, NF90_NOWRITE, ncid), "opening "//fname)
-  do q=1,2
+  ! The increments and thicknesses are uniform in the horizontal, so any column of the file can be read.
+  do q=1,5
     call nc_check(nf90_inq_varid(ncid, trim(vname(q)), vid), "finding "//trim(vname(q)))
     call nc_check(nf90_inquire_variable(ncid, vid, ndims=nd, dimids=dimids), "inquiring "//trim(vname(q)))
     ! The first point of the file is a point of the first PE, and the first column is read from it.
@@ -500,8 +644,14 @@ subroutine test_output(error)
       call nc_check(nf90_get_var(ncid, vid, val, start=[1,1,1], count=[1,1,nk]), "reading "//trim(vname(q)))
     endif
     do k=1,nk
-      inc_exp = merge(0.1, 0.01, q==1) * real(k)
-      call check_real(error, val(k), inc_exp, thr=1.0e-12, &
+      select case (q)
+        case (1) ; inc_exp = 0.1 * real(k)
+        case (2) ; inc_exp = 0.01 * real(k)
+        case (3) ; inc_exp = dz_m
+        case (4) ; inc_exp = 0.01 * real(k)
+        case default ; inc_exp = -0.01 * real(k)
+      end select
+      call check_real(error, val(k), inc_exp, thr=1.0e-12*max(1.0, abs(inc_exp)), &
                       more=trim(vname(q))//" written to the increments file matches the increment of layer "// &
                            to_string(k))
     enddo
@@ -511,7 +661,9 @@ subroutine test_output(error)
   call teardown(fx, st)
 end subroutine test_output
 
-!> The module can be ended, and ending it twice is safe
+!> The module can be ended, and ending it twice is safe.  What is deallocated is not checked: oda_incupd_end frees the
+!! temperature and salinity increments but not the thicknesses of the increment grid or the velocity increments
+!! (#284).
 subroutine test_end(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
@@ -525,25 +677,72 @@ subroutine test_end(error)
   call teardown(fx, st)
 end subroutine test_end
 
-!> The diagnostics of the increments are posted without changing the update.  The driver requests all of them.
+!> The diagnostics of the increments are posted without changing the update.  The driver requests all of them.  The
+!! same first update of a window of five is done without the diagnostics, then with them, and the states after the
+!! two are the same.  The diagnostics are read back from the diagnostic file: the temperature, salinity and velocity
+!! increments are the whole increments remapped to the model layers, not the fifth of them that is added.  h_oda_inc
+!! posts the layer thicknesses rather than an increment, which the source marks as wrong, so it is not checked.
 subroutine test_diags(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
   type(oda_state), target :: st ! The state
-  real, allocatable :: T0(:,:,:) ! The temperature after a step without the diagnostics [C ~> degC]
+  type(time_type) :: t_post ! The time of the posts, the end of the first output interval
+  real, allocatable :: T0(:,:,:), S0(:,:,:), u0(:,:,:), v0(:,:,:) ! The state after the update without the
+                                    ! diagnostics [C ~> degC], [S ~> ppt] and [L T-1 ~> m s-1]
+  real, allocatable :: prof(:,:)    ! The increments of the model layers of each field [MKS]
+  real, allocatable :: vals(:)      ! The values of a diagnostic in the file [MKS]
+  character(len=9) :: names(4) = [ character(len=9) :: "T_oda_inc", "S_oda_inc", "u_oda_inc", "v_oda_inc" ]
   real :: dt ! The time step [T ~> s]
+  integer :: ncid, ierr, n, nk, npl, k, q, nbad, ngood
+
+  call setup(fx, st, "oda_diags_off", 2, 1.0, [ character(len=80) :: 'ODA_INCUPD_NHOURS = 1.0' ])
+  dt = dt_s * fx%US%s_to_T
+  call set_increments(fx, st, [0.5, -0.25], [0.1, 0.2], [0.01, 0.02], [-0.01, 0.0])
+  call apply_oda_incupd(st%h, st%tv, st%u, st%v, dt, fx%G, fx%GV, fx%US, st%CS)
+  T0 = st%T ; S0 = st%S ; u0 = st%u ; v0 = st%v
+  call teardown(fx, st)
 
   call setup(fx, st, "oda_diags", 2, 1.0, [ character(len=80) :: 'ODA_INCUPD_NHOURS = 1.0' ])
   call init_oda_incupd_diags(fx%Time, fx%G, fx%GV, fx%diag, st%CS, fx%US)
   call set_increments(fx, st, [0.5, -0.25], [0.1, 0.2], [0.01, 0.02], [-0.01, 0.0])
-  dt = dt_s * fx%US%s_to_T
-  call enable_averaging(dt, fx%Time, fx%diag)
+  t_post = set_time(post_secs)
+  call enable_averaging(dt, t_post, fx%diag)
   call apply_oda_incupd(st%h, st%tv, st%u, st%v, dt, fx%G, fx%GV, fx%US, st%CS)
   call disable_averaging(fx%diag)
-  T0 = st%T
-  ! The update is the same fifth of the increment as without diagnostics.
-  call check_real(error, maxval(abs(T0(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,1) * fx%US%C_to_degC - 11.1)), &
+  call check_real_array(error, [st%T, st%S], [T0, S0], thr=0.0, more="the tracers are unchanged by the diagnostics")
+  call check_real_array(error, [st%u, st%v], [u0, v0], thr=0.0, more="the velocities are unchanged by the diagnostics")
+  call check_real(error, maxval(abs(st%T(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,1) * fx%US%C_to_degC - 11.1)), &
                   0.0, thr=1.0e-9, more="the first update is a fifth of the increment with diagnostics")
+
+  nk = fx%GV%ke
+  allocate(prof(nk,4))
+  call layer_means(nk, 2, [0.5, -0.25], prof(:,1))
+  call layer_means(nk, 2, [0.1, 0.2], prof(:,2))
+  call layer_means(nk, 2, [0.01, 0.02], prof(:,3))
+  call layer_means(nk, 2, [-0.01, 0.0], prof(:,4))
+  call diag_mediator_end(t_post, fx%diag, end_diag_manager=.true.)
+  ierr = nf90_open("unit_test_diags.nc", NF90_NOWRITE, ncid)
+  call check(error, ierr == 0, more="the diagnostic file can be opened")
+  if (ierr == 0) then
+    do q=1,4
+      call read_var(ncid, trim(names(q)), vals, n)
+      call check(error, (n > 0) .and. (modulo(n, nk) == 0), more=trim(names(q))//" is in the file, with whole layers")
+      if ((n <= 0) .or. (modulo(n, nk) /= 0)) cycle
+      ! The values of each layer of the file are those of the points of that layer, or missing at masked faces
+      npl = n / nk ; nbad = 0 ; ngood = 0
+      do k=1,nk
+        do n=(k-1)*npl+1,k*npl
+          if (vals(n) > 0.5*missing) cycle
+          ngood = ngood + 1
+          if (abs(vals(n) - prof(k,q)) > 1.0e-6*abs(prof(k,q)) + 1.0e-12) nbad = nbad + 1
+        enddo
+      enddo
+      call check(error, ngood > 0, more="some points of "//trim(names(q))//" are not masked")
+      call check(error, nbad, 0, more="the points of "//trim(names(q))//" are the whole increment of each layer")
+    enddo
+    ierr = nf90_close(ncid)
+  endif
+  call remove_file("unit_test_diags.nc")
   call teardown(fx, st)
 end subroutine test_diags
 

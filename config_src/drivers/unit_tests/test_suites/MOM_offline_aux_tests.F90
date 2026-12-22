@@ -23,8 +23,9 @@ use MOM_offline_aux, only : distribute_residual_uh_barotropic, distribute_residu
 use MOM_offline_aux, only : distribute_residual_uh_upwards, distribute_residual_vh_upwards
 use MOM_offline_aux, only : next_modulo_time, offline_add_diurnal_sw
 use MOM_offline_aux, only : update_offline_from_files, update_offline_from_arrays
-use MOM_offline_test_utils, only : write_offline_files, flux_pattern
+use MOM_offline_test_utils, only : write_offline_files, remove_offline_files, flux_pattern
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
+use MOM_test_fixture, only : shared_grid_copy, save_shared_grid, restore_shared_grid
 use MOM_testdrive_utils, only : check, check_real, check_real_array
 use MOM_time_manager, only : time_type, set_time, set_date, set_calendar_type, get_calendar_type, GREGORIAN
 use MOM_time_manager, only : operator(+)
@@ -32,7 +33,7 @@ use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
 
-public :: collect_tests
+public :: collect_tests, collect_faces_tests, collect_vanished_tests
 
 contains
 
@@ -54,6 +55,22 @@ subroutine collect_tests(tests)
     new_unittest("fields are copied from the arrays of the input files", test_from_arrays), &
     new_unittest("fields are read from files", test_from_files) ]
 end subroutine collect_tests
+
+!> Collect the test of the copying of the transports through the faces on the edges of the domain from the stored
+!! arrays, which fails until #275 is fixed, so it is run by its own driver
+subroutine collect_faces_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("transports through the edge faces are copied from the arrays", test_from_arrays_faces) ]
+end subroutine collect_faces_tests
+
+!> Collect the test of the barotropic redistribution of the meridional transport next to a vanished cell, which fails
+!! until #276 is fixed, so it is run by its own driver
+subroutine collect_vanished_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("barotropic meridional redistribution with a vanished cell", test_barotropic_vanished) ]
+end subroutine collect_vanished_tests
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Helpers
@@ -119,7 +136,8 @@ end subroutine test_next_modulo_time
 !> The thickness update from the convergence of the horizontal fluxes.  The expected values are the cell volume
 !! plus the net inflow, divided by the area, so the cell volumes of the domain change only by the transports through
 !! the open faces, which cancel because the domain is periodic and the faces on the walls carry nothing.
-!! A flux that removes more than the content of a cell leaves the minimum thickness, Angstrom_H.
+!! A flux that removes more than the content of a cell leaves the minimum thickness, Angstrom_H.  The thicknesses
+!! of the first row of halo points are updated in the same way.
 subroutine test_h_horizontal(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -145,7 +163,8 @@ subroutine test_h_horizontal(error)
     enddo ; enddo ; enddo
     call update_h_horizontal_flux(G, GV, uh, vh, h_pre, h_new)
 
-    do k=1,GV%ke ; do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    ! The routine also updates the first row of halo points
+    do k=1,GV%ke ; do j=G%jsc-1,G%jec+1 ; do i=G%isc-1,G%iec+1
       expected = h_pre(i,j,k) + (((uh(i-1,j,k) - uh(i,j,k)) + (vh(i,j-1,k) - vh(i,j,k))) * G%IareaT(i,j))
       call check_real(error, h_new(i,j,k)*GV%H_to_m, expected*GV%H_to_m, thr=1.0e-12, rel=.true., &
                       more="thickness is the old volume plus the net inflow, divided by the area [m]")
@@ -182,6 +201,7 @@ end subroutine test_h_horizontal
 !> The thickness update from the convergence of the vertical entrainment fluxes.  The expected values are the
 !! hand-written sums for the top, bottom and interior layers, the column volume changes only by the entrainment
 !! through the top (ea of layer 1) and the bottom (eb of the bottom layer), and a negative result is set to zero.
+!! The first row of halo points is updated too.
 subroutine test_h_vertical(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -201,7 +221,8 @@ subroutine test_h_vertical(error)
     enddo ; enddo ; enddo
     ea(:,:,1) = 0.0 ; eb(:,:,nz) = 0.0 ! No exchange through the surface and bottom
     call update_h_vertical_flux(G, GV, ea, eb, h_pre, h_new)
-    do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    ! The routine also updates the first row of halo points
+    do j=G%jsc-1,G%jec+1 ; do i=G%isc-1,G%iec+1
       expected = h_pre(i,j,1) + (eb(i,j,1) - ea(i,j,2))
       call check_real(error, h_new(i,j,1)*GV%H_to_m, expected*GV%H_to_m, thr=1.0e-12, rel=.true., &
                       more="top layer gains from below and loses to the layer below [m]")
@@ -314,7 +335,8 @@ end subroutine test_limit_large
 
 !> After limiting a divergent field of large fluxes, every cell in the interior loses no more than its own volume:
 !! a cell whose outflow was larger than its volume is limited to half of it, and one whose outflow was below its
-!! volume is not changed.  The fluxes that enter a cell are never increased.
+!! volume is not changed.  The fluxes that enter a cell are never increased.  The cells of the first row of halo
+!! points are limited too, so that the water that enters the computational domain from them is also limited.
 subroutine test_limit_property(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -346,7 +368,7 @@ subroutine test_limit_property(error)
     uh0 = uh ; vh0 = vh
     call limit_mass_flux_3d(G, GV, uh, vh, ea, eb, h_pre)
     nbad = 0 ; nlim = 0
-    do k=1,nz ; do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    do k=1,nz ; do j=G%jsc-1,G%jec+1 ; do i=G%isc-1,G%iec+1
       out = (max(0.0, -uh(i-1,j,k)) + max(0.0, uh(i,j,k))) + (max(0.0, -vh(i,j-1,k)) + max(0.0, vh(i,j,k)))
       if (k > 1) then ; top = eb(i,j,k-1) - ea(i,j,k) ; else ; top = -ea(i,j,k) ; endif
       if (k < nz) then ; bot = ea(i,j,k+1) - eb(i,j,k) ; else ; bot = -eb(i,j,k) ; endif
@@ -354,7 +376,8 @@ subroutine test_limit_property(error)
       if (out > cell_vol(fx, i, j, k) * (1.0 + 1.0e-12)) nbad = nbad + 1
       if (abs(uh(i,j,k)) < abs(uh0(i,j,k)) .or. abs(vh(i,j,k)) < abs(vh0(i,j,k))) nlim = nlim + 1
     enddo ; enddo ; enddo
-    call check(error, nbad, 0, more="no interior cell loses more than its volume after limiting")
+    call check(error, nbad, 0, more="no cell of the domain or of its first row of halo points loses more than its "//&
+               "volume after limiting")
     call check(error, nlim > 0, .true., more="the test fluxes were large enough that some were limited")
     ! A flux is only ever made smaller
     call check(error, count(abs(uh) > abs(uh0)*(1.0 + 1.0e-14)) + count(abs(vh) > abs(vh0)*(1.0 + 1.0e-14)), 0, &
@@ -367,7 +390,12 @@ end subroutine test_limit_property
 !> Barotropic redistribution puts the column-integrated transport of each face into the layers in proportion to the
 !! volumes of the layers of the cell that the water leaves: the cell to the west or south of a face for a positive
 !! transport and the cell to the east or north for a negative one.  The column total of each face is unchanged and
-!! a face with a column total of zero ends with no flux.
+!! a face with a column total of zero ends with no flux.  The layers of each column have different volumes, and the
+!! vertical distribution of the volume differs between neighbouring columns, so that the result shows which cell is
+!! the donor.  The check of the column total in distribute_residual_uh_barotropic, which only writes a warning, uses
+!! the index j where it should use I (#277), so the warnings are not checked.  A vanished cell is
+!! handled wrongly by the meridional routine (#276), so there is none here, and
+!! test_barotropic_vanished, which is run by its own driver, checks that case.
 subroutine test_barotropic(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -381,7 +409,9 @@ subroutine test_barotropic(error)
   associate (G => fx%G, GV => fx%GV)
     nz = GV%ke
     allocate(hvol(G%isd:G%ied, G%jsd:G%jed, nz))
-    do k=1,nz ; do j=G%jsd,G%jed ; do i=G%isd,G%ied ; hvol(i,j,k) = cell_vol(fx, i, j, k) ; enddo ; enddo ; enddo
+    do k=1,nz ; do j=G%jsd,G%jed ; do i=G%isd,G%ied
+      hvol(i,j,k) = cell_vol(fx, i, j, k) * (1.0 + 0.3*real(modulo(i+2*j, 3))*real(k))
+    enddo ; enddo ; enddo
     allocate(uh(G%IsdB:G%IedB, G%jsd:G%jed, nz), vh(G%isd:G%ied, G%JsdB:G%JedB, nz), source=0.0)
     ! The columns have totals that are positive, zero and negative in turn, with different profiles
     do k=1,nz ; do j=G%jsd,G%jed ; do i=G%IsdB,G%IedB
@@ -436,34 +466,99 @@ subroutine test_barotropic(error)
   call test_fixture_end(fx)
 end subroutine test_barotropic
 
-!> Upwards redistribution of a transport that is larger than the volume of its layer fills the layer, then the layers
-!! above it, up to the volume of each layer less a small margin of 0.1 Angstrom_H of thickness, and what is left is
-!! passed to the layer below.  All of the layers have the same volume here, and a transport of three times the
-!! volume through layer 3 gives the donor cell's capacity (V - 0.1 Angstrom_H area) in layers 3, 2 and 1, and the
-!! three margins in layer 4.  The same holds for transports to the west and south, which are limited by the volumes
-!! of the cells that they enter, and for the meridional component.
-subroutine test_upwards(error)
+!> The barotropic redistribution of the meridional transport in a column of cells, one of which has vanished.  When
+!! distribute_residual_vh_barotropic finds a vanished cell at row j of a column i, it sets the volume that it uses
+!! for row i, not row j, to a negligible value (#276), unlike the zonal routine, which sets that of
+!! the vanished cell.  With the cell of layer 2 at row jsc+2 of the column isc vanished, the volume of layer 2 of
+!! row isc, which is jsc here, is replaced, so the positive transport through the face to the north of row jsc is
+!! not spread in proportion to the layers of that row, and its column total changes.
+subroutine test_barotropic_vanished(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
   real, allocatable :: hvol(:,:,:) ! The cell volumes [H L2 ~> m3 or kg]
+  real, allocatable :: vh(:,:,:), vh0(:,:,:) ! Transports [H L2 ~> m3 or kg]
+  real :: col, hsum ! A column total of a transport and of the volume of the donor cell [H L2 ~> m3 or kg]
+  integer :: i, j, k, nz, i0, j0
+
+  call test_fixture_init(fx, "offline_aux_vanished")
+  associate (G => fx%G, GV => fx%GV)
+    nz = GV%ke
+    call check(error, G%isc, G%jsc, more="the test needs the same first computational index in both directions")
+    if (allocated(error)) then
+      call test_fixture_end(fx) ; return
+    endif
+    i0 = G%isc ; j0 = G%jsc
+    allocate(hvol(G%isd:G%ied, G%jsd:G%jed, nz))
+    do k=1,nz ; do j=G%jsd,G%jed ; do i=G%isd,G%ied
+      hvol(i,j,k) = cell_vol(fx, i, j, k) * (1.0 + 0.3*real(modulo(i+2*j, 3))*real(k))
+    enddo ; enddo ; enddo
+    hvol(i0,j0+2,2) = 0.0
+    allocate(vh(G%isd:G%ied, G%JsdB:G%JedB, nz), source=0.0)
+    do k=1,nz ; do j=G%jsc,G%jec-1 ; do i=G%isd,G%ied
+      vh(i,j,k) = 0.1 * hvol(G%isc,G%jsc,1) * real(k)
+    enddo ; enddo ; enddo
+    vh0 = vh
+    call distribute_residual_vh_barotropic(G, GV, hvol, vh)
+
+    col = sum(vh0(i0,j0,:)) ; hsum = sum(hvol(i0,j0,:))
+    call check_real(error, sum(vh(i0,j0,:)) / hvol(G%isc,G%jsc,1), col / hvol(G%isc,G%jsc,1), thr=1.0e-13, &
+                    more="the column total of the meridional transport is unchanged (#276)")
+    do k=1,nz
+      call check_real(error, vh(i0,j0,k), col * hvol(i0,j0,k) / hsum, thr=1.0e-13*abs(col), &
+                      more="the total is spread in proportion to the layers of the southern cell, layer "//&
+                           char(48+k)//" (#276)")
+    enddo
+    ! Through the face to the north of the vanished cell, nothing goes through its layer
+    call check_real(error, vh(i0,j0+2,2), 0.0, thr=1.0e-13*abs(sum(vh0(i0,j0+2,:))), &
+                    more="no transport leaves a vanished cell")
+  end associate
+  call test_fixture_end(fx)
+end subroutine test_barotropic_vanished
+
+!> Upwards redistribution of a transport that is larger than the volume of its layer fills the layer, then the layers
+!! above it, up to the volume of each layer less a small margin of 0.1 Angstrom_H of thickness, and what is left is
+!! passed to the layer below.  The layers of a column have the same volume here, and the columns of neighbouring
+!! cells differ, so that the donor cell is the one whose volume limits the transport: the cell to the west or south
+!! of a face for a positive transport and the cell to the east or north for a negative one.  A transport of three
+!! times the volume V of the donor's layers through layer 3 gives the donor's capacity (V less the margin) in layers
+!! 3, 2 and 1, and the three margins in layer 4.  Angstrom_H is set to 1 m for this test, so that the margin is 1e-3
+!! of a layer and is resolved by the comparisons.  When the donor cell also loses water in a layer through its other
+!! face (hlos), what is put in that layer is limited to the larger of hup - hlos and half of hup, where hup is the
+!! donor's capacity, and this is checked with losses of 0.3 V in layer 3 (hup - hlos binds) and 0.8 V in layer 2
+!! (half of hup binds), which leave V - m, (V - m)/2, 0.7 V - m and 0.8 V + 2.5 m in layers 1 to 4, with m the margin.
+subroutine test_upwards(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(shared_grid_copy) :: saved ! The copy of the shared grids, from before Angstrom_H is changed
+  real, allocatable :: hvol(:,:,:) ! The cell volumes [H L2 ~> m3 or kg]
   real, allocatable :: uh(:,:,:), vh(:,:,:), uh0(:,:,:), vh0(:,:,:) ! Transports [H L2 ~> m3 or kg]
   real :: V, cap, marg ! A cell volume, its capacity and the margin [H L2 ~> m3 or kg]
-  integer :: i0, j0, k, nz
+  real :: Vnb ! The volume of the layers of the cell on the other side of a face [H L2 ~> m3 or kg]
+  integer :: i, j, i0, j0, k, nz
 
   call test_fixture_init(fx, "offline_aux_upwards")
+  call save_shared_grid(fx, saved)
+  fx%GV%Angstrom_H = 1.0 * fx%GV%m_to_H
   associate (G => fx%G, GV => fx%GV)
     nz = GV%ke
     i0 = G%isc + 2 ; j0 = G%jsc + 2
     allocate(hvol(G%isd:G%ied, G%jsd:G%jed, nz))
-    do k=1,nz ; hvol(:,:,k) = 100.0 * GV%m_to_H * G%areaT(:,:) ; enddo
+    ! The columns alternate between 100 m and 125 m in x and in y, like a checkerboard
+    do k=1,nz ; do j=G%jsd,G%jed ; do i=G%isd,G%ied
+      hvol(i,j,k) = (100.0 + 25.0*real(modulo(i+j, 2))) * GV%m_to_H * G%areaT(i,j)
+    enddo ; enddo ; enddo
     allocate(uh(G%IsdB:G%IedB, G%jsd:G%jed, nz), vh(G%isd:G%ied, G%JsdB:G%JedB, nz), source=0.0)
 
     ! A transport to the east is limited by the volume of the cell to the west of the face (i0)
     V = hvol(i0,j0,3) ; marg = 0.1 * GV%Angstrom_H * G%areaT(i0,j0) ; cap = V - marg
+    Vnb = hvol(i0+1,j0,3)
+    call check(error, abs(Vnb - V) > 0.1*V, more="the cells on the two sides of the zonal face differ")
     uh(i0,j0,3) = 3.0 * V
     call distribute_residual_uh_upwards(G, GV, hvol, uh)
     call check_real_array(error, uh(i0,j0,:)/V, [cap/V, cap/V, cap/V, 3.0*marg/V, 0.0], thr=1.0e-12, &
                           more="eastward transport of 3 volumes fills layers 3, 2 and 1, and the margin goes below")
+    call check_real(error, uh(i0,j0,4)/marg, 3.0, thr=1.0e-9, &
+                    more="three margins of 0.1 Angstrom_H go below the filled layers")
     call check_real(error, sum(uh(i0,j0,:))/V, 3.0, thr=1.0e-12, more="the column total of the eastward transport")
     call check_real(error, sum(abs(uh)) - sum(abs(uh(i0,j0,:))), 0.0, thr=0.0, more="no other face has transport")
 
@@ -483,8 +578,28 @@ subroutine test_upwards(error)
     call check_real_array(error, [uh(i0,j0,:)/V], [uh0(i0,j0,:)/V], thr=1.0e-13, &
                           more="transports that fit in their own layers are not moved")
 
+    ! An eastward transport from a cell that also loses water to the west through the face that is processed first
+    uh(:,:,:) = 0.0
+    V = hvol(i0,j0,3) ; marg = 0.1 * GV%Angstrom_H * G%areaT(i0,j0)
+    uh(i0-1,j0,3) = -0.3*V ; uh(i0-1,j0,2) = -0.8*V ; uh(i0,j0,3) = 3.0*V
+    call distribute_residual_uh_upwards(G, GV, hvol, uh)
+    call check_real_array(error, uh(i0,j0,:)/V, hlos_profile(V, marg, 1.0), thr=1.0e-12, &
+                          more="eastward transport from a cell that loses water to the west is limited by the loss")
+    call check_real_array(error, uh(i0-1,j0,:)/V, [0.0, -0.8, -0.3, 0.0, 0.0], thr=1.0e-12, &
+                          more="the westward transports that fit in the cell are not moved")
+    ! A westward transport from a cell that also loses water to the east through the face that is processed next
+    uh(:,:,:) = 0.0
+    V = hvol(i0+1,j0,3) ; marg = 0.1 * GV%Angstrom_H * G%areaT(i0+1,j0)
+    uh(i0+1,j0,3) = 0.3*V ; uh(i0+1,j0,2) = 0.8*V ; uh(i0,j0,3) = -3.0*V
+    call distribute_residual_uh_upwards(G, GV, hvol, uh)
+    call check_real_array(error, uh(i0,j0,:)/V, hlos_profile(V, marg, -1.0), thr=1.0e-12, &
+                          more="westward transport from a cell that loses water to the east is limited by the loss")
+    call check_real(error, sum(uh(i0+1,j0,:))/V, 1.1, thr=1.0e-12, &
+                    more="the column total of the eastward transport of the next face is unchanged")
+
     ! The meridional component, with the same rules, to the north and to the south
     V = hvol(i0,j0,3) ; marg = 0.1 * GV%Angstrom_H * G%areaT(i0,j0) ; cap = V - marg
+    call check(error, abs(hvol(i0,j0+1,3) - V) > 0.1*V, more="the cells on the two sides of the meridional face differ")
     vh(i0,j0,3) = 3.0 * V
     call distribute_residual_vh_upwards(G, GV, hvol, vh)
     call check_real_array(error, vh(i0,j0,:)/V, [cap/V, cap/V, cap/V, 3.0*marg/V, 0.0], thr=1.0e-12, &
@@ -500,9 +615,35 @@ subroutine test_upwards(error)
     call distribute_residual_vh_upwards(G, GV, hvol, vh)
     call check_real_array(error, [vh(i0,j0,:)/V], [vh0(i0,j0,:)/V], thr=1.0e-13, &
                           more="meridional transports that fit in their own layers are not moved")
+    vh(:,:,:) = 0.0
+    V = hvol(i0,j0,3) ; marg = 0.1 * GV%Angstrom_H * G%areaT(i0,j0)
+    vh(i0,j0-1,3) = -0.3*V ; vh(i0,j0-1,2) = -0.8*V ; vh(i0,j0,3) = 3.0*V
+    call distribute_residual_vh_upwards(G, GV, hvol, vh)
+    call check_real_array(error, vh(i0,j0,:)/V, hlos_profile(V, marg, 1.0), thr=1.0e-12, &
+                          more="northward transport from a cell that loses water to the south is limited by the loss")
+    vh(:,:,:) = 0.0
+    V = hvol(i0,j0+1,3) ; marg = 0.1 * GV%Angstrom_H * G%areaT(i0,j0+1)
+    vh(i0,j0+1,3) = 0.3*V ; vh(i0,j0+1,2) = 0.8*V ; vh(i0,j0,3) = -3.0*V
+    call distribute_residual_vh_upwards(G, GV, hvol, vh)
+    call check_real_array(error, vh(i0,j0,:)/V, hlos_profile(V, marg, -1.0), thr=1.0e-12, &
+                          more="southward transport from a cell that loses water to the north is limited by the loss")
   end associate
+  call restore_shared_grid(fx, saved)
   call test_fixture_end(fx)
 end subroutine test_upwards
+
+!> The transports of the 5 layers of a face, as fractions of the volume of the layers of the donor cell, after the
+!! upwards redistribution of 3 volumes through layer 3 from a donor that also loses 0.3 of a volume in layer 3 and
+!! 0.8 of a volume in layer 2 through its other face [nondim]
+function hlos_profile(V, marg, sgn) result(prof)
+  real, intent(in) :: V    !< The volume of the layers of the donor cell [H L2 ~> m3 or kg]
+  real, intent(in) :: marg !< The margin of 0.1 Angstrom_H of the donor cell [H L2 ~> m3 or kg]
+  real, intent(in) :: sgn  !< 1 for a positive transport and -1 for a negative one [nondim]
+  real :: prof(5) ! The transports as fractions of V [nondim]
+
+  prof(:) = [ (V - marg)/V, 0.5*(V - marg)/V, (0.7*V - marg)/V, (0.8*V + 2.5*marg)/V, 0.0 ]
+  prof(:) = sgn * prof(:)
+end function hlos_profile
 
 !> If the transport is more than the whole column can hold, the layers are all filled to their capacities, and the
 !! excess is put in the bottom layer, with a warning that the tracer may not be conserved.  Here 6 volumes through
@@ -622,7 +763,12 @@ subroutine test_diurnal(error)
 end subroutine test_diurnal
 
 !> Copying from the stored arrays takes the time level that is asked for, for the layers that the input has, and
-!! fills the remaining layers with zero.  Halo points are not changed.
+!! fills the remaining layers with zero.  Halo points are not changed.  update_offline_from_files fills the
+!! temperature and salinity below the input layers with those of the deepest input layer instead (see test_from_files);
+!! it is not clear whether this difference is intended, so only the documented filling with zero is checked here.
+!! The faces on the western and southern edges of the computational domain (IscB and JscB with symmetric memory) are
+!! not copied (#275), so only the faces of the cells of the computational domain are checked
+!! here, and test_from_arrays_faces, which is run by its own driver, checks the edge faces.
 subroutine test_from_arrays(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -674,12 +820,53 @@ subroutine test_from_arrays(error)
   call test_fixture_end(fx)
 end subroutine test_from_arrays
 
+!> The transports through all of the faces of the computational domain, including those on its western and
+!! southern edges (I = IscB and J = JscB), are copied from the stored arrays, as update_offline_from_files reads
+!! them for all of these faces and nothing updates the edge faces before they are used.  This fails while
+!! update_offline_from_arrays copies only the faces I = isc..iec and J = jsc..jec (#275).
+subroutine test_from_arrays_faces(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  real, allocatable :: uh_all(:,:,:,:), vh_all(:,:,:,:), h_all(:,:,:,:), T_all(:,:,:,:), S_all(:,:,:,:) ! The input
+  real, allocatable :: uh(:,:,:), vh(:,:,:), h(:,:,:), Tm(:,:,:), Sm(:,:,:) ! The fields that are set
+  character(len=200) :: fn ! The name of a file, which is not used
+  integer :: i, j, k, nz, nt
+
+  call test_fixture_init(fx, "offline_aux_arrays_faces")
+  associate (G => fx%G, GV => fx%GV)
+    nz = GV%ke ; nt = 2 ; fn = "unused"
+    allocate(uh_all(G%IsdB:G%IedB, G%jsd:G%jed, nz, nt), vh_all(G%isd:G%ied, G%JsdB:G%JedB, nz, nt))
+    allocate(h_all(G%isd:G%ied, G%jsd:G%jed, nz, nt), T_all(G%isd:G%ied, G%jsd:G%jed, nz, nt))
+    allocate(S_all(G%isd:G%ied, G%jsd:G%jed, nz, nt), source=35.0)
+    h_all(:,:,:,:) = 100.0 ; T_all(:,:,:,:) = 10.0
+    do k=1,nz ; do j=G%jsd,G%jed ; do i=G%IsdB,G%IedB
+      uh_all(i,j,k,:) = [1.0, 2.0] * real(100*k + 10*j + i)
+    enddo ; enddo ; enddo
+    do k=1,nz ; do j=G%JsdB,G%JedB ; do i=G%isd,G%ied
+      vh_all(i,j,k,:) = [3.0, 4.0] * real(100*k + 10*j + i)
+    enddo ; enddo ; enddo
+    allocate(uh(G%IsdB:G%IedB, G%jsd:G%jed, nz), source=-1.0)
+    allocate(vh(G%isd:G%ied, G%JsdB:G%JedB, nz), source=-1.0)
+    allocate(h(G%isd:G%ied, G%jsd:G%jed, nz), Tm(G%isd:G%ied, G%jsd:G%jed, nz), Sm(G%isd:G%ied, G%jsd:G%jed, nz), &
+             source=-1.0)
+    call update_offline_from_arrays(G, GV, nz, 2, fn, fn, fn, uh, vh, h, uh_all, vh_all, h_all, Tm, Sm, T_all, S_all)
+    call check_real_array(error, [uh(G%IscB,G%jsc:G%jec,:)], [uh_all(G%IscB,G%jsc:G%jec,:,2)], thr=0.0, &
+                          more="the transport through the western edge is copied (#275)")
+    call check_real_array(error, [vh(G%isc:G%iec,G%JscB,:)], [vh_all(G%isc:G%iec,G%JscB,:,2)], thr=0.0, &
+                          more="the transport through the southern edge is copied (#275)")
+  end associate
+  call test_fixture_end(fx)
+end subroutine test_from_arrays_faces
+
 !> Reading from files.  Files with two time levels are written with known values, and the routine reads the
 !! time level that it is given for the sum, mean and surface files and for the snapshot file independently.  The
 !! unit conversions are those of the routine: the thickness from m to H, the transports from kg to H L2, the
 !! temperature and salinity from their MKS units, the diffusivity from m2 s-1 and the mixed layer depth from m, the
 !! shortwave radiation is split equally into the direct and diffuse parts, and the mass fluxes and the radiation
-!! are zero at land points.
+!! are zero at land points.  The radiation is also set in the halo, from the neighbouring points of the periodic
+!! domain.  With fewer input layers than model layers, the temperature and salinity of the deepest input layer are
+!! copied into the layers below it, and the transports and thicknesses below it are zero.  The files are removed
+!! at the end.
 subroutine test_from_files(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -725,7 +912,7 @@ subroutine test_from_files(error)
     allocate(Kd(isd:ied,jsd:jed,nz+1), source=0.0) ; allocate(mld(isd:ied,jsd:jed), source=0.0)
     call allocate_forcing_type(G, fluxes, water=.true.)
     allocate(fluxes%sw(isd:ied,jsd:jed), fluxes%sw_vis_dir(isd:ied,jsd:jed), fluxes%sw_vis_dif(isd:ied,jsd:jed), &
-             fluxes%sw_nir_dir(isd:ied,jsd:jed), fluxes%sw_nir_dif(isd:ied,jsd:jed))
+             fluxes%sw_nir_dir(isd:ied,jsd:jed), fluxes%sw_nir_dif(isd:ied,jsd:jed), source=0.0)
     kg_to_HL2 = US%m_to_L**2 * GV%kg_m2_to_H
     kd_conv = GV%m2_s_to_HZ_T
 
@@ -781,7 +968,35 @@ subroutine test_from_files(error)
     call check_real(error, fluxes%netMassIn(ie,je), 0.0, thr=0.0, more="no mass flux in at a land point")
     call check_real(error, fluxes%sw(ie,je), 0.0, thr=0.0, more="no radiation at a land point")
     call check_real(error, fluxes%sw_nir_dif(ie,je), 0.0, thr=0.0, more="no diffuse radiation at a land point")
+    ! The domain is periodic in x, so the halo point to the west of the first column has the values of the last one
+    call check_real(error, fluxes%sw(G%isc-1,G%jsc) * US%QRZ_T_to_W_m2, swv_f(ie,G%jsc,2) + swn_f(ie,G%jsc,2), &
+                    thr=1.0e-12, rel=.true., more="the radiation is passed to the halo [W m-2]")
+    call check_real(error, fluxes%sw_vis_dif(G%isc-1,G%jsc) * US%QRZ_T_to_W_m2, 0.5*swv_f(ie,G%jsc,2), thr=1.0e-12, &
+                    rel=.true., more="the diffuse visible radiation is passed to the halo [W m-2]")
     G%mask2dT(ie,je) = mask_save
+
+    ! With two fewer layers in the input than in the model, the transports, temperature and salinity are read for the
+    ! input layers, the temperature and salinity of the layers below are those of the deepest input layer, and the
+    ! transports and thicknesses below it are zero
+    call update_offline_from_files(G, GV, US, nz-2, "offline_aux_in_mean.nc", "offline_aux_in_sum.nc", &
+                                   "offline_aux_in_snap.nc", "offline_aux_in_surf.nc", h_end, uhtr, vhtr, Tm, Sm, &
+                                   mld, Kd, fluxes, 1, 2, .false., "ePBL_h_ML", .false., .true., .false.)
+    do j=G%jsc,G%jec ; do i=G%isc,G%iec
+      call check_real(error, Tm(i,j,nz-2) * US%C_to_degC, T_f(i,j,nz-2,1), thr=1.0e-12, rel=.true., &
+                      more="the temperature of the deepest input layer is read [degC]")
+      call check_real(error, h_end(i,j,nz-2) * GV%H_to_m, h_f(i,j,nz-2,2), thr=1.0e-12, rel=.true., &
+                      more="the thickness of the deepest input layer is read from the snapshot file [m]")
+      do k=nz-1,nz
+        call check_real(error, Tm(i,j,k) * US%C_to_degC, T_f(i,j,nz-2,1), thr=1.0e-12, rel=.true., &
+                        more="the temperature below the input layers is that of the deepest input layer [degC]")
+        call check_real(error, Sm(i,j,k) * US%S_to_ppt, S_f(i,j,nz-2,1), thr=1.0e-12, rel=.true., &
+                        more="the salinity below the input layers is that of the deepest input layer [ppt]")
+        call check_real(error, h_end(i,j,k), 0.0, thr=0.0, more="the thickness below the input layers is zero")
+        call check_real(error, uhtr(i,j,k), 0.0, thr=0.0, more="the zonal transport below the input layers is zero")
+        call check_real(error, vhtr(i,j,k), 0.0, thr=0.0, &
+                        more="the meridional transport below the input layers is zero")
+      enddo
+    enddo ; enddo
 
     ! Without the transports, the thicknesses, temperature and salinity are not read and are not changed, without
     ! the mixed layer depth and radiation, the surface fields are not read, and without ALE the mass fluxes are
@@ -802,6 +1017,7 @@ subroutine test_from_files(error)
     deallocate(fluxes%sw, fluxes%sw_vis_dir, fluxes%sw_vis_dif, fluxes%sw_nir_dir, fluxes%sw_nir_dif)
     call deallocate_forcing_type(fluxes)
   end associate
+  call remove_offline_files("offline_aux_in")
   call test_fixture_end(fx)
 end subroutine test_from_files
 
