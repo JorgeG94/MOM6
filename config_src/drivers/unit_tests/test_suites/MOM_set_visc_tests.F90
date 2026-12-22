@@ -20,6 +20,11 @@
 !! h = h_N / (1/2 + sqrt(1/4 + (2 f h_N / u*)**2)), bounded below by BBL_THICK_MIN, and the viscosity is
 !! sqrt(Cd) u* h, bounded below by KV_BBL_MIN.  The expected values are in MKS units and are compared with results
 !! converted from the units of the model, so that a run with dimensional rescaling tests dimensional consistency.
+!!
+!! The properties at velocity points are means of the two neighboring tracer points (or of the two neighboring
+!! vertices for the Coriolis parameter).  To test these means without new expected values, some tests add a
+!! checkerboard, a (-1)**(i+j), to the Coriolis parameter, to the friction velocity or to the temperature of one layer,
+!! which leaves the mean of any two neighbors unchanged.
 module MOM_set_visc_tests
 
 use MOM_EOS, only : EOS_type, EOS_init
@@ -29,7 +34,7 @@ use MOM_forcing_type, only : mech_forcing
 use MOM_io, only : create_MOM_file, MOM_write_field, MOM_field, MOM_infra_file, vardesc, var_desc, SINGLE_FILE
 use MOM_open_boundary, only : ocean_OBC_type, open_boundary_end
 use MOM_open_boundary_tests, only : begin_case, obc_case
-use MOM_restart, only : MOM_restart_CS, restart_init, restart_end
+use MOM_restart, only : MOM_restart_CS, restart_init, restart_end, set_initialized, query_initialized
 use MOM_set_visc, only : set_viscous_BBL, set_viscous_ML, set_visc_init, set_visc_end, set_visc_register_restarts
 use MOM_set_visc, only : set_u_at_v, set_v_at_u, set_visc_CS
 use MOM_set_visc, only : find_L_open_uniform_slope, find_L_open_concave_trigonometric
@@ -41,7 +46,7 @@ use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
 
-public :: collect_tests, collect_nonbous_tests
+public :: collect_tests, collect_nonbous_tests, collect_restrat_tests
 public :: sv_state, sv_setup, sv_finish, set_flow, set_strat, run_bbl, run_ml, set_forces, end_forces
 
 real, parameter :: h_m = 100.0         !< The thickness of each layer [m]
@@ -76,6 +81,7 @@ type :: sv_state
   real, allocatable :: frac_v(:,:)      !< Fractional ice shelf coverage at v-points [nondim]
   real, allocatable :: p_surf(:,:)      !< Surface pressure [R L2 T-2 ~> Pa]
   real, allocatable :: tideamp(:,:)     !< The tidal amplitude that is read from a file [m s-1]
+  real, allocatable :: f_save(:,:)      !< The Coriolis parameter of the grid, to restore [T-1 ~> s-1]
 end type sv_state
 
 contains
@@ -98,6 +104,7 @@ subroutine collect_tests(tests)
     new_unittest("correct bounds on the boundary layer thickness and viscosity", test_correct_bounds), &
     new_unittest("drag as a body force", test_body_force), &
     new_unittest("Richardson number mixing limits the thickness", test_rino_cap), &
+    new_unittest("defaults that depend on other parameters", test_init_dependent_defaults), &
     new_unittest("closed faces have no boundary layer", test_closed_faces), &
     new_unittest("no boundary layer without a bottom drag law", test_no_drag_law), &
     new_unittest("meridional velocity at u-points and zonal velocity at v-points", test_cross_velocity), &
@@ -107,6 +114,10 @@ subroutine collect_tests(tests)
     new_unittest("channel drag at the walls treats land as shallow", test_channel_walls), &
     new_unittest("channel drag on a uniform slope", test_channel_slope), &
     new_unittest("channel drag on concave and convex bathymetry", test_channel_curved), &
+    new_unittest("channel drag at v-points on a bottom that slopes zonally", test_channel_slope_v), &
+    new_unittest("channel drag with harmonic mean depths below the shelf break", test_channel_harmonic), &
+    new_unittest("channel drag on a slope with corrected bounds", test_channel_slope_bounds), &
+    new_unittest("channel drag and drag as a body force add up", test_channel_body_force), &
     new_unittest("open widths for a uniformly sloping bottom", test_L_uniform), &
     new_unittest("open widths for concave bathymetry", test_L_concave), &
     new_unittest("open widths for convex bathymetry", test_L_convex), &
@@ -114,7 +125,9 @@ subroutine collect_tests(tests)
     new_unittest("viscous mixed layer from the bulk Richardson number with an equation of state", test_ml_dynamic), &
     new_unittest("viscous mixed layer from the bulk Richardson number with layer densities", test_ml_dynamic_rlay), &
     new_unittest("viscous mixed layer with turbulence decay and rotation", test_ml_decay), &
+    new_unittest("viscous mixed layer from the shear of the flow without wind", test_ml_flow), &
     new_unittest("top boundary layer under an ice shelf", test_ml_shelf), &
+    new_unittest("top boundary layer under an ice shelf: flow, bounds, drag laws and columns", test_ml_shelf_cases), &
     new_unittest("restart fields that are registered", test_register_restarts), &
     new_unittest("spatially varying drag coefficient from a file", test_cdrag_map), &
     new_unittest("tidal background velocity from a file", test_tidal_bg), &
@@ -136,11 +149,24 @@ subroutine collect_nonbous_tests(tests)
     new_unittest("linear drag does not depend on the velocity", test_linear_drag), &
     new_unittest("stratification limits the boundary layer thickness with an equation of state", test_stratified_eos), &
     new_unittest("channel drag on a uniform slope", test_channel_slope), &
+    new_unittest("channel drag at v-points on a bottom that slopes zonally", test_channel_slope_v), &
     new_unittest("viscous mixed layer from the bulk Richardson number with an equation of state", test_ml_dynamic), &
+    new_unittest("viscous mixed layer from the shear of the flow without wind", test_ml_flow), &
     new_unittest("top boundary layer under an ice shelf", test_ml_shelf), &
+    new_unittest("top boundary layer under an ice shelf: flow, bounds, drag laws and columns", test_ml_shelf_cases), &
     new_unittest("viscous mixed layer that includes the mixed layers of the vertical grid", test_ml_bulk), &
     new_unittest("bottom boundary layer with an open boundary and layer densities", test_bbl_obc_rlay) ]
 end subroutine collect_nonbous_tests
+
+!> Collect the test that the mixed layer restratification scheme selected with RESTRAT_SCHEME = "BODNER23" registers
+!! the same restart fields as the deprecated MLE%USE_BODNER23, which fails on purpose until #305
+!! is fixed
+subroutine collect_restrat_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("RESTRAT_SCHEME = BODNER23 registers the fields of MLE%USE_BODNER23", &
+                         test_register_restrat_scheme) ]
+end subroutine collect_restrat_tests
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Helpers
@@ -259,6 +285,70 @@ subroutine set_strat(fx, st, dT)
   enddo
 end subroutine set_strat
 
+!> Set the salinity of the layers so that each layer is saltier, and so denser, than the one above by dS, with a uniform
+!! temperature of 10 degC, so that with the linear equation of state, whose DRHO_DS is 0.8 kg m-3 ppt-1 by default, the
+!! density increases by 0.8 dS from one layer to the next.  A salinity step of dR / 0.8 gives the same stratification
+!! as a temperature step of dR / 0.2.
+subroutine set_strat_s(fx, st, dS)
+  type(test_fixture_type), intent(in)    :: fx !< The model setup
+  type(sv_state),          intent(inout) :: st !< The state
+  real,                    intent(in)    :: dS !< The salinity increase from one layer to the next [ppt]
+  integer :: k ! A layer index
+
+  do k=1,fx%GV%ke
+    st%T(:,:,k) = 10.0 * fx%US%degC_to_C
+    st%S(:,:,k) = (35.0 + dS * real(k-1)) * fx%US%ppt_to_S
+  enddo
+end subroutine set_strat_s
+
+!> The sign of a checkerboard pattern, 1 where i + j is even and -1 where it is odd [nondim].  The sum of the values at
+!! two neighboring points in either direction is zero.
+real function checker(i, j)
+  integer, intent(in) :: i !< The i-index of the point
+  integer, intent(in) :: j !< The j-index of the point
+
+  checker = 1.0 ; if (modulo(i + j, 2) == 1) checker = -1.0
+end function checker
+
+!> Add a checkerboard of amplitude amp to the temperature of layer k of every column.  The mean of the temperatures of
+!! any two neighboring columns, which is what is used at the velocity points, does not change.
+subroutine checker_T(fx, st, k, amp)
+  type(test_fixture_type), intent(in)    :: fx  !< The model setup
+  type(sv_state),          intent(inout) :: st  !< The state
+  integer,                 intent(in)    :: k   !< The layer
+  real,                    intent(in)    :: amp !< The amplitude of the checkerboard [degC]
+  integer :: i, j ! Horizontal indices
+
+  do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    st%T(i,j,k) = st%T(i,j,k) + checker(i, j) * amp * fx%US%degC_to_C
+  enddo ; enddo
+end subroutine checker_T
+
+!> Add a checkerboard of amplitude amp to the Coriolis parameter at the vertices of the shared grid, saving the values
+!! that are there, which restore_f puts back.  The mean of any two neighboring vertices, as used to find the Coriolis
+!! parameter at a velocity point, does not change.
+subroutine checker_f(fx, st, amp)
+  type(test_fixture_type), intent(inout) :: fx  !< The model setup
+  type(sv_state),          intent(inout) :: st  !< The state
+  real,                    intent(in)    :: amp !< The amplitude of the checkerboard [s-1]
+  integer :: I, J ! Indices of the vertices
+
+  allocate(st%f_save(fx%G%IsdB:fx%G%IedB,fx%G%JsdB:fx%G%JedB))
+  st%f_save(:,:) = fx%G%CoriolisBu(:,:)
+  do J=fx%G%JsdB,fx%G%JedB ; do I=fx%G%IsdB,fx%G%IedB
+    fx%G%CoriolisBu(I,J) = fx%G%CoriolisBu(I,J) + checker(I, J) * amp * fx%US%T_to_s
+  enddo ; enddo
+end subroutine checker_f
+
+!> Restore the Coriolis parameter that checker_f changed
+subroutine restore_f(fx, st)
+  type(test_fixture_type), intent(inout) :: fx !< The model setup
+  type(sv_state),          intent(inout) :: st !< The state
+
+  fx%G%CoriolisBu(:,:) = st%f_save(:,:)
+  deallocate(st%f_save)
+end subroutine restore_f
+
 !> Call the bottom boundary layer calculation
 subroutine run_bbl(fx, st)
   type(test_fixture_type), intent(inout) :: fx !< The model setup
@@ -295,27 +385,30 @@ end function ustarsq_mks
 !! layer that is m layers above the bottom takes dR H (m + 1) (m + 2) / 2, so each layer is entrained in full,
 !! until the next one needs more than the available energy, in which part of it is entrained, in proportion to the
 !! square root of the ratio of the energy that is left to what the layer needs.
-real function strat_thickness(dRH, nz, thresh)
+real function strat_thickness(dRH, nz, thresh, hlay)
   real,    intent(in) :: dRH    !< The density increase from layer to layer times the layer thickness [kg m-2]
   integer, intent(in) :: nz     !< The number of layers
   real,    intent(in) :: thresh !< The energy available, 400 rho0 u*^2 / g [kg m-2]
+  real, optional, intent(in) :: hlay !< The thickness of each layer, by default 100 m [m]
   real :: oldfn, Dfn ! The energy to entrain the layers so far, and the extra energy for another layer [kg m-2]
+  real :: hl ! The thickness of each layer [m]
   integer :: m ! The number of layers that have been entrained
 
+  hl = h_m ; if (present(hlay)) hl = hlay
   strat_thickness = 0.0
   do m=0,nz-2
     oldfn = dRH * 0.5 * real(m * (m+1))
     if (oldfn >= thresh) return
     Dfn = dRH * real(m+1)
     if (oldfn + Dfn <= thresh) then
-      strat_thickness = strat_thickness + h_m
+      strat_thickness = strat_thickness + hl
     else
-      strat_thickness = strat_thickness + h_m * sqrt((thresh - oldfn) / Dfn)
+      strat_thickness = strat_thickness + hl * sqrt((thresh - oldfn) / Dfn)
       return
     endif
   enddo
   ! Every layer but the top one has been entrained, and the top layer is included if the energy suffices.
-  if (dRH * 0.5 * real((nz-1) * nz) < thresh) strat_thickness = strat_thickness + h_m
+  if (dRH * 0.5 * real((nz-1) * nz) < thresh) strat_thickness = strat_thickness + hl
 end function strat_thickness
 
 !> The thickness of the bottom boundary layer from the stratification limited thickness and the friction velocity
@@ -490,7 +583,9 @@ end subroutine test_zero_flow
 !! the meridional direction and a diagonal flow, with a background velocity that is added in quadrature, the
 !! friction velocity is the square root of the drag coefficient times the root mean square velocity, and the
 !! thickness is the rotation limited one, which is less than u* / (2 f) and than the depth.  The viscosity is
-!! cdrag U_rms times the thickness.  The same is found with an equation of state and with layer densities.
+!! cdrag U_rms times the thickness.  The same is found with an equation of state and with layer densities.  The
+!! rotation limited thickness depends on the Coriolis parameter at the velocity points, which is the mean of the two
+!! neighboring vertices, so a checkerboard of 0.5e-4 s-1 is added to it, which does not change that mean.
 subroutine test_unstratified(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -505,7 +600,9 @@ subroutine test_unstratified(error)
     call sv_setup(fx, st, "sv_unstrat"//to_str(ieos), [character(len=60) :: 'DRAG_BG_VEL = 0.02'], eos=(ieos==1))
     do n=1,3
       call set_flow(fx, st, uvel(n), vvel(n))
+      call checker_f(fx, st, 0.5e-4)
       call run_bbl(fx, st)
+      call restore_f(fx, st)
       ustar = sqrt(cdrag * (uvel(n)**2 + vvel(n)**2 + ubg**2))
       bbl = bbl_formula(5.0 * h_m, ustar, 0.0)
       call check_bbl_uniform(error, fx, st, bbl, ustar * sqrt(cdrag) * bbl, "unstratified case "//to_str(n) &
@@ -546,7 +643,10 @@ end subroutine test_linear_drag
 
 !> In a column in which each layer is 0.5 degC colder than the one above, so that the density increases by 0.1 kg m-3
 !! from layer to layer, the stratification limited thickness is found from the energy criterion, and the layer is
-!! thinner than in the unstratified column.
+!! thinner than in the unstratified column.  The temperature at the velocity points is the mean of the two neighboring
+!! columns, so a checkerboard of 0.2 degC in the temperature of layer 4, which is entrained, does not change the
+!! result.  A column in which each layer is saltier than the one above by 0.1 / 0.8 ppt has the same stratification
+!! with the linear equation of state, so it gives the same thickness.
 subroutine test_stratified_eos(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -555,19 +655,30 @@ subroutine test_stratified_eos(error)
                                                      ! temperature step [degC]
   real :: ustar, hN, bbl ! The expected friction velocity [m s-1], stratified thickness and boundary layer thickness [m]
   real :: thresh ! The energy available for mixing [kg m-2]
+  integer :: n ! A case index
+  character(len=40) :: lab ! A label for the case
 
   call sv_setup(fx, st, "sv_strat_eos", [character(len=60) :: 'DRAG_BG_VEL = 0.1'])
-  call set_strat(fx, st, dT)
-  call set_flow(fx, st, ubar, 0.0)
-  call run_bbl(fx, st)
   ustar = sqrt(cdrag * (ubar**2 + ubg**2))
   thresh = ustarsq_mks(fx, ustar)
   hN = strat_thickness(-drho_dT * dT * h_m, fx%GV%ke, thresh)
   bbl = bbl_formula(hN, ustar, 0.0)
   call check(error, (hN > 2.0 * h_m) .and. (hN < 3.0 * h_m), .true., &
       more="the case entrains two layers and part of a third")
-  call check_bbl_uniform(error, fx, st, bbl, sqrt(cdrag) * ustar * bbl, "stratified with an equation of state", 1.0e-9)
   call check(error, bbl < bbl_formula(5.0 * h_m, ustar, 0.0), .true., more="stratification reduces the thickness")
+  do n=1,2
+    if (n == 1) then
+      lab = "stratified by temperature"
+      call set_strat(fx, st, dT)
+      call checker_T(fx, st, 4, 0.2)
+    else
+      lab = "stratified by salinity"
+      call set_strat_s(fx, st, -drho_dT * dT / 0.8)
+    endif
+    call set_flow(fx, st, ubar, 0.0)
+    call run_bbl(fx, st)
+    call check_bbl_uniform(error, fx, st, bbl, sqrt(cdrag) * ustar * bbl, trim(lab), 1.0e-9)
+  enddo
   call sv_finish(fx, st)
 end subroutine test_stratified_eos
 
@@ -640,47 +751,69 @@ end subroutine test_hbbl_profile
 !! thicknesses on either side, which is biased to the thinner layer, and otherwise it is the arithmetic mean.  In
 !! columns that are alternately 100 m and 200 m thick, that is 133.3 m for a velocity that points from the thin to
 !! the thick column and 150 m for a velocity that points from the thick to the thin one, so for an unstratified
-!! column the thickness of the boundary layer is that of the formula with 5 of these thicknesses.  At v-points the
-!! thicknesses to the south and the north are equal, so the thickness is that of the column.
+!! column the thickness of the boundary layer is that of the formula with 5 of these thicknesses.  This is done with
+!! columns that alternate in the zonal direction and a zonal flow, for the u-points, and with columns that alternate in
+!! the meridional direction and a meridional flow, for the v-points.  At the other velocity points the thicknesses on
+!! either side are equal, so the thickness is that of the column.
 subroutine test_upwind_thickness(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
   type(sv_state), target :: st ! The state of the test
   real, parameter :: ubg = 0.02, ubar = 0.3 ! The background velocity and the speed of the flow [m s-1]
-  real :: hl, hr, hv, ustar, bbl, hcol ! The thicknesses to the west and east [m], at the point [m], the friction
+  real :: hl, hr, hv, ustar, bbl, hcol ! The thicknesses on the two sides [m], at the point [m], the friction
                                        ! velocity [m s-1], expected thickness [m] and column thickness [m]
   integer :: i, j, k, n ! Indices
   real :: sgn ! The direction of the flow [nondim]
+  logical :: merid ! True if the columns alternate in the meridional direction, with a meridional flow
 
   ustar = sqrt(cdrag * (ubar**2 + ubg**2))
-  do n=1,2
-    sgn = merge(1.0, -1.0, n==1)
+  do n=1,4
+    sgn = merge(1.0, -1.0, mod(n,2)==1) ; merid = (n > 2)
     call sv_setup(fx, st, "sv_upwind"//to_str(n), [character(len=60) :: 'DRAG_BG_VEL = 0.02', 'HBBL = 2000.0'])
     do k=1,fx%GV%ke ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
-      st%h(i,j,k) = merge(100.0, 200.0, mod(i,2)==0) * fx%GV%m_to_H
+      st%h(i,j,k) = col_thick(merge(j, i, merid)) * fx%GV%m_to_H
     enddo ; enddo ; enddo
-    call set_flow(fx, st, sgn*ubar, 0.0)
+    if (merid) then
+      call set_flow(fx, st, 0.0, sgn*ubar)
+    else
+      call set_flow(fx, st, sgn*ubar, 0.0)
+    endif
     call run_bbl(fx, st)
     do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
-      hl = merge(100.0, 200.0, mod(i,2)==0) ; hr = merge(100.0, 200.0, mod(i+1,2)==0)
-      if (sgn * (hr - hl) >= 0.0) then
-        hv = 2.0 * hl * hr / (hl + hr)
+      if (merid) then
+        hv = col_thick(j)
       else
+        hl = col_thick(i) ; hr = col_thick(i+1)
         hv = 0.5 * (hl + hr)
+        if (sgn * (hr - hl) >= 0.0) hv = 2.0 * hl * hr / (hl + hr)
       endif
       bbl = bbl_formula(5.0 * hv, ustar, 0.0)
       call check_real(error, st%visc%bbl_thick_u(i,j) * fx%US%Z_to_m, bbl, thr=1.0e-9*bbl, &
-                      more="upwind-biased thickness at u-point "//to_str(i)//","//to_str(j)//" flow "//to_str(n))
+                      more="thickness at u-point "//to_str(i)//","//to_str(j)//" flow "//to_str(n))
     enddo ; enddo
     do j=fx%G%jsc,fx%G%jec-1 ; do i=fx%G%isc,fx%G%iec
-      hcol = merge(100.0, 200.0, mod(i,2)==0)
-      bbl = bbl_formula(5.0 * hcol, ustar, 0.0)
+      if (merid) then
+        hl = col_thick(j) ; hr = col_thick(j+1)
+        hv = 0.5 * (hl + hr)
+        if (sgn * (hr - hl) >= 0.0) hv = 2.0 * hl * hr / (hl + hr)
+      else
+        hcol = col_thick(i) ; hv = hcol
+      endif
+      bbl = bbl_formula(5.0 * hv, ustar, 0.0)
       call check_real(error, st%visc%bbl_thick_v(i,j) * fx%US%Z_to_m, bbl, thr=1.0e-9*bbl, &
                       more="thickness at v-point "//to_str(i)//","//to_str(j)//" flow "//to_str(n))
     enddo ; enddo
     call sv_finish(fx, st)
   enddo
 end subroutine test_upwind_thickness
+
+!> The thickness of the layers of a column in which the thickness alternates from one column to the next, 100 m in
+!! the columns with an even index and 200 m in the others [m]
+real function col_thick(i)
+  integer, intent(in) :: i !< The index of the column in the direction in which the thickness alternates
+
+  col_thick = merge(100.0, 200.0, modulo(i,2)==0)
+end function col_thick
 
 !> BBL_THICK_MIN is a lower bound on the thickness whether or not there is a background velocity, which are separate
 !! branches of the calculation.  A minimum above the natural thickness gives the minimum, and one below it does not
@@ -800,6 +933,59 @@ subroutine test_rino_cap(error)
                          bbl_formula(5.0 * h_m, ustar, 0.0), "a thickness below the cap is unchanged", 1.0e-9)
   call sv_finish(fx, st)
 end subroutine test_rino_cap
+
+!> Some defaults depend on other parameters: SMAG_CONST_CHANNEL is SMAG_LAP_CONST if that is set and 0.15 otherwise,
+!! or if it is negative, ML_OMEGA_FRAC is 1 with the deprecated ML_USE_OMEGA, BULK_RI_ML_VISC and TKE_DECAY_VISC are
+!! BULK_RI_ML and TKE_DECAY, and CHANNEL_DRAG_MAX_BBL_THICK is HBBL / 2 with Richardson number mixing (from
+!! USE_JACKSON_PARAM, unless ADIABATIC), HBBL with drag as a body force, and otherwise -1, for no limit.
+subroutine test_init_dependent_defaults(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sv_state), target :: st ! The state of the test
+
+  call sv_setup(fx, st, "sv_dflt_smag", [character(len=60) :: 'CHANNEL_DRAG = True', 'SMAG_LAP_CONST = 0.3'])
+  call check_real(error, st%CS%c_Smag, 0.3, thr=0.0, more="SMAG_CONST_CHANNEL follows SMAG_LAP_CONST")
+  call check(error, st%CS%concave_trigonometric_L, .true., more="default TRIG_CHANNEL_DRAG_WIDTHS")
+  call check_real(error, st%CS%Chan_drag_max_vol * fx%US%Z_to_m, -1.0, thr=0.0, &
+                  more="no limit on the channel drag volume by default")
+  call sv_finish(fx, st)
+  call sv_setup(fx, st, "sv_dflt_smag2", [character(len=60) :: 'CHANNEL_DRAG = True'])
+  call check_real(error, st%CS%c_Smag, 0.15, thr=0.0, more="SMAG_CONST_CHANNEL is 0.15 without SMAG_LAP_CONST")
+  call sv_finish(fx, st)
+  call sv_setup(fx, st, "sv_dflt_smag3", [character(len=60) :: 'CHANNEL_DRAG = True', 'SMAG_LAP_CONST = 0.3', &
+                'SMAG_CONST_CHANNEL = -1.0'])
+  call check_real(error, st%CS%c_Smag, 0.15, thr=0.0, more="a negative SMAG_CONST_CHANNEL is replaced by 0.15")
+  call sv_finish(fx, st)
+
+  call sv_setup(fx, st, "sv_dflt_omega", [character(len=60) :: 'DYNAMIC_VISCOUS_ML = True', 'ML_USE_OMEGA = True', &
+                'BULK_RI_ML = 0.4', 'TKE_DECAY = 2.0'])
+  call check_real(error, st%CS%omega_frac, 1.0, thr=0.0, more="ML_OMEGA_FRAC is 1 with ML_USE_OMEGA")
+  call check_real(error, st%CS%bulk_Ri_ML, 0.4, thr=0.0, more="BULK_RI_ML_VISC follows BULK_RI_ML")
+  call check_real(error, st%CS%TKE_decay, 2.0, thr=0.0, more="TKE_DECAY_VISC follows TKE_DECAY")
+  call check_real(error, st%CS%omega * fx%US%s_to_T, 7.2921e-5, thr=1.0e-16, more="default OMEGA [s-1]")
+  call sv_finish(fx, st)
+  call sv_setup(fx, st, "sv_dflt_omega2", [character(len=60) :: 'DYNAMIC_VISCOUS_ML = True'])
+  call check_real(error, st%CS%omega_frac, 0.0, thr=0.0, more="ML_OMEGA_FRAC is 0 by default")
+  call check_real(error, st%CS%bulk_Ri_ML, 0.0, thr=0.0, more="BULK_RI_ML_VISC is 0 by default")
+  call check_real(error, st%CS%TKE_decay, 0.0, thr=0.0, more="TKE_DECAY_VISC is 0 by default")
+  call sv_finish(fx, st)
+
+  call sv_setup(fx, st, "sv_dflt_jackson", [character(len=60) :: 'CHANNEL_DRAG = True', 'USE_JACKSON_PARAM = True'])
+  call check(error, st%CS%RiNo_mix, .true., more="USE_JACKSON_PARAM sets RiNo_mix")
+  call check_real(error, st%CS%Chan_drag_max_vol * fx%US%Z_to_m, 75.0, thr=1.0e-12, &
+                  more="CHANNEL_DRAG_MAX_BBL_THICK is HBBL / 2 with Richardson number mixing [m]")
+  call sv_finish(fx, st)
+  call sv_setup(fx, st, "sv_dflt_jackson2", [character(len=60) :: 'CHANNEL_DRAG = True', 'USE_JACKSON_PARAM = True', &
+                'ADIABATIC = True'])
+  call check(error, st%CS%RiNo_mix, .false., more="there is no Richardson number mixing if ADIABATIC")
+  call check_real(error, st%CS%Chan_drag_max_vol * fx%US%Z_to_m, -1.0, thr=0.0, &
+                  more="no limit on the channel drag volume if ADIABATIC")
+  call sv_finish(fx, st)
+  call sv_setup(fx, st, "sv_dflt_body", [character(len=60) :: 'CHANNEL_DRAG = True', 'DRAG_AS_BODY_FORCE = True'])
+  call check_real(error, st%CS%Chan_drag_max_vol * fx%US%Z_to_m, 150.0, thr=1.0e-12, &
+                  more="CHANNEL_DRAG_MAX_BBL_THICK is HBBL with drag as a body force [m]")
+  call sv_finish(fx, st)
+end subroutine test_init_dependent_defaults
 
 !> Velocity points on closed faces are skipped, so they keep their initial value of zero, and the other points do not
 !! depend on them, in this case because the velocity is uniform and the neighbors of the closed points are open.
@@ -1087,6 +1273,29 @@ subroutine check_channel_u(error, fx, st, i, j, bbl, ustar, frac, ray, label)
                        more=label//": Rayleigh drag at "//to_str(i)//","//to_str(j))
 end subroutine check_channel_u
 
+!> Check the viscosity and Rayleigh drag at one v-point
+subroutine check_channel_v(error, fx, st, i, j, bbl, ustar, frac, ray, label)
+  type(error_type), allocatable, intent(inout) :: error !< Accumulated failures for the test
+  type(test_fixture_type), intent(in) :: fx    !< The model setup
+  type(sv_state),          intent(in) :: st    !< The state
+  integer,                 intent(in) :: i     !< The i-index of the v-point
+  integer,                 intent(in) :: j     !< The j-index of the v-point
+  real,                    intent(in) :: bbl   !< The thickness of the boundary layer [m]
+  real,                    intent(in) :: ustar !< The friction velocity [m s-1]
+  real,                    intent(in) :: frac  !< The viscous fraction of the drag [nondim]
+  real,                    intent(in) :: ray(5) !< The expected Rayleigh drag velocity of each layer [m s-1]
+  character(len=*),        intent(in) :: label !< A description of the case
+  integer :: k ! A layer index
+
+  call check_real(error, st%visc%bbl_thick_v(i,j) * fx%US%Z_to_m, bbl, thr=1.0e-9*bbl, &
+                  more=label//": thickness at "//to_str(i)//","//to_str(j))
+  call check_real(error, st%visc%Kv_bbl_v(i,j) * fx%GV%HZ_T_to_m2_s, max(kv_ref, sqrt(cdrag) * ustar * bbl * frac), &
+                  thr=1.0e-9*max(kv_ref, sqrt(cdrag) * ustar * bbl), &
+                  more=label//": viscosity at "//to_str(i)//","//to_str(j))
+  call check_real_array(error, [(st%visc%Ray_v(i,j,k) * fx%GV%H_to_m * fx%US%s_to_T, k=1,5)], ray, &
+                        thr=1.0e-9*maxval(ray) + 1e-15, more=label//": Rayleigh drag at "//to_str(i)//","//to_str(j))
+end subroutine check_channel_v
+
 !> The thickness of the bottom boundary layer, the friction velocity and the root mean square speed for a flow
 !! in an unstratified column of 500 m, for a uniform flow with a background velocity of 0.02 m/s
 subroutine flow_properties(ubar, vbar, ustar, urms, bbl)
@@ -1200,7 +1409,7 @@ subroutine test_channel_walls(error)
   call channel_L(fx, st, 0.0, 1000.0, 1000.0, volb, L)
   call check(error, all(L(1:5) < 1.0) .and. all(L(1:5) > L(2:6)), .true., &
              more="the cell next to the wall is never fully open and is wider higher up")
-  call channel_response(L, volb, min(bbl, bbl), hlay, width, 0.15, urms, frac, ray)
+  call channel_response(L, volb, bbl, hlay, width, 0.15, urms, frac, ray)
   call check(error, frac < 1.0, .true., more="part of the drag is exerted as a Rayleigh drag next to the wall")
   call check(error, maxval(ray) > 0.0, .true., more="there is a Rayleigh drag next to the wall")
   do i=fx%G%isc-1,fx%G%iec
@@ -1231,8 +1440,8 @@ subroutine test_channel_slope(error)
   real :: hlay(5), width(5), ubar, kvv ! The layer thicknesses and face widths [m], the zonal speed [m s-1], the
                                        ! viscosity [m2 s-1]
   integer :: i, j, n ! Indices
-  real, parameter :: umax(3) = [0.3, 1.0, 1.0], vmax(3) = [150.0, -1.0, 150.0] ! The speeds and volume limits of the
-                                                                               ! cases
+  real, parameter :: umax(3) = [0.3, 1.0, 1.0], vmax(3) = [-1.0, -1.0, 150.0] ! The speeds and volume limits of the
+                                                                               ! cases, negative for no limit
 
   volb = [500.0, 400.0, 300.0, 200.0, 100.0, 0.0]
   L = [1.0, 1.0, 1.0, 1.0, sqrt(2.0 * 100.0 / 400.0), 0.0]
@@ -1334,6 +1543,218 @@ subroutine test_channel_curved(error)
   call check_real(error, kv_save(1), kv_save(2), thr=1.0e-9*kv_save(1), &
                   more="the trigonometric and iterative solutions for concave cells give the same viscosity")
 end subroutine test_channel_curved
+
+!> Set the bottom of the shared grid to slope uniformly in the meridional direction, by 400 m from one row to the next,
+!! from 2000 m in the first row of the computational domain, or in the zonal direction, by 400 m from one column to the
+!! next.  The slope is continued in the halos, so that every point of the computational domain sees the same slope.
+subroutine set_slope(fx, st, zonal)
+  type(test_fixture_type), intent(inout) :: fx    !< The model setup
+  type(sv_state),          intent(inout) :: st    !< The state
+  logical,                 intent(in)    :: zonal !< If true the bottom slopes in the zonal direction
+  real :: prof(fx%G%jsd:fx%G%jed)  ! The bottom depth in each row [m]
+  real :: profi(fx%G%isd:fx%G%ied) ! The addition to the bottom depth in each column [m]
+  integer :: i, j ! Indices
+
+  do j=fx%G%jsd,fx%G%jed
+    prof(j) = 2000.0 ; if (.not.zonal) prof(j) = 2000.0 + 400.0 * real(j - fx%G%jsc)
+  enddo
+  do i=fx%G%isd,fx%G%ied
+    profi(i) = 0.0 ; if (zonal) profi(i) = 400.0 * real(i - fx%G%isc)
+  enddo
+  call set_bathy(fx, st, prof, profi)
+end subroutine set_slope
+
+!> The bottom slopes uniformly in the zonal direction, by 400 m from one column to the next, so that the v-points have
+!! the sloping bottom of the u-points of test_channel_slope, with the same open fractions and Rayleigh drag for the
+!! same meridional flow, and the u-points have a bottom that is flat in the meridional direction, so that away from
+!! the walls the whole drag goes into the viscosity.  Porous barriers at the v-points reduce the open widths.
+subroutine test_channel_slope_v(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sv_state), target :: st ! The state of the test
+  real :: ustar, urms, bbl, ray(5), frac, L(6), volb(6), vol ! The expected friction velocity [m s-1], speed [m s-1],
+                      ! thickness [m], Rayleigh drag [m s-1], viscous fraction, open fractions, volumes below [m], and
+                      ! the volume of the viscous layer [m]
+  real :: hlay(5), width(5), vbar, zero(5) ! The layer thicknesses and face widths [m], the meridional speed [m s-1]
+                                           ! and no Rayleigh drag [m s-1]
+  integer :: i, j, n ! Indices
+  real, parameter :: vspd(2) = [0.3, 1.0], vmax(2) = [-1.0, 150.0] ! The speeds [m s-1] and volume limits [m] of the
+                                                                   ! cases, negative for no limit
+
+  volb = [500.0, 400.0, 300.0, 200.0, 100.0, 0.0]
+  zero(:) = 0.0
+  do n=1,2
+    L = [1.0, 1.0, 1.0, 1.0, sqrt(2.0 * 100.0 / 400.0), 0.0]
+    call sv_setup(fx, st, "sv_chan_slope_v"//to_str(n), ([character(len=100) :: 'CHANNEL_DRAG = True', &
+        'DRAG_BG_VEL = 0.02', 'CHANNEL_DRAG_SHELFBREAK_DEPTH = 20000.0', &
+        merge('CHANNEL_DRAG_MAX_BBL_THICK = -1.0 ', 'CHANNEL_DRAG_MAX_BBL_THICK = 150.0', n==1)]))
+    call set_slope(fx, st, .true.)
+    vbar = vspd(n)
+    call set_flow(fx, st, 0.0, vbar)
+    call run_bbl(fx, st)
+    call flow_properties(0.0, vbar, ustar, urms, bbl)
+    vol = bbl ; if (vmax(n) >= 0.0) vol = min(bbl, vmax(n))
+    hlay(:) = h_m ; width(:) = fx%G%dx_Cv(fx%G%isc,fx%G%jsc) * fx%US%L_to_m
+    call channel_response(L, volb, vol, hlay, width, 0.15, urms, frac, ray)
+    call check(error, (frac < 1.0) .and. (maxval(ray) > 0.0), .true., &
+               more="part of the drag is a Rayleigh drag on the slope, case "//to_str(n))
+    do j=fx%G%jsc,fx%G%jec-1 ; do i=fx%G%isc,fx%G%iec
+      call check_channel_v(error, fx, st, i, j, bbl, ustar, frac, ray, "zonally sloping bottom case "//to_str(n))
+    enddo ; enddo
+    do j=fx%G%jsc+1,fx%G%jec-1 ; do i=fx%G%isc-1,fx%G%iec
+      call check_channel_u(error, fx, st, i, j, bbl, ustar, 1.0, zero, &
+                           "u-points of a bottom that is flat in y, case "//to_str(n))
+    enddo ; enddo
+    call restore_bathy(fx, st)
+    if (n == 1) then
+      ! Porous barriers: half of the width is open at the bottom interface and half of the face area of layer 4.
+      st%pbv%por_layer_widthV(:,:,5) = 0.5 ; st%pbv%por_face_areaV(:,:,4) = 0.5
+      call set_slope(fx, st, .true.)
+      call run_bbl(fx, st)
+      call restore_bathy(fx, st)
+      L(5) = 0.5 * L(5) ; width(4) = 0.5 * width(4)
+      call channel_response(L, volb, vol, hlay, width, 0.15, urms, frac, ray)
+      do j=fx%G%jsc,fx%G%jec-1
+        call check_channel_v(error, fx, st, fx%G%isc, j, bbl, ustar, frac, ray, "zonal slope with porous barriers")
+      enddo
+    endif
+    call sv_finish(fx, st)
+  enddo
+end subroutine test_channel_slope_v
+
+!> If the depths of a velocity point and its neighbor are both below the shelf break, the depth at the edge of the cell
+!! between them is the harmonic mean of the two, relative to the shelf break, which is not the arithmetic mean of a
+!! uniform slope.  With the shelf break at 1000 m and the bottom sloping meridionally from 2000 m by 400 m per row,
+!! all of the depths are below the shelf break, and the cells are convex.  The expected open fractions come from
+!! the documented rules in channel_L, and differ from those of a uniform slope.
+subroutine test_channel_harmonic(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sv_state), target :: st ! The state of the test
+  real :: ustar, urms, bbl, ray(5), frac, L(6), Lu(6), volb(6) ! The expected friction velocity [m s-1], speed
+                      ! [m s-1], thickness [m], Rayleigh drag [m s-1], viscous fraction, open fractions with the
+                      ! harmonic means and with a uniform slope, and volumes below the interfaces [m]
+  real :: hlay(5), width(5), D(3) ! The layer thicknesses and face widths [m] and the depths of the previous, present
+                      ! and next velocity points relative to the shelf break [m]
+  real, parameter :: brk = 1000.0 ! The shelf break depth [m]
+  integer :: i, j ! Indices
+
+  volb = [500.0, 400.0, 300.0, 200.0, 100.0, 0.0]
+  call sv_setup(fx, st, "sv_chan_harmonic", [character(len=60) :: 'CHANNEL_DRAG = True', 'DRAG_BG_VEL = 0.02', &
+                'CHANNEL_DRAG_SHELFBREAK_DEPTH = 1000.0'])
+  call set_slope(fx, st, .false.)
+  call set_flow(fx, st, 0.3, 0.1)
+  call run_bbl(fx, st)
+  call restore_bathy(fx, st)
+  call flow_properties(0.3, 0.1, ustar, urms, bbl)
+  hlay(:) = h_m ; width(:) = fx%G%dy_Cu(fx%G%isc,fx%G%jsc) * fx%US%L_to_m
+  do j=fx%G%jsc+1,fx%G%jec-1
+    D = [(2000.0 + 400.0 * real(j - 1 - fx%G%jsc) - brk), (2000.0 + 400.0 * real(j - fx%G%jsc) - brk), &
+         (2000.0 + 400.0 * real(j + 1 - fx%G%jsc) - brk)]
+    call channel_L(fx, st, D(1), D(2), D(3), volb, L)
+    call find_L_open_uniform_slope(volb * fx%US%m_to_Z, 0.5 * (D(2) + D(3)) * fx%US%m_to_Z, &
+                                   0.5 * (D(1) + D(2)) * fx%US%m_to_Z, Lu, fx%GV)
+    call check(error, maxval(abs(L - Lu)) > 1.0e-3, .true., &
+               more="the harmonic means change the open fractions in row "//to_str(j))
+    call channel_response(L, volb, bbl, hlay, width, 0.15, urms, frac, ray)
+    do i=fx%G%isc-1,fx%G%iec
+      call check_channel_u(error, fx, st, i, j, bbl, ustar, frac, ray, "harmonic mean depths, row "//to_str(j))
+    enddo
+  enddo
+  call sv_finish(fx, st)
+end subroutine test_channel_harmonic
+
+!> With CORRECT_BBL_BOUNDS on the meridional slope of test_channel_slope, where only a fraction of the drag goes into
+!! the viscosity, a KV_BBL_MIN that exceeds the viscosity that the stress implies gives that viscosity with a
+!! thickness of KV_BBL_MIN / (sqrt(Cd) u* frac), and a smaller one leaves the thickness and viscosity of the drag
+!! without the correction.  The Rayleigh drag is not changed.
+subroutine test_channel_slope_bounds(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sv_state), target :: st ! The state of the test
+  real :: ustar, urms, bbl, ray(5), frac, L(6), volb(6) ! The expected friction velocity [m s-1], speed [m s-1],
+                      ! thickness [m], Rayleigh drag [m s-1], viscous fraction, open fractions and volumes below [m]
+  real :: hlay(5), width(5), thick ! The layer thicknesses and face widths [m] and the corrected thickness [m]
+  integer :: i, j, k, n ! Indices
+
+  volb = [500.0, 400.0, 300.0, 200.0, 100.0, 0.0]
+  L = [1.0, 1.0, 1.0, 1.0, sqrt(2.0 * 100.0 / 400.0), 0.0]
+  call flow_properties(0.3, 0.0, ustar, urms, bbl)
+  do n=1,2
+    call sv_setup(fx, st, "sv_chan_bounds"//to_str(n), ([character(len=60) :: 'CHANNEL_DRAG = True', &
+                  'DRAG_BG_VEL = 0.02', 'CHANNEL_DRAG_SHELFBREAK_DEPTH = 20000.0', 'CORRECT_BBL_BOUNDS = True', &
+                  merge('KV_BBL_MIN = 1.0   ', 'KV_BBL_MIN = 1.0e-5', n==1)]))
+    call set_slope(fx, st, .false.)
+    call set_flow(fx, st, 0.3, 0.0)
+    call run_bbl(fx, st)
+    call restore_bathy(fx, st)
+    hlay(:) = h_m ; width(:) = fx%G%dy_Cu(fx%G%isc,fx%G%jsc) * fx%US%L_to_m
+    call channel_response(L, volb, bbl, hlay, width, 0.15, urms, frac, ray)
+    call check(error, frac < 1.0, .true., more="only a part of the drag is viscous on the slope")
+    do j=fx%G%jsc+1,fx%G%jec-1 ; do i=fx%G%isc-1,fx%G%iec
+      if (n == 1) then
+        thick = 1.0 / (sqrt(cdrag) * ustar * frac)
+        call check(error, sqrt(cdrag) * ustar * bbl * frac < 1.0, .true., &
+                   more="the stress implies less than the minimum viscosity")
+        call check_real(error, st%visc%bbl_thick_u(i,j) * fx%US%Z_to_m, thick, thr=1.0e-9*thick, &
+                        more="corrected thickness on a slope at "//to_str(i)//","//to_str(j))
+        call check_real(error, st%visc%Kv_bbl_u(i,j) * fx%GV%HZ_T_to_m2_s, 1.0, thr=1.0e-9, &
+                        more="the viscosity is the minimum on a slope at "//to_str(i)//","//to_str(j))
+        call check_real_array(error, [(st%visc%Ray_u(i,j,k) * fx%GV%H_to_m * fx%US%s_to_T, k=1,5)], ray, &
+                              thr=1.0e-9*maxval(ray), more="Rayleigh drag with corrected bounds at "// &
+                              to_str(i)//","//to_str(j))
+      else
+        call check_channel_u(error, fx, st, i, j, bbl, ustar, frac, ray, "a viscosity above the minimum on a slope")
+      endif
+    enddo ; enddo
+    call sv_finish(fx, st)
+  enddo
+end subroutine test_channel_slope_bounds
+
+!> With both CHANNEL_DRAG and DRAG_AS_BODY_FORCE, the Rayleigh drag of each layer is the sum of the channel drag of
+!! the sloping bottom of test_channel_slope, whose viscous volume is limited by default to HBBL, and of the body force
+!! drag, Cd U_rms over the bottom HBBL, 100 / 150 of it in the bottom layer and 50 / 150 in the one above.  The
+!! thickness of the boundary layer is HBBL and its viscosity is the minimum.  At the v-points, where the bottom is
+!! flat in the zonal direction, there is only the body force drag.
+subroutine test_channel_body_force(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sv_state), target :: st ! The state of the test
+  real :: ustar, urms, bbl, ray(5), body(5), frac, L(6), volb(6) ! The expected friction velocity [m s-1], speed
+                      ! [m s-1], thickness [m], channel and body force Rayleigh drag [m s-1], viscous fraction, open
+                      ! fractions and volumes below [m]
+  real :: hlay(5), width(5) ! The layer thicknesses and face widths [m]
+  integer :: i, j, k ! Indices
+
+  volb = [500.0, 400.0, 300.0, 200.0, 100.0, 0.0]
+  L = [1.0, 1.0, 1.0, 1.0, sqrt(2.0 * 100.0 / 400.0), 0.0]
+  call sv_setup(fx, st, "sv_chan_body", [character(len=60) :: 'CHANNEL_DRAG = True', 'DRAG_AS_BODY_FORCE = True', &
+                'DRAG_BG_VEL = 0.02', 'CHANNEL_DRAG_SHELFBREAK_DEPTH = 20000.0'])
+  call set_slope(fx, st, .false.)
+  call set_flow(fx, st, 0.3, 0.0)
+  call run_bbl(fx, st)
+  call restore_bathy(fx, st)
+  call flow_properties(0.3, 0.0, ustar, urms, bbl)
+  hlay(:) = h_m ; width(:) = fx%G%dy_Cu(fx%G%isc,fx%G%jsc) * fx%US%L_to_m
+  call channel_response(L, volb, min(bbl, 150.0), hlay, width, 0.15, urms, frac, ray)
+  body(:) = 0.0 ; body(5) = cdrag * urms * (100.0 / 150.0) ; body(4) = cdrag * urms * (50.0 / 150.0)
+  call check(error, maxval(ray) > 0.0, .true., more="there is a channel drag on the slope")
+  do j=fx%G%jsc+1,fx%G%jec-1 ; do i=fx%G%isc-1,fx%G%iec
+    call check_real(error, st%visc%bbl_thick_u(i,j) * fx%US%Z_to_m, 150.0, thr=1.0e-9*150.0, &
+                    more="the thickness is HBBL at the u-point "//to_str(i)//","//to_str(j))
+    call check_real(error, st%visc%Kv_bbl_u(i,j) * fx%GV%HZ_T_to_m2_s, kv_ref, thr=1.0e-9*kv_ref, &
+                    more="the viscosity is the minimum at the u-point "//to_str(i)//","//to_str(j))
+    call check_real_array(error, [(st%visc%Ray_u(i,j,k) * fx%GV%H_to_m * fx%US%s_to_T, k=1,5)], ray + body, &
+                          thr=1.0e-9*maxval(ray + body), &
+                          more="channel and body force drag add up at the u-point "//to_str(i)//","//to_str(j))
+  enddo ; enddo
+  do j=fx%G%jsc,fx%G%jec-1 ; do i=fx%G%isc,fx%G%iec
+    call check_real_array(error, [(st%visc%Ray_v(i,j,k) * fx%GV%H_to_m * fx%US%s_to_T, k=1,5)], body, &
+                          thr=1.0e-9*maxval(body), more="only the body force drag at the v-point "// &
+                          to_str(i)//","//to_str(j))
+  enddo ; enddo
+  call sv_finish(fx, st)
+end subroutine test_channel_body_force
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Open widths of the cells
@@ -1557,19 +1978,21 @@ end function ml_expect
 !> Check the number of layers in the viscous mixed layer at all of the velocity points, which are expected to be the
 !! same, except at the closed meridional faces at the walls, where it is the number of layers of the mixed layer
 !! of the vertical grid, which is zero here
-subroutine check_nkml(error, fx, st, expected, label, wall)
+subroutine check_nkml(error, fx, st, expected, label, wall, rel)
   type(error_type), allocatable, intent(inout) :: error !< Accumulated failures for the test
   type(test_fixture_type), intent(in) :: fx       !< The model setup
   type(sv_state),          intent(in) :: st       !< The state
   real,                    intent(in) :: expected !< The expected number of layers at u-points [nondim]
   character(len=*),        intent(in) :: label    !< A description of the case
   real, optional,          intent(in) :: wall     !< The number of layers at the closed faces, by default 0 [nondim]
+  real, optional,          intent(in) :: rel      !< A relative tolerance that replaces the default [nondim]
   real :: tol ! The relative tolerance [nondim].  Without the Boussinesq approximation the buoyancy is found from the
                ! specific volume derivatives at the in situ density, which is within 2% of the reference density.
   real :: wall_n ! The expected number of layers at the closed faces [nondim]
   integer :: i, j ! Horizontal indices
 
   tol = merge(1.0e-9, 0.03, fx%GV%Boussinesq)
+  if (present(rel)) tol = rel
   wall_n = 0.0 ; if (present(wall)) wall_n = wall
   do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
     call check_real(error, st%visc%nkml_visc_u(i,j), expected, thr=tol*expected, &
@@ -1603,7 +2026,9 @@ end subroutine test_ml_none
 !> The viscous mixed layer in a uniformly stratified column, with a wind stress that has zonal and meridional
 !! components, so that the squared momentum change is that of the magnitude of the stress, whether this is found at
 !! u-points or v-points.  The wind stress is chosen to give a mixed layer that is a single layer, that has a part of a
-!! second layer, a part of a third layer, or the whole column when there is no stratification.
+!! second layer, a part of a third layer, or the whole column when there is no stratification.  The layers are
+!! stratified by temperature, with a checkerboard in the temperature of the second layer that does not change the
+!! means at the velocity points, and then by salinity, with steps of dR / 0.8 ppt that give the same stratification.
 subroutine test_ml_dynamic(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -1613,7 +2038,8 @@ subroutine test_ml_dynamic(error)
                       ! stress magnitude [Pa], squared momentum change [m4 s-2] and expected layers
   real :: hand(5), g2 ! The expected layers by hand [nondim], and the reduced gravity times thickness at the
                       ! base of the second layer, (g / rho0) dR H [m2 s-2]
-  integer :: n ! A case index
+  integer :: n, m ! Case indices
+  character(len=12) :: lab ! A label for the stratifying property
 
   m_target = [2.0, 20.0, 200.0, 1.0e5, 20.0] ; dT = [dR / 0.2, dR / 0.2, dR / 0.2, dR / 0.2, 0.0]
   call sv_setup(fx, st, "sv_ml_dyn", [character(len=60) :: 'DYNAMIC_VISCOUS_ML = True', 'BULK_RI_ML_VISC = 1.0'])
@@ -1623,17 +2049,25 @@ subroutine test_ml_dynamic(error)
   ! 2 + (sqrt(M / (3 g2)) - 200) / 100, as g' is three times larger at the base of layer 3.
   g2 = (g_mks(fx) / rho0_mks(fx)) * dR * h_m
   hand = [1.0, 1.0 + (sqrt(20.0 / g2) - 100.0) / 100.0, 2.0 + (sqrt(200.0 / (3.0 * g2)) - 200.0) / 100.0, 5.0, 5.0]
-  do n=1,5
-    call set_strat(fx, st, dT(n))
+  do m=1,2 ; do n=1,5
+    if ((m == 2) .and. (n == 5)) cycle
+    if (m == 1) then
+      lab = "temperature"
+      call set_strat(fx, st, dT(n))
+      call checker_T(fx, st, 2, 0.4 * dT(n))
+    else
+      lab = "salinity"
+      call set_strat_s(fx, st, dR / 0.8)
+    endif
     tau = sqrt(m_target(n)) * rho0_mks(fx) / 3600.0
     call set_forces(fx, st, 0.6 * tau, 0.8 * tau, 0.01)
     call run_ml(fx, st)
     uh2 = (3600.0 * tau / rho0_mks(fx))**2
     expected = ml_expect(fx, merge(dR, 0.0, n < 5), uh2, 1.0, 0.0)
     call check_real(error, expected, hand(n), thr=1.0e-9, more="the expected layers of case "//to_str(n)//" by hand")
-    call check_nkml(error, fx, st, expected, "viscous mixed layer case "//to_str(n))
+    call check_nkml(error, fx, st, expected, "viscous mixed layer case "//to_str(n)//" stratified by "//trim(lab))
     call end_forces(st)
-  enddo
+  enddo ; enddo
   call check_real(error, ml_expect(fx, dR, 20.0, 1.0, 0.0), 1.0 + (sqrt(20.0 / ((g_mks(fx) / rho0_mks(fx)) * dR * &
                   h_m)) - h_m) / h_m, thr=1.0e-12, more="the second case is partway through the second layer")
   call sv_finish(fx, st)
@@ -1671,7 +2105,10 @@ end subroutine test_ml_dynamic_rlay
 
 !> The decay of the turbulent kinetic energy over a scale of the Ekman depth reduces the bulk Richardson number by
 !! exp(-h f TKE_DECAY / u*), where f is the Coriolis parameter, or a blend of it with twice the rotation rate if
-!! ML_OMEGA_FRAC is not zero, as sqrt((1 - of) f**2 + of 4 omega**2), which makes the mixed layer shallower.
+!! ML_OMEGA_FRAC is not zero, as sqrt((1 - of) f**2 + of 4 omega**2), which makes the mixed layer shallower.  The
+!! friction velocity and the Coriolis parameter at the velocity points are means of their two neighbors, so
+!! checkerboards of 0.004 m s-1 in the friction velocity and of 0.5e-4 s-1 in the Coriolis parameter do not change
+!! the result.
 subroutine test_ml_decay(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -1680,7 +2117,7 @@ subroutine test_ml_decay(error)
                                                                  ! s-1]
   real :: omf(3), absf, tau, uh2, e0, e1 ! The values of ML_OMEGA_FRAC, the effective Coriolis parameter [s-1], the
                       ! stress [Pa], squared momentum change [m4 s-2], and the mixed layer layers without and with decay
-  integer :: n ! A case index
+  integer :: n, i, j ! A case index and horizontal indices
 
   omf = [0.0, 0.5, 1.0]
   do n=1,3
@@ -1691,7 +2128,12 @@ subroutine test_ml_decay(error)
     uh2 = (3600.0 * tau / rho0_mks(fx))**2
     call set_strat(fx, st, dR / 0.2)
     call set_forces(fx, st, 0.6 * tau, 0.8 * tau, ustar)
+    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+      st%ustar(i,j) = (ustar + checker(i, j) * 0.004) * fx%US%m_to_Z * fx%US%T_to_s
+    enddo ; enddo
+    call checker_f(fx, st, 0.5e-4)
     call run_ml(fx, st)
+    call restore_f(fx, st)
     absf = sqrt((1.0 - omf(n)) * f_cor**2 + omf(n) * 4.0 * omega**2)
     e0 = ml_expect(fx, dR, uh2, 1.0, 0.0)
     e1 = ml_expect(fx, dR, uh2, 1.0, absf / ustar)
@@ -1702,11 +2144,46 @@ subroutine test_ml_decay(error)
   enddo
 end subroutine test_ml_decay
 
+!> The viscous mixed layer without a wind stress, in which the shear comes from the flow.  If only the top layer moves,
+!! at a speed s in a direction that has zonal and meridional components, 0.6 s and 0.8 s, the squared magnitude of the
+!! difference between the momentum of the layers above an interface below the top layer and the velocity of the layer
+!! below it times their thickness is (100 m s)**2 at every interface, whether this is found at u-points or v-points, so
+!! the expected number of layers is that of the same squared momentum change from a wind stress, which is chosen as in
+!! test_ml_dynamic.  With a uniform flow there is no shear, so the mixed layer is exactly the top layer.
+subroutine test_ml_flow(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sv_state), target :: st ! The state of the test
+  real, parameter :: dR = 0.001 ! The density difference between layers [kg m-3]
+  real :: m_target(3), spd ! The squared momentum differences [m4 s-2] and the speed of the top layer [m s-1]
+  integer :: n ! A case index
+
+  m_target = [2.0, 20.0, 200.0]
+  call sv_setup(fx, st, "sv_ml_flow", [character(len=60) :: 'DYNAMIC_VISCOUS_ML = True', 'BULK_RI_ML_VISC = 1.0'])
+  call set_strat(fx, st, dR / 0.2)
+  call set_forces(fx, st, 0.0, 0.0, 0.01)
+  do n=1,3
+    spd = sqrt(m_target(n)) / h_m
+    call set_flow(fx, st, 0.0, 0.0)
+    st%u(:,:,1) = 0.6 * spd * fx%US%m_s_to_L_T ; st%v(:,:,1) = 0.8 * spd * fx%US%m_s_to_L_T
+    call run_ml(fx, st)
+    call check_nkml(error, fx, st, ml_expect(fx, dR, m_target(n), 1.0, 0.0), &
+                    "viscous mixed layer from the shear of the top layer, case "//to_str(n))
+  enddo
+  call set_flow(fx, st, 0.3, 0.4)
+  call run_ml(fx, st)
+  call check_nkml(error, fx, st, 1.0, "a uniform flow has no shear", rel=0.0)
+  call end_forces(st)
+  call sv_finish(fx, st)
+end subroutine test_ml_flow
+
 !> Under an ice shelf, the top boundary layer is found like the bottom layer but from the top, with the friction
 !! velocity from the velocity over the top HTBL_SHELF, so the thickness and viscosity are those of the bottom
 !! boundary layer formulas, using the minimum thickness HTBL_SHELF_MIN and the minimum viscosity KV_TBL_MIN, where the
 !! shelf covers the velocity point, and zero elsewhere.  The velocity profile that is 0.4 m/s at the top and 0.2 m/s
-!! below it is averaged over the top 150 m.
+!! below it is averaged over the top 150 m.  Checkerboards in the Coriolis parameter and, with the equation of state,
+!! in the temperature of the second layer, which is partly entrained, do not change the means at the velocity points
+!! or the result.
 subroutine test_ml_shelf(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -1728,13 +2205,16 @@ subroutine test_ml_shelf(error)
       enddo
     endif
     call set_strat(fx, st, dT)
+    if (ieos == 1) call checker_T(fx, st, 2, 0.2)
     call set_forces(fx, st, 0.0, 0.0, 0.01, shelf=.true.)
     st%frac_u(fx%G%isc:fx%G%isc+2,fx%G%jsc:fx%G%jec) = 1.0 ; st%frac_u(fx%G%isc+2,fx%G%jsc+1) = 0.5
     st%frac_v(fx%G%isc+1:fx%G%isc+3,fx%G%jsc:fx%G%jec-1) = 1.0
     do k=1,fx%GV%ke
       st%u(:,:,k) = uprof(k) * fx%US%m_s_to_L_T
     enddo
+    call checker_f(fx, st, 0.5e-4)
     call run_ml(fx, st)
+    call restore_f(fx, st)
     ustar = sqrt(cdrag) * (100.0 * mag(1) + 50.0 * mag(2)) / 150.0
     hN = strat_thickness(0.2 * dT * h_m, fx%GV%ke, ustarsq_mks(fx, ustar))
     tbl = bbl_formula(hN, ustar, 3.0)
@@ -1774,6 +2254,162 @@ subroutine test_ml_shelf(error)
   enddo
 end subroutine test_ml_shelf
 
+!> The expected thickness [m] and viscosity [m2 s-1] of the top boundary layer under an ice shelf, in a column of
+!! layers that are all hl thick, each denser than the one above by dR, with a speed spd(k) in layer k, a squared
+!! background velocity u2bg added in quadrature, a thickness HTBL_SHELF of htbl over which the speed is averaged, and
+!! minimum thickness and viscosity hmin and kvmin.  With a linear drag law the friction velocity is sqrt(Cd) ubg.
+subroutine shelf_expect(fx, hl, spd, u2bg, dR, htbl, linear, ubg, hmin, kvmin, tbl, kv)
+  type(test_fixture_type), intent(in) :: fx     !< The model setup
+  real,                    intent(in) :: hl     !< The thickness of the layers [m]
+  real,                    intent(in) :: spd(:) !< The speed in each layer, from the top [m s-1]
+  real,                    intent(in) :: u2bg   !< The squared background velocity [m2 s-2]
+  real,                    intent(in) :: dR     !< The density increase from one layer to the next [kg m-3]
+  real,                    intent(in) :: htbl   !< The thickness over which the speed is averaged [m]
+  logical,                 intent(in) :: linear !< If true, the drag law is linear
+  real,                    intent(in) :: ubg    !< The background velocity of the linear drag law [m s-1]
+  real,                    intent(in) :: hmin   !< The minimum thickness HTBL_SHELF_MIN [m]
+  real,                    intent(in) :: kvmin  !< The minimum viscosity KV_TBL_MIN [m2 s-1]
+  real,                    intent(out) :: tbl   !< The expected thickness [m]
+  real,                    intent(out) :: kv    !< The expected viscosity [m2 s-1]
+  real :: wt, wtot, usum, ustar, hN ! A layer weight and the total weight [m], the weighted sum of the speeds
+                      ! [m2 s-1], the friction velocity [m s-1] and the stratification limited thickness [m]
+  integer :: k ! A layer index
+
+  if (linear) then
+    ustar = sqrt(cdrag) * ubg
+  else
+    wtot = 0.0 ; usum = 0.0
+    do k=1,size(spd)
+      wt = max(0.0, min(hl, htbl - wtot))
+      usum = usum + wt * sqrt(spd(k)**2 + u2bg) ; wtot = wtot + wt
+    enddo
+    ustar = sqrt(cdrag) * usum / wtot
+  endif
+  hN = strat_thickness(dR * hl, size(spd), ustarsq_mks(fx, ustar), hlay=hl)
+  tbl = bbl_formula(hN, ustar, hmin)
+  kv = max(kvmin, sqrt(cdrag) * ustar * tbl)
+end subroutine shelf_expect
+
+!> Check the thickness and viscosity of the top boundary layer under an ice shelf at a u-point or v-point
+subroutine check_shelf(error, fx, st, i, j, upt, tbl, kv, label)
+  type(error_type), allocatable, intent(inout) :: error !< Accumulated failures for the test
+  type(test_fixture_type), intent(in) :: fx    !< The model setup
+  type(sv_state),          intent(in) :: st    !< The state
+  integer,                 intent(in) :: i     !< The i-index of the point
+  integer,                 intent(in) :: j     !< The j-index of the point
+  logical,                 intent(in) :: upt   !< True for a u-point, false for a v-point
+  real,                    intent(in) :: tbl   !< The expected thickness [m]
+  real,                    intent(in) :: kv    !< The expected viscosity [m2 s-1]
+  character(len=*),        intent(in) :: label !< A description of the case
+  real :: thick, visc ! The thickness [m] and viscosity [m2 s-1] at the point
+
+  if (upt) then
+    thick = st%visc%tbl_thick_shelf_u(i,j) * fx%US%Z_to_m
+    visc = st%visc%Kv_tbl_shelf_u(i,j) * fx%GV%HZ_T_to_m2_s
+  else
+    thick = st%visc%tbl_thick_shelf_v(i,j) * fx%US%Z_to_m
+    visc = st%visc%Kv_tbl_shelf_v(i,j) * fx%GV%HZ_T_to_m2_s
+  endif
+  call check_real(error, thick, tbl, thr=1.0e-9*tbl, &
+                  more=label//": shelf layer thickness at "//merge("u", "v", upt)//"-point "//to_str(i)//","//to_str(j))
+  call check_real(error, visc, kv, thr=1.0e-9*kv, &
+                  more=label//": shelf layer viscosity at "//merge("u", "v", upt)//"-point "//to_str(i)//","//to_str(j))
+end subroutine check_shelf
+
+!> More cases of the top boundary layer under an ice shelf that covers the whole domain, in the column of test_ml_shelf
+!! that is stratified by temperature, with the expected values from the same formulas: (1) a flow that has zonal and
+!! meridional components, 0.6 and 0.8 of the profile of test_ml_shelf, which has the same speed; (2) a minimum
+!! thickness HTBL_SHELF_MIN above the natural thickness; (3) a minimum viscosity KV_TBL_MIN above the natural
+!! viscosity; (4) a linear drag law, with which the friction velocity is sqrt(Cd) DRAG_BG_VEL whatever the flow; (5) a
+!! tidal background velocity, read from a file, whose square at a velocity point is the mean of the squared amplitudes
+!! of the two tracer points; and (6) columns that are alternately 100 m and 200 m thick, in which the thickness at a
+!! u-point is the harmonic mean for a flow from a thin to a thick column and the arithmetic mean otherwise, and that
+!! of the column at a v-point.
+subroutine test_ml_shelf_cases(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sv_state), target :: st ! The state of the test
+  real, parameter :: ubg = 0.05, dR = 0.1 ! The background velocity [m s-1] and the layer density step [kg m-3]
+  real :: uprof(5) ! The speed of the layers [m s-1]
+  real :: tbl, kv, tbl0, kv0, hmin, kvmin, u2bg, hl, hr, hv ! The expected thickness [m] and viscosity [m2 s-1], those
+                      ! of the first case, the minimum thickness [m] and viscosity [m2 s-1], the squared background
+                      ! velocity [m2 s-2], and the thicknesses of the columns on two sides and at the point [m]
+  real :: a1, a2 ! The tidal amplitudes of two tracer points [m s-1]
+  integer :: i, j, k, n ! Indices
+  character(len=60) :: lines(4) ! The parameters of a case
+  character(len=40) :: lab ! A label for the case
+
+  uprof = [0.4, 0.2, 0.1, 0.1, 0.1]
+  call test_fixture_init(fx, "sv_shelf_tideamp_file")
+  call write_field_file(fx, "sv_shelf_tideamp.nc", "tideamp", 0.02, 0.005, 0.002)
+  call test_fixture_end(fx)
+  do n=1,6
+    lines(:) = '' ; lines(1) = 'DRAG_BG_VEL = 0.05' ; lines(2) = 'HTBL_SHELF = 150.0'
+    lines(3) = 'HTBL_SHELF_MIN = 3.0' ; lines(4) = 'KV_TBL_MIN = 2.0e-4'
+    hmin = 3.0 ; kvmin = 2.0e-4
+    select case (n)
+      case (1) ; lab = "zonal and meridional flow"
+      case (2) ; lab = "minimum thickness" ; lines(3) = 'HTBL_SHELF_MIN = 300.0' ; hmin = 300.0
+      case (3) ; lab = "minimum viscosity" ; lines(4) = 'KV_TBL_MIN = 1.0' ; kvmin = 1.0
+      case (4) ; lab = "linear drag" ; lines(4) = 'LINEAR_DRAG = True' ; kvmin = kv_ref
+      case (5) ; lab = "tidal background velocity" ; lines(1) = 'BBL_USE_TIDAL_BG = True'
+        lines(4) = 'TIDEAMP_FILE = "sv_shelf_tideamp.nc"' ; kvmin = kv_ref
+        ! TIDEAMP_FACTOR is left at its default of 1.  set_viscous_BBL multiplies the squared amplitude by its square,
+        ! but set_viscous_ML does not, so other values change the bottom boundary layer but not the one under an ice
+        ! shelf.  Whether that is intended is not documented, so it is not tested here (#307).
+      case (6) ; lab = "uneven columns"
+    end select
+    call sv_setup(fx, st, "sv_shelf_case"//to_str(n), lines)
+    call set_strat(fx, st, dR / 0.2)
+    call set_forces(fx, st, 0.0, 0.0, 0.01, shelf=.true.)
+    st%frac_u(:,:) = 1.0 ; st%frac_v(:,:) = 1.0
+    do k=1,fx%GV%ke
+      if (n == 1) then
+        st%u(:,:,k) = 0.6 * uprof(k) * fx%US%m_s_to_L_T ; st%v(:,:,k) = 0.8 * uprof(k) * fx%US%m_s_to_L_T
+      else
+        st%u(:,:,k) = uprof(k) * fx%US%m_s_to_L_T
+      endif
+    enddo
+    if (n == 6) then
+      do k=1,fx%GV%ke ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+        st%h(i,j,k) = col_thick(i) * fx%GV%m_to_H
+      enddo ; enddo ; enddo
+    endif
+    call run_ml(fx, st)
+    call shelf_expect(fx, h_m, uprof, ubg**2, dR, 150.0, n == 4, ubg, hmin, kvmin, tbl, kv)
+    if (n == 1) then ; tbl0 = tbl ; kv0 = kv ; endif
+    if (n == 2) call check(error, tbl0 < hmin, .true., more="the minimum thickness exceeds the natural one")
+    if (n == 3) call check(error, kv0 < kvmin, .true., more="the minimum viscosity exceeds the natural one")
+    if (n == 4) call check(error, abs(tbl - tbl0) > 1.0e-3 * tbl0, .true., &
+                           more="the linear drag law changes the thickness")
+    do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
+      if (n == 5) then
+        a1 = field_value(fx, 0.02, 0.005, 0.002, i, j) ; a2 = field_value(fx, 0.02, 0.005, 0.002, i+1, j)
+        u2bg = 0.5 * (a1**2 + a2**2)
+        call shelf_expect(fx, h_m, uprof, u2bg, dR, 150.0, .false., ubg, hmin, kvmin, tbl, kv)
+      elseif (n == 6) then
+        hl = col_thick(i) ; hr = col_thick(i+1)
+        hv = 0.5 * (hl + hr) ; if (hr >= hl) hv = 2.0 * hl * hr / (hl + hr)
+        call shelf_expect(fx, hv, uprof, ubg**2, dR, 150.0, .false., ubg, hmin, kvmin, tbl, kv)
+      endif
+      call check_shelf(error, fx, st, i, j, .true., tbl, kv, trim(lab))
+    enddo ; enddo
+    do j=fx%G%jsc,fx%G%jec-1 ; do i=fx%G%isc,fx%G%iec
+      if (n == 5) then
+        a1 = field_value(fx, 0.02, 0.005, 0.002, i, j) ; a2 = field_value(fx, 0.02, 0.005, 0.002, i, j+1)
+        u2bg = 0.5 * (a1**2 + a2**2)
+        call shelf_expect(fx, h_m, uprof, u2bg, dR, 150.0, .false., ubg, hmin, kvmin, tbl, kv)
+      elseif (n == 6) then
+        call shelf_expect(fx, col_thick(i), uprof, ubg**2, dR, 150.0, .false., ubg, hmin, kvmin, tbl, kv)
+      endif
+      call check_shelf(error, fx, st, i, j, .false., tbl, kv, trim(lab))
+    enddo ; enddo
+    call end_forces(st)
+    if (allocated(st%CS%tideamp)) deallocate(st%CS%tideamp)
+    call sv_finish(fx, st)
+  enddo
+end subroutine test_ml_shelf_cases
+
 ! ----------------------------------------------------------------------------------------------------------------
 !  Restart registration
 ! ----------------------------------------------------------------------------------------------------------------
@@ -1799,61 +2435,171 @@ function registered(visc) result(s)
   if (allocated(visc%taux_shelf)) s = s//'X'
 end function registered
 
-!> The fields that are registered for restarts depend on the schemes that are used: the shear-driven diffusivity
-!! and viscosity with KPP, ePBL, kappa shear and the other shear-driven schemes, the viscosity at vertices for kappa
-!! shear at the vertices, the slow viscosity of KPP, the mixed layer depth and thickness for the mixed layer
-!! restratification and other schemes that use the mixed layer, and the shelf stresses.
+!> The names of the restart fields that are registered by set_visc_register_restarts, for the letters that are used
+!! by registered(): D Kd_shear, V Kv_shear, B Kv_shear_Bu, M MLD, H h_ML, P h_ML_param, F SFC_BFLX, L Lam2 and X the
+!! pair of shelf stresses.  TKE_turb, Kv_slow and MLD_param are allocated without being registered.
+function restart_names(letters) result(names)
+  character(len=*), intent(in) :: letters !< The letters of the fields
+  character(len=12), allocatable :: names(:) !< The names of their restart fields
+  character(len=12) :: name ! A name
+  integer :: n ! A letter index
+
+  allocate(names(0))
+  do n=1,len_trim(letters)
+    select case (letters(n:n))
+      case ('D') ; name = 'Kd_shear'
+      case ('V') ; name = 'Kv_shear'
+      case ('B') ; name = 'Kv_shear_Bu'
+      case ('M') ; name = 'MLD'
+      case ('H') ; name = 'h_ML'
+      case ('P') ; name = 'h_ML_param'
+      case ('F') ; name = 'SFC_BFLX'
+      case ('L') ; name = 'Lam2'
+      case ('X') ; name = 'u_taux_shelf'
+      case default ; cycle
+    end select
+    names = [character(len=12) :: names, name]
+    if (letters(n:n) == 'X') names = [character(len=12) :: names, 'v_tauy_shelf']
+  enddo
+end function restart_names
+
+!> The letters of the fields that are registered for restarts, as in restart_names, found by marking each name as
+!! initialized and asking whether it is, which is true only for a name that has been registered
+function registered_names(restart_CS) result(s)
+  type(MOM_restart_CS), intent(inout) :: restart_CS !< The restart control structure
+  character(len=:), allocatable :: s !< The letters of the fields that are registered
+  character(len=12), allocatable :: names(:) ! The names of the fields that a letter stands for
+  character(len=*), parameter :: all_letters = 'DVBMHPFLX' ! The letters of all of the fields
+  logical :: is_reg ! True if all of the names of a letter are registered
+  integer :: n, m ! Indices
+
+  s = ''
+  do n=1,len(all_letters)
+    names = restart_names(all_letters(n:n))
+    is_reg = .true.
+    do m=1,size(names)
+      call set_initialized(trim(names(m)), restart_CS)
+      if (.not.query_initialized(trim(names(m)), restart_CS)) is_reg = .false.
+    enddo
+    if (is_reg) s = s//all_letters(n:n)
+  enddo
+end function registered_names
+
+!> Release the fields of the visc type that set_visc_register_restarts allocates
+subroutine release_registered(visc)
+  type(vertvisc_type), intent(inout) :: visc !< The viscosities
+
+  if (associated(visc%Kd_shear)) deallocate(visc%Kd_shear)
+  if (associated(visc%Kv_shear)) deallocate(visc%Kv_shear)
+  if (associated(visc%Kv_shear_Bu)) deallocate(visc%Kv_shear_Bu)
+  if (associated(visc%TKE_turb)) deallocate(visc%TKE_turb)
+  if (associated(visc%Kv_slow)) deallocate(visc%Kv_slow)
+  if (associated(visc%MLD)) deallocate(visc%MLD)
+  if (associated(visc%h_ML)) deallocate(visc%h_ML)
+  if (associated(visc%h_ML_param)) deallocate(visc%h_ML_param)
+  if (associated(visc%MLD_param)) deallocate(visc%MLD_param)
+  if (associated(visc%sfc_buoy_flx)) deallocate(visc%sfc_buoy_flx)
+  if (associated(visc%Lam2)) deallocate(visc%Lam2)
+  if (allocated(visc%taux_shelf)) deallocate(visc%taux_shelf)
+  if (allocated(visc%tauy_shelf)) deallocate(visc%tauy_shelf)
+end subroutine release_registered
+
+!> The fields that are allocated and registered for restarts depend on the schemes that are used: the shear-driven
+!! diffusivity and viscosity with KPP, ePBL, kappa shear and the other shear-driven schemes, the viscosity at vertices
+!! for kappa shear at the vertices, the slow viscosity of KPP, the mixed layer depth and thickness for the mixed layer
+!! restratification and other schemes that use the mixed layer, the inverse squared Langmuir number for the Bodner
+!! scheme with the Stokes similarity of KPP, and the shelf stresses.  Some fields are allocated but not registered.
+!! The registration is checked by marking each name as initialized and querying it, which is true only for a
+!! registered name.
 subroutine test_register_restarts(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
-  type(sv_state), target :: st ! The state of the test
   type(vertvisc_type) :: visc ! The viscosities of a case
   type(MOM_restart_CS), pointer :: restart_CS => NULL() ! The restart control structure of a case
-  character(len=60) :: lines(4, 13) ! The parameters of the cases
-  character(len=12) :: expect(13) ! The expected fields of the cases
-  logical :: shelf(13) ! True if the case has an ice shelf
-  integer :: n, nl(13) ! A case index and the number of parameter lines of each case
+  integer, parameter :: nc = 15 ! The number of cases
+  character(len=60) :: lines(4, nc) ! The parameters of the cases
+  character(len=12) :: expect(nc), expect_reg(nc) ! The expected allocated and registered fields of the cases
+  logical :: shelf(nc) ! True if the case has an ice shelf
+  integer :: n, nl(nc) ! A case index and the number of parameter lines of each case
 
   lines(:,:) = '' ; nl(:) = 1
-  lines(1,1) = 'ADIABATIC = False' ; expect(1) = ''
-  lines(1,2) = 'ENERGETICS_SFC_PBL = True' ; expect(2) = 'DV'
-  lines(1,3) = 'USE_KPP = True' ; expect(3) = 'DVS'
-  lines(1,4) = 'USE_JACKSON_PARAM = True' ; expect(4) = 'DVT'
-  lines(1,5) = 'USE_JACKSON_PARAM = True' ; lines(2,5) = 'VERTEX_SHEAR = True' ; nl(5) = 2 ; expect(5) = 'DBT'
-  lines(1,6) = 'MLE_USE_PBL_MLD = True' ; expect(6) = 'MHF'
-  lines(1,7) = 'DO_BRINE_PLUME = True' ; expect(7) = 'HPQ'
-  lines(1,8) = 'ADIABATIC = True' ; lines(2,8) = 'USE_JACKSON_PARAM = True' ; nl(8) = 2 ; expect(8) = ''
-  lines(1,9) = 'HFREEZE = 10.0' ; expect(9) = 'H'
+  lines(1,1) = 'ADIABATIC = False' ; expect(1) = 'X' ; expect_reg(1) = 'X'
+  lines(1,2) = 'ENERGETICS_SFC_PBL = True' ; expect(2) = 'DV' ; expect_reg(2) = 'DV'
+  lines(1,3) = 'USE_KPP = True' ; expect(3) = 'DVS' ; expect_reg(3) = 'DV'
+  lines(1,4) = 'USE_JACKSON_PARAM = True' ; expect(4) = 'DVT' ; expect_reg(4) = 'DV'
+  lines(1,5) = 'USE_JACKSON_PARAM = True' ; lines(2,5) = 'VERTEX_SHEAR = True' ; nl(5) = 2
+  expect(5) = 'DBT' ; expect_reg(5) = 'DB'
+  lines(1,6) = 'MLE_USE_PBL_MLD = True' ; expect(6) = 'MHF' ; expect_reg(6) = 'MHF'
+  lines(1,7) = 'DO_BRINE_PLUME = True' ; expect(7) = 'HPQ' ; expect_reg(7) = 'HP'
+  lines(1,8) = 'ADIABATIC = True' ; lines(2,8) = 'USE_JACKSON_PARAM = True' ; nl(8) = 2
+  expect(8) = '' ; expect_reg(8) = ''
+  lines(1,9) = 'HFREEZE = 10.0' ; expect(9) = 'H' ; expect_reg(9) = ''
   lines(1,10) = 'USE_NEUTRAL_DIFFUSION = True' ; lines(2,10) = 'NDIFF_INTERIOR_ONLY = True'
-  nl(10) = 2 ; expect(10) = 'H'
-  lines(1,11) = 'USE_IDEAL_AGE_TRACER = True' ; expect(11) = 'H'
-  lines(1,12) = 'USE_PP81 = True' ; expect(12) = 'DV'
-  lines(1,13) = 'USE_CVMix_CONVECTION = True' ; expect(13) = 'DV'
-  shelf(:) = .false. ; shelf(1) = .true. ; expect(1) = 'X'
-  do n=1,13
+  nl(10) = 2 ; expect(10) = 'H' ; expect_reg(10) = 'H'
+  lines(1,11) = 'USE_IDEAL_AGE_TRACER = True' ; expect(11) = 'H' ; expect_reg(11) = ''
+  lines(1,12) = 'USE_PP81 = True' ; expect(12) = 'DV' ; expect_reg(12) = 'DV'
+  lines(1,13) = 'USE_CVMix_CONVECTION = True' ; expect(13) = 'DV' ; expect_reg(13) = 'DV'
+  ! The Bodner et al. (2023) scheme selected with the deprecated MLE%USE_BODNER23, with and without the Stokes
+  ! similarity of KPP, which needs the inverse squared Langmuir number.  With BODNER_DETECT_MLD in place of
+  ! MLE_USE_PBL_MLD, h_ML is registered for restarts but not allocated, which is not tested here because passing the
+  ! unassociated pointer to the registration is not valid Fortran (#306).  RESTRAT_SCHEME =
+  ! "BODNER23" is tested in test_register_restrat_scheme.
+  lines(1,14) = 'USE_KPP = True' ; lines(2,14) = 'KPP%STOKES_MOST = True' ; lines(3,14) = 'MLE%USE_BODNER23 = True'
+  lines(4,14) = 'MLE_USE_PBL_MLD = True' ; nl(14) = 4 ; expect(14) = 'DVSMHFL' ; expect_reg(14) = 'DVMHFL'
+  lines(1,15) = 'MLE%USE_BODNER23 = True' ; lines(2,15) = 'MLE_USE_PBL_MLD = True' ; nl(15) = 2
+  expect(15) = 'MHF' ; expect_reg(15) = 'MHF'
+  shelf(:) = .false. ; shelf(1) = .true.
+  do n=1,nc
     call test_fixture_init(fx, "sv_register"//to_str(n), ([character(len=60) :: 'HBBL = 100.0', 'KV = 1.0e-4', &
                            lines(1:nl(n),n)]))
     call restart_init(fx%PF, restart_CS)
     call set_visc_register_restarts(fx%G%HI, fx%G, fx%GV, fx%US, fx%PF, visc, restart_CS, shelf(n))
-    call check(error, registered(visc), trim(expect(n)), more="restart fields registered for case "//to_str(n)//": "// &
+    call check(error, registered(visc), trim(expect(n)), more="fields allocated for case "//to_str(n)//": "// &
                trim(lines(1,n)))
+    call check(error, registered_names(restart_CS), trim(expect_reg(n)), &
+               more="restart fields registered for case "//to_str(n)//": "//trim(lines(1,n)))
     if (shelf(n)) call check(error, allocated(visc%tauy_shelf), .true., &
         more="the shelf stresses are allocated together")
     call restart_end(restart_CS)
-    if (associated(visc%Kd_shear)) deallocate(visc%Kd_shear)
-    if (associated(visc%Kv_shear)) deallocate(visc%Kv_shear)
-    if (associated(visc%Kv_shear_Bu)) deallocate(visc%Kv_shear_Bu)
-    if (associated(visc%TKE_turb)) deallocate(visc%TKE_turb)
-    if (associated(visc%Kv_slow)) deallocate(visc%Kv_slow)
-    if (associated(visc%MLD)) deallocate(visc%MLD)
-    if (associated(visc%h_ML)) deallocate(visc%h_ML)
-    if (associated(visc%h_ML_param)) deallocate(visc%h_ML_param)
-    if (associated(visc%MLD_param)) deallocate(visc%MLD_param)
-    if (associated(visc%sfc_buoy_flx)) deallocate(visc%sfc_buoy_flx)
-    if (allocated(visc%taux_shelf)) deallocate(visc%taux_shelf, visc%tauy_shelf)
+    call release_registered(visc)
     call test_fixture_end(fx)
   enddo
 end subroutine test_register_restarts
+
+!> RESTRAT_SCHEME = "BODNER23" is the replacement of the deprecated MLE%USE_BODNER23, which only changes its default,
+!! so it should allocate and register the same restart fields.  With the Stokes similarity of KPP these include Lam2,
+!! the inverse squared Langmuir number, without which step_MOM_dynamics stops if WAVE_ENHANCED_USTAR is also set.
+!! set_visc_register_restarts reads only MLE%USE_BODNER23, so this fails until #305 is fixed.
+subroutine test_register_restrat_scheme(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(vertvisc_type) :: visc ! The viscosities of a case
+  type(MOM_restart_CS), pointer :: restart_CS => NULL() ! The restart control structure of a case
+  character(len=12) :: alloc_fields(2), reg_fields(2) ! The allocated and registered fields of the cases
+  character(len=60) :: scheme(2) ! The parameter that selects the Bodner scheme in each case
+  integer :: n ! A case index
+
+  scheme = [character(len=60) :: 'MLE%USE_BODNER23 = True', 'RESTRAT_SCHEME = "BODNER23"']
+  do n=1,2
+    call test_fixture_init(fx, "sv_register_restrat"//to_str(n), [character(len=60) :: 'HBBL = 100.0', &
+                           'KV = 1.0e-4', 'USE_KPP = True', 'KPP%STOKES_MOST = True', 'MLE_USE_PBL_MLD = True', &
+                           scheme(n)])
+    call restart_init(fx%PF, restart_CS)
+    call set_visc_register_restarts(fx%G%HI, fx%G, fx%GV, fx%US, fx%PF, visc, restart_CS, .false.)
+    alloc_fields(n) = registered(visc)
+    reg_fields(n) = registered_names(restart_CS)
+    call restart_end(restart_CS)
+    call release_registered(visc)
+    call test_fixture_end(fx)
+  enddo
+  call check(error, trim(alloc_fields(1)), 'DVSMHFL', more="the fields allocated with MLE%USE_BODNER23")
+  call check(error, trim(alloc_fields(2)), trim(alloc_fields(1)), &
+             more="RESTRAT_SCHEME = BODNER23 allocates the fields of MLE%USE_BODNER23, including Lam2 "// &
+                  "(#305)")
+  call check(error, trim(reg_fields(2)), trim(reg_fields(1)), &
+             more="RESTRAT_SCHEME = BODNER23 registers the fields of MLE%USE_BODNER23, including Lam2 "// &
+                  "(#305)")
+end subroutine test_register_restrat_scheme
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Input files
@@ -1950,7 +2696,8 @@ end subroutine test_cdrag_map
 !> With BBL_USE_TIDAL_BG, the background velocity that is added in quadrature to the velocity is the root mean square
 !! tidal amplitude read from a file, in place of DRAG_BG_VEL, so that at a velocity point the square of the background
 !! velocity is the mean of the squared amplitudes of the two tracer points, times the factor TIDEAMP_FACTOR
-!! squared, which is 1 by default.
+!! squared, which is 1 by default.  The factor is not applied to the top boundary layer under ice shelves, which is
+!! not tested with a factor other than 1, as it is not clear whether that is intended (#307).
 subroutine test_tidal_bg(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -2197,9 +2944,10 @@ end subroutine test_bbl_obc
 !! to the interior side of the boundary and 200 m thick to the other, the boundary layer thickness at the boundary
 !! is that of a state in which all columns are as thick as the interior one, and the thickness at the faces of the
 !! thick columns is that of a state in which all columns are thick.  Without the boundary the thickness at the face is
-!! different, as it is between a thin and a thick column.  This is done for a boundary on a zonal face with the
-!! flow across it, with the interior to the west, and for a boundary on a meridional face with the interior to the
-!! north.
+!! different, as it is between a thin and a thick column.  This is done for boundaries on a zonal face with the flow
+!! across it, with the interior to the west (an eastern boundary) and to the east (a western boundary), and for
+!! boundaries on a meridional face with the interior to the north (a southern boundary) and to the south (a northern
+!! boundary).
 subroutine test_bbl_obc_rlay(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -2211,18 +2959,28 @@ subroutine test_bbl_obc_rlay(error)
                                        ! and with the boundary at the boundary face, to its thin side, to its thick
                                        ! side and without the boundary [m]
   integer :: i, j, k, io, jo, nkml_save, nkmb_save, pass
+  integer :: iu_in, iu_out, jv_in, jv_out ! The indices of the faces on the interior and the exterior side
   character(len=24) :: lab ! A label for the pass
+  character(len=100) :: segment(4) ! The open boundary segment of each pass
+  logical :: zonal_face ! True if the boundary is on a zonal face, at u-points
 
-  do pass=1,2
-    lab = "zonal face" ; if (pass == 2) lab = "meridional face"
-    if (pass == 1) then
-      call begin_obc(fx, st, oc, "sv_obc_rlay1", [character(len=100) :: 'DRAG_BG_VEL = 0.1', 'BBL_USE_EOS = False'], &
-                     [character(len=100) :: 'OBC_NUMBER_OF_SEGMENTS = 1', 'OBC_SEGMENT_001 = "I=3,J=0:N,SIMPLE"'])
-    else
-      call begin_obc(fx, st, oc, "sv_obc_rlay2", [character(len=100) :: 'DRAG_BG_VEL = 0.1', 'BBL_USE_EOS = False'], &
-                     [character(len=100) :: 'OBC_NUMBER_OF_SEGMENTS = 1', 'OBC_SEGMENT_001 = "J=3,I=0:N,SIMPLE"'])
-    endif
+  segment = [character(len=100) :: 'OBC_SEGMENT_001 = "I=3,J=0:N,SIMPLE"', 'OBC_SEGMENT_001 = "J=3,I=0:N,SIMPLE"', &
+             'OBC_SEGMENT_001 = "I=3,J=N:0,SIMPLE"', 'OBC_SEGMENT_001 = "J=3,I=N:0,SIMPLE"']
+  do pass=1,4
+    zonal_face = (mod(pass,2) == 1)
+    select case (pass)
+      case (1) ; lab = "eastern boundary"
+      case (2) ; lab = "southern boundary"
+      case (3) ; lab = "western boundary"
+      case default ; lab = "northern boundary"
+    end select
+    call begin_obc(fx, st, oc, "sv_obc_rlay"//to_str(pass), [character(len=100) :: 'DRAG_BG_VEL = 0.1', &
+                   'BBL_USE_EOS = False'], [character(len=100) :: 'OBC_NUMBER_OF_SEGMENTS = 1', segment(pass)])
     io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
+    ! The faces between two columns on the interior side and between two columns on the exterior side
+    iu_in = io+2 ; iu_out = io+4 ; jv_in = jo+4 ; jv_out = jo+2
+    if (pass == 3) then ; iu_in = io+4 ; iu_out = io+2 ; endif
+    if (pass == 4) then ; jv_in = jo+2 ; jv_out = jo+4 ; endif
     nkml_save = fx%GV%nkml ; nkmb_save = fx%GV%nk_rho_varies
     fx%GV%nkml = 2 ; fx%GV%nk_rho_varies = 3
     allocate(Rlay_save(fx%GV%ke), source=fx%GV%Rlay(:))
@@ -2232,42 +2990,44 @@ subroutine test_bbl_obc_rlay(error)
     do k=1,3
       call set_layer_density(fx, st, k, 1030.0 + dR * real(k))
     enddo
-    if (pass == 1) then ; call set_flow(fx, st, 0.3, 0.0) ; else ; call set_flow(fx, st, 0.0, 0.3) ; endif
+    if (zonal_face) then ; call set_flow(fx, st, 0.3, 0.0) ; else ; call set_flow(fx, st, 0.0, 0.3) ; endif
 
     ! The references have columns that are all thin or all thick, and no boundary
     nullify(st%CS%OBC)
     st%h(:,:,:) = h_m * fx%GV%m_to_H
     call run_bbl(fx, st)
-    if (pass == 1) then
+    if (zonal_face) then
       thin_ref = st%visc%bbl_thick_u(io+3,fx%G%jsc) * fx%US%Z_to_m
     else
       thin_ref = st%visc%bbl_thick_v(fx%G%isc,jo+3) * fx%US%Z_to_m
     endif
     st%h(:,:,:) = 2.0 * h_m * fx%GV%m_to_H
     call run_bbl(fx, st)
-    if (pass == 1) then
+    if (zonal_face) then
       thick_ref = st%visc%bbl_thick_u(io+3,fx%G%jsc) * fx%US%Z_to_m
     else
       thick_ref = st%visc%bbl_thick_v(fx%G%isc,jo+3) * fx%US%Z_to_m
     endif
     call check(error, thick_ref > thin_ref + 1.0e-6, .true., more=trim(lab)//": thicker columns have a thicker layer")
 
-    ! Thin columns on one side of the boundary and thick columns on the other
+    ! Thin columns on the interior side of the boundary and thick columns on the other
     st%h(:,:,:) = h_m * fx%GV%m_to_H
     do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
       if ((pass == 1) .and. (i >= io+4)) st%h(i,j,:) = 2.0 * h_m * fx%GV%m_to_H
       if ((pass == 2) .and. (j <= jo+3)) st%h(i,j,:) = 2.0 * h_m * fx%GV%m_to_H
+      if ((pass == 3) .and. (i <= io+3)) st%h(i,j,:) = 2.0 * h_m * fx%GV%m_to_H
+      if ((pass == 4) .and. (j >= jo+4)) st%h(i,j,:) = 2.0 * h_m * fx%GV%m_to_H
     enddo ; enddo
     st%CS%OBC => st%OBC
     call run_bbl(fx, st)
-    if (pass == 1) then
-      at_thin = st%visc%bbl_thick_u(io+2,fx%G%jsc) * fx%US%Z_to_m
+    if (zonal_face) then
+      at_thin = st%visc%bbl_thick_u(iu_in,fx%G%jsc) * fx%US%Z_to_m
       at_bdy = st%visc%bbl_thick_u(io+3,fx%G%jsc) * fx%US%Z_to_m
-      at_thick = st%visc%bbl_thick_u(io+4,fx%G%jsc) * fx%US%Z_to_m
+      at_thick = st%visc%bbl_thick_u(iu_out,fx%G%jsc) * fx%US%Z_to_m
     else
-      at_thin = st%visc%bbl_thick_v(fx%G%isc,jo+4) * fx%US%Z_to_m
+      at_thin = st%visc%bbl_thick_v(fx%G%isc,jv_in) * fx%US%Z_to_m
       at_bdy = st%visc%bbl_thick_v(fx%G%isc,jo+3) * fx%US%Z_to_m
-      at_thick = st%visc%bbl_thick_v(fx%G%isc,jo+2) * fx%US%Z_to_m
+      at_thick = st%visc%bbl_thick_v(fx%G%isc,jv_out) * fx%US%Z_to_m
     endif
     call check_real(error, at_bdy, thin_ref, thr=1.0e-9*thin_ref, &
                     more=trim(lab)//": the boundary face has the thickness of the interior column [m]")
@@ -2277,7 +3037,7 @@ subroutine test_bbl_obc_rlay(error)
                     more=trim(lab)//": the face between thick columns has their thickness [m]")
     nullify(st%CS%OBC)
     call run_bbl(fx, st)
-    if (pass == 1) then
+    if (zonal_face) then
       no_bdy = st%visc%bbl_thick_u(io+3,fx%G%jsc) * fx%US%Z_to_m
     else
       no_bdy = st%visc%bbl_thick_v(fx%G%isc,jo+3) * fx%US%Z_to_m
