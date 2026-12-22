@@ -13,8 +13,9 @@
 !! gain at zero frequency and at infinite frequency, and with H(i*Omega) = H(i*w^2/Omega) in magnitude.
 !! The time-stepped scheme is a linear, time-invariant recurrence for the state (s, u1), so its steady-state response
 !! to a sinusoid is known exactly in closed form for the discrete steps, and the tests compare with that as well as
-!! with the continuous H.  Only the control structure is filled in by hand: Filt_register and Filt_init depend on the
-!! restart and parameter file machinery and are not exercised.
+!! with the continuous H.  Here the control structure is filled in by hand.  Filt_register and Filt_init, which
+!! depend on the restart and parameter file machinery, and the restart of the filters are tested with the fixture
+!! in MOM_streaming_filter_init_tests.
 module MOM_streaming_filter_tests
 
 use MOM_streaming_filter, only : Filt_accum, Filter_CS
