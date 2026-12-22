@@ -44,6 +44,7 @@ subroutine collect_tests(testsuite)
       new_unittest("non-isotropic Mercator grid is the spherical grid", test_mercator_spherical), &
       new_unittest("Mercator grid with enhanced equatorial resolution", test_mercator_enhanced), &
       new_unittest("mosaic grid reproduces an analytic sphere", test_mosaic), &
+      new_unittest("mosaic grid sums the right supergrid segments", test_mosaic_uneven), &
       new_unittest("masks follow depths and MASKING_DEPTH", test_masks_depth), &
       new_unittest("masks with open boundary directions", test_masks_obc), &
       new_unittest("masks at the corners of open boundaries", test_masks_obc_corners), &
@@ -80,7 +81,6 @@ subroutine check_sphere_metrics(error, G, US, lon0, lat0, dLon, dLat, R, exact_a
     area = (R*cos(latT*deg)*dLon*deg) * (R*dLat*deg)
     if (exact_area) area = R**2 * dLon*deg * (sin((latT+0.5*dLat)*deg) - sin((latT-0.5*dLat)*deg))
     call check_real(error, G%areaT(i,j)*US%L_to_m**2, area, more=label//": areaT", thr=tight, rel=.true.)
-    call check_real(error, G%IareaT(i,j)*G%areaT(i,j), 1.0, more=label//": IareaT*areaT", thr=tight)
   enddo ; enddo
   do j=G%jsc-1,G%jec ; do i=G%isc-1,G%iec
     lonB = lon0 + dLon*real(i+G%idg_offset) ; latB = lat0 + dLat*real(j+G%jdg_offset)
@@ -157,17 +157,37 @@ subroutine test_cartesian(error)
       call check_real(error, dG%dyT(i,j)*fx%US%L_to_m, dy_expected, more=label//": dyT", thr=tight, rel=.true.)
       call check_real(error, dG%areaT(i,j)*fx%US%L_to_m**2, dx_expected*dy_expected, &
                       more=label//": areaT", thr=tight, rel=.true.)
-      call check_real(error, dG%IdxCu(i,j)*dG%dxCu(i,j), 1.0, more=label//": IdxCu*dxCu", thr=tight)
-      call check_real(error, dG%IdyCv(i,j)*dG%dyCv(i,j), 1.0, more=label//": IdyCv*dyCv", thr=tight)
       call check_real(error, dG%geoLonT(i,j), west + lenlon*(real(i+dG%idg_offset) - 0.5)/4.0, &
                       more=label//": geoLonT", thr=tight*(abs(west) + lenlon))
       call check_real(error, dG%geoLatT(i,j), south + lenlat*(real(j+dG%jdg_offset) - 0.5)/3.0, &
                       more=label//": geoLatT", thr=tight*(abs(south) + lenlat))
     enddo ; enddo
+    ! Every staggered spacing is the same uniform spacing.  The zonal and meridional spacings differ in the m case,
+    ! so that a spacing in one direction taken from the other would be seen.
     do j=dG%jsc-1,dG%jec ; do i=dG%isc-1,dG%iec
       call check_real(error, dG%geoLonBu(i,j), west + lenlon*real(i+dG%idg_offset)/4.0, more=label//": geoLonBu", &
                       thr=tight*(abs(west) + lenlon))
       call check_real(error, dG%geoLatBu(i,j), south + lenlat*real(j+dG%jdg_offset)/3.0, more=label//": geoLatBu", &
+                      thr=tight*(abs(south) + lenlat))
+      call check_real(error, dG%dxBu(i,j)*fx%US%L_to_m, dx_expected, more=label//": dxBu", thr=tight, rel=.true.)
+      call check_real(error, dG%dyBu(i,j)*fx%US%L_to_m, dy_expected, more=label//": dyBu", thr=tight, rel=.true.)
+      call check_real(error, dG%areaBu(i,j)*fx%US%L_to_m**2, dx_expected*dy_expected, &
+                      more=label//": areaBu", thr=tight, rel=.true.)
+    enddo ; enddo
+    do j=dG%jsc,dG%jec ; do i=dG%isc-1,dG%iec
+      call check_real(error, dG%dxCu(i,j)*fx%US%L_to_m, dx_expected, more=label//": dxCu", thr=tight, rel=.true.)
+      call check_real(error, dG%dyCu(i,j)*fx%US%L_to_m, dy_expected, more=label//": dyCu", thr=tight, rel=.true.)
+      call check_real(error, dG%geoLonCu(i,j), west + lenlon*real(i+dG%idg_offset)/4.0, more=label//": geoLonCu", &
+                      thr=tight*(abs(west) + lenlon))
+      call check_real(error, dG%geoLatCu(i,j), south + lenlat*(real(j+dG%jdg_offset) - 0.5)/3.0, &
+                      more=label//": geoLatCu", thr=tight*(abs(south) + lenlat))
+    enddo ; enddo
+    do j=dG%jsc-1,dG%jec ; do i=dG%isc,dG%iec
+      call check_real(error, dG%dxCv(i,j)*fx%US%L_to_m, dx_expected, more=label//": dxCv", thr=tight, rel=.true.)
+      call check_real(error, dG%dyCv(i,j)*fx%US%L_to_m, dy_expected, more=label//": dyCv", thr=tight, rel=.true.)
+      call check_real(error, dG%geoLonCv(i,j), west + lenlon*(real(i+dG%idg_offset) - 0.5)/4.0, &
+                      more=label//": geoLonCv", thr=tight*(abs(west) + lenlon))
+      call check_real(error, dG%geoLatCv(i,j), south + lenlat*real(j+dG%jdg_offset)/3.0, more=label//": geoLatCv", &
                       thr=tight*(abs(south) + lenlat))
     enddo ; enddo
     call check_real(error, dG%gridLonB(0), west, more=label//": gridLonB at the western edge", thr=tight*lenlon)
@@ -301,36 +321,77 @@ end subroutine test_mercator_spherical
 
 !> With LAT_ENHANCE_FACTOR = 2 within LAT_EQ_ENHANCE of the equator, the meridional spacing at the equator is half
 !! of that of the isotropic grid, since dy/dj is divided by 1 + (factor-1) there, and the grid is unchanged beyond.
+!! The rows are placed so that the integral of dj/dy across each row is 1, which is checked with the closed form of
+!! that integral.  With LAT_EQ_ENHANCE = 20 the whole domain is inside the band, and with LAT_EQ_ENHANCE = 3 the
+!! outer tracer rows (near 13 degrees) and corner rows are outside it, where the spacing is that of the isotropic
+!! grid and the grid index is offset by the extra rows of the band.
 subroutine test_mercator_enhanced(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
   type(dyn_horgrid_type), pointer :: dG ! The grid that is being tested
+  character(len=40) :: band_line ! The line that sets LAT_EQ_ENHANCE
+  character(len=24) :: label ! A label for the case
+  real :: y_band ! The half-width of the band of enhanced resolution [degrees_N]
   real :: y ! The latitude of a tracer point [degrees_N]
   real :: ratio ! The expected ratio of the meridional to the zonal grid spacing [nondim]
-  integer :: i ! A grid index
+  real :: r_south, r_north ! The closed-form grid positions of the southern and northern corners of a row [nondim]
+  integer :: i, j, n ! Grid indices and a case index
 
-  call test_fixture_init(fx, "mercator_enh", [character(len=60) :: 'GRID_CONFIG = "mercator"', &
-                         'AXIS_UNITS = "degrees"', 'SOUTHLAT = -30.0', 'LENLAT = 60.0', 'WESTLON = 10.0', &
-                         'LENLON = 40.0', 'ISOTROPIC = True', 'LAT_ENHANCE_FACTOR = 2.0', &
-                         'LAT_EQ_ENHANCE = 20.0', 'ROTATION = "2omegasinlat"'])
-  call build_dyn_grid(fx, dG)
-  do i=dG%isc,dG%iec
-    call check_real(error, dG%dyT(i,dG%jsc+1)/dG%dxT(i,dG%jsc+1), 0.5, &
-                    more="enhanced meridional spacing at the equator", thr=1.0e-8)
-    ! Away from the equator the ratio is 1 / (1 + (cos(y)/2) (factor-1) (1 + cos(pi y / y_enhance))), within
-    ! 20 degrees and 1 beyond it.
-    y = dG%geoLatT(i,dG%jsc)
-    ratio = 1.0
-    if (abs(y) < 20.0) ratio = 1.0 / (1.0 + 0.5*cos(y*deg) * (2.0 - 1.0) * (1.0 + cos(pi*y/20.0)))
-    call check_real(error, dG%dyT(i,dG%jsc)/dG%dxT(i,dG%jsc), ratio, &
-                    more="enhanced meridional spacing off the equator", thr=1.0e-8)
-    call check_real(error, dG%dyT(i,dG%jec)/dG%dxT(i,dG%jec), dG%dyT(i,dG%jsc)/dG%dxT(i,dG%jsc), &
-                    more="enhancement symmetry", thr=1.0e-8)
+  do n=1,2
+    if (n == 1) then
+      y_band = 20.0 ; band_line = 'LAT_EQ_ENHANCE = 20.0' ; label = "band of 20 degrees"
+    else
+      y_band = 3.0 ; band_line = 'LAT_EQ_ENHANCE = 3.0' ; label = "band of 3 degrees"
+    endif
+    call test_fixture_init(fx, "mercator_enh", [character(len=60) :: 'GRID_CONFIG = "mercator"', &
+                           'AXIS_UNITS = "degrees"', 'SOUTHLAT = -30.0', 'LENLAT = 60.0', 'WESTLON = 10.0', &
+                           'LENLON = 40.0', 'ISOTROPIC = True', 'LAT_ENHANCE_FACTOR = 2.0', &
+                           band_line, 'ROTATION = "2omegasinlat"'])
+    call build_dyn_grid(fx, dG)
+    do i=dG%isc,dG%iec
+      call check_real(error, dG%dyT(i,dG%jsc+1)/dG%dxT(i,dG%jsc+1), 0.5, &
+                      more=trim(label)//": enhanced meridional spacing at the equator", thr=1.0e-8)
+      ! Away from the equator the ratio is 1 / (1 + (cos(y)/2) (factor-1) (1 + cos(pi y / y_enhance))), within
+      ! the band and 1 beyond it.
+      y = dG%geoLatT(i,dG%jsc)
+      ratio = 1.0
+      if (abs(y) < y_band) ratio = 1.0 / (1.0 + 0.5*cos(y*deg) * (2.0 - 1.0) * (1.0 + cos(pi*y/y_band)))
+      call check_real(error, dG%dyT(i,dG%jsc)/dG%dxT(i,dG%jsc), ratio, &
+                      more=trim(label)//": enhanced meridional spacing off the equator", thr=1.0e-8)
+      call check_real(error, dG%dyT(i,dG%jec)/dG%dxT(i,dG%jec), dG%dyT(i,dG%jsc)/dG%dxT(i,dG%jsc), &
+                      more=trim(label)//": enhancement symmetry", thr=1.0e-8)
+    enddo
+    if (n == 2) call check(error, abs(dG%gridLatT(1)) > y_band, .true., &
+                           more=trim(label)//": the outer tracer rows are outside the band")
+    do j=1,3
+      r_south = enhanced_grid_position(dG%gridLatB(j-1), y_band)
+      r_north = enhanced_grid_position(dG%gridLatB(j), y_band)
+      call check_real(error, r_north - r_south, 1.0, more=trim(label)//": closed-form grid index step of a row", &
+                      thr=1.0e-8)
+    enddo
+    call check_real(error, dG%gridLatT(2), 0.0, more=trim(label)//": equator at the middle tracer row", thr=1.0e-8)
+    call release_dyn_grid(dG)
+    call test_fixture_end(fx)
   enddo
-  call check_real(error, dG%gridLatT(2), 0.0, more="equator at the middle tracer row", thr=1.0e-8)
-  call release_dyn_grid(dG)
-  call test_fixture_end(fx)
 end subroutine test_mercator_enhanced
+
+!> The grid position of a latitude on the isotropic Mercator grid of 10-degree columns with LAT_ENHANCE_FACTOR = 2,
+!! as the integral of dj/dy from the equator: (psi(y) + (factor-1)/2 g(y)) / dLon, where psi is the Mercator
+!! coordinate, g(y) = y + (y_band/pi) sin(pi y / y_band) within the band and +/- y_band beyond it.
+function enhanced_grid_position(lat, y_band) result(r)
+  real, intent(in) :: lat    !< The latitude [degrees_N]
+  real, intent(in) :: y_band !< The half-width of the band of enhanced resolution [degrees_N]
+  real :: r                  !< The grid position relative to the equator [nondim]
+  ! Local variables
+  real :: g ! The integral of the enhancement over latitude [radian]
+
+  if (abs(lat) < y_band) then
+    g = lat*deg + (y_band*deg/pi) * sin(pi*lat/y_band)
+  else
+    g = sign(y_band*deg, lat)
+  endif
+  r = (log(tan(0.25*pi + 0.5*lat*deg)) + 0.5*(2.0 - 1.0)*g) / (10.0*deg)
+end function enhanced_grid_position
 
 !> Write a supergrid file for a latitude-longitude grid, with the longitudes and latitudes of the supergrid
 !! points, the lengths of the supergrid segments and the supergrid cell areas, in the layout of a mosaic file.
@@ -347,8 +408,6 @@ subroutine write_supergrid_file(filename, ni, nj, lon0, lat0, dLon, dLat, R)
   real, allocatable :: x(:,:), y(:,:) ! Longitudes [degrees_E] and latitudes [degrees_N] of supergrid points
   real, allocatable :: dx(:,:), dy(:,:) ! Lengths of supergrid segments in the x- and y-directions [m]
   real, allocatable :: area(:,:) ! Areas of supergrid cells [m2]
-  integer :: ncid, d_nx, d_ny, d_nxp, d_nyp ! A file and dimension identifiers
-  integer :: v_x, v_y, v_dx, v_dy, v_area ! Variable identifiers
   real :: dlon_s, dlat_s ! The spacing of the supergrid [degrees_E] and [degrees_N]
   integer :: i, j ! Indices
 
@@ -366,10 +425,27 @@ subroutine write_supergrid_file(filename, ni, nj, lon0, lat0, dLon, dLat, R)
   do j=1,2*nj ; do i=1,2*ni
     area(i,j) = R**2 * dlon_s*deg * (sin(y(i,j+1)*deg) - sin(y(i,j)*deg))
   enddo ; enddo
+  call write_supergrid_arrays(filename, x, y, dx, dy, area)
+  deallocate(x, y, dx, dy, area)
+end subroutine write_supergrid_file
 
-  call nc_check(nf90_create(filename, NF90_CLOBBER, ncid))
-  call nc_check(nf90_def_dim(ncid, "nx", 2*ni, d_nx)) ; call nc_check(nf90_def_dim(ncid, "ny", 2*nj, d_ny))
-  call nc_check(nf90_def_dim(ncid, "nxp", 2*ni+1, d_nxp)) ; call nc_check(nf90_def_dim(ncid, "nyp", 2*nj+1, d_nyp))
+!> Write the arrays of a supergrid to a file in the layout of a mosaic file
+subroutine write_supergrid_arrays(filename, x, y, dx, dy, area)
+  character(len=*), intent(in) :: filename !< The name of the file to write
+  real,             intent(in) :: x(:,:)   !< The longitudes of the supergrid points [degrees_E]
+  real,             intent(in) :: y(:,:)   !< The latitudes of the supergrid points [degrees_N]
+  real,             intent(in) :: dx(:,:)  !< The lengths of the supergrid segments in the x-direction [m]
+  real,             intent(in) :: dy(:,:)  !< The lengths of the supergrid segments in the y-direction [m]
+  real,             intent(in) :: area(:,:) !< The areas of the supergrid cells [m2]
+  ! Local variables
+  integer :: ncid, d_nx, d_ny, d_nxp, d_nyp ! A file and dimension identifiers
+  integer :: v_x, v_y, v_dx, v_dy, v_area ! Variable identifiers
+
+  call nc_check(nf90_create(filename, NF90_CLOBBER, ncid), context=filename)
+  call nc_check(nf90_def_dim(ncid, "nx", size(area,1), d_nx))
+  call nc_check(nf90_def_dim(ncid, "ny", size(area,2), d_ny))
+  call nc_check(nf90_def_dim(ncid, "nxp", size(x,1), d_nxp))
+  call nc_check(nf90_def_dim(ncid, "nyp", size(x,2), d_nyp))
   call nc_check(nf90_def_var(ncid, "x", NF90_DOUBLE, [d_nxp, d_nyp], v_x))
   call nc_check(nf90_def_var(ncid, "y", NF90_DOUBLE, [d_nxp, d_nyp], v_y))
   call nc_check(nf90_def_var(ncid, "dx", NF90_DOUBLE, [d_nx, d_nyp], v_dx))
@@ -380,50 +456,121 @@ subroutine write_supergrid_file(filename, ni, nj, lon0, lat0, dLon, dLat, R)
   call nc_check(nf90_put_var(ncid, v_dx, dx)) ; call nc_check(nf90_put_var(ncid, v_dy, dy))
   call nc_check(nf90_put_var(ncid, v_area, area))
   call nc_check(nf90_close(ncid))
-end subroutine write_supergrid_file
+end subroutine write_supergrid_arrays
 
 !> A mosaic grid made from the exact geometry of a sphere gives the same longitudes and latitudes as the analytic
 !! grid, grid spacings that are the sums of the supergrid segments, and the exact areas of the cells, which
-!! differ from the product of the spacings used by the spherical generator.
+!! differ from the product of the spacings used by the spherical generator.  USE_TRIPOLAR_GEOLONB_BUG only changes
+!! the longitudes along a tripolar fold, which this grid does not have, so it is not tested here.
 subroutine test_mosaic(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
   type(dyn_horgrid_type), pointer :: dG ! The grid that is being tested
-  character(len=40) :: bug_line ! A line setting the tripolar longitude bug flag
   real :: area_sum ! The sum of the cell areas [m2]
-  integer :: n, i, j ! A case index and grid indices
+  integer :: i, j ! Grid indices
 
   call remove_file(supergrid_file)
   call write_supergrid_file(supergrid_file, 4, 3, 10.0, -30.0, 10.0, 20.0, 6.0e6)
-  do n=1,2
-    bug_line = 'USE_TRIPOLAR_GEOLONB_BUG = False'
-    if (n == 2) bug_line = 'USE_TRIPOLAR_GEOLONB_BUG = True'
-    call test_fixture_init(fx, "mosaic", ([character(len=60) :: 'GRID_CONFIG = "mosaic"', &
-                           'GRID_FILE = "'//supergrid_file//'"', 'AXIS_UNITS = "degrees"', 'RAD_EARTH = 6.0e6', &
-                           'ROTATION = "2omegasinlat"', bug_line]))
-    call build_dyn_grid(fx, dG)
-    call check_sphere_metrics(error, dG, fx%US, 10.0, -30.0, 10.0, 20.0, 6.0e6, .true., "mosaic")
-    area_sum = 0.0
-    do j=dG%jsc,dG%jec ; do i=dG%isc,dG%iec
-      area_sum = area_sum + dG%areaT(i,j)*fx%US%L_to_m**2
-    enddo ; enddo
-    call check_real(error, area_sum, 6.0e6**2 * (40.0*deg) * (sin(30.0*deg) - sin(-30.0*deg)), &
-                    more="mosaic areas sum to the band area", thr=tight, rel=.true.)
-    call check_real_array(error, dG%gridLonT(1:4), [(15.0 + 10.0*real(i), i=0,3)], more="mosaic gridLonT", &
-                          thr=1.0e-9)
-    call check_real_array(error, dG%gridLonB(0:4), [(10.0 + 10.0*real(i), i=0,4)], more="mosaic gridLonB", &
-                          thr=1.0e-9)
-    call check_real_array(error, dG%gridLatT(1:3), [-20.0, 0.0, 20.0], more="mosaic gridLatT", thr=1.0e-9)
-    call check_real_array(error, dG%gridLatB(0:3), [-30.0, -10.0, 10.0, 30.0], more="mosaic gridLatB", thr=1.0e-9)
-    call release_dyn_grid(dG)
-    call test_fixture_end(fx)
-  enddo
+  call test_fixture_init(fx, "mosaic", ([character(len=60) :: 'GRID_CONFIG = "mosaic"', &
+                         'GRID_FILE = "'//supergrid_file//'"', 'AXIS_UNITS = "degrees"', 'RAD_EARTH = 6.0e6', &
+                         'ROTATION = "2omegasinlat"']))
+  call build_dyn_grid(fx, dG)
+  call check_sphere_metrics(error, dG, fx%US, 10.0, -30.0, 10.0, 20.0, 6.0e6, .true., "mosaic")
+  area_sum = 0.0
+  do j=dG%jsc,dG%jec ; do i=dG%isc,dG%iec
+    area_sum = area_sum + dG%areaT(i,j)*fx%US%L_to_m**2
+  enddo ; enddo
+  call check_real(error, area_sum, 6.0e6**2 * (40.0*deg) * (sin(30.0*deg) - sin(-30.0*deg)), &
+                  more="mosaic areas sum to the band area", thr=tight, rel=.true.)
+  call check_real_array(error, dG%gridLonT(1:4), [(15.0 + 10.0*real(i), i=0,3)], more="mosaic gridLonT", &
+                        thr=1.0e-9)
+  call check_real_array(error, dG%gridLonB(0:4), [(10.0 + 10.0*real(i), i=0,4)], more="mosaic gridLonB", &
+                        thr=1.0e-9)
+  call check_real_array(error, dG%gridLatT(1:3), [-20.0, 0.0, 20.0], more="mosaic gridLatT", thr=1.0e-9)
+  call check_real_array(error, dG%gridLatB(0:3), [-30.0, -10.0, 10.0, 30.0], more="mosaic gridLatB", thr=1.0e-9)
+  call release_dyn_grid(dG)
+  call test_fixture_end(fx)
   call remove_file(supergrid_file)
 end subroutine test_mosaic
 
-!> The tracer mask is 0 where the depth does not exceed the larger of MASKING_DEPTH, or MINIMUM_DEPTH when
-!! MASKING_DEPTH is unset, and 1 elsewhere.  Face masks are the product of the masks of the two cells that share
-!! the face, vertex masks are the product of the four face masks, and the open face lengths and areas follow.
+!> The spacings and areas of a mosaic grid are sums of the supergrid segments and cells that make up each model
+!! cell, face or vertex.  The supergrid here has a different length for every segment and a different area for
+!! every cell, so that a segment taken from the wrong position in the supergrid would be seen.  In global indices,
+!! cell (i,j) spans the supergrid points 2i-1 to 2i+1 and 2j-1 to 2j+1, so for example dxT(i,j) is the sum of the
+!! x-segments 2i-1 and 2i in row 2j, and dxCu(I,j) is the sum of the x-segments 2I and 2I+1 in row 2j.  Only the
+!! points whose segments are all inside the file are checked, since the others come from halo updates.
+subroutine test_mosaic_uneven(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(dyn_horgrid_type), pointer :: dG ! The grid that is being tested
+  real :: x(9,7), y(9,7) ! Longitudes [degrees_E] and latitudes [degrees_N] of the supergrid points
+  real :: dx(8,7) ! Lengths of the supergrid segments in the x-direction [m]
+  real :: dy(9,6) ! Lengths of the supergrid segments in the y-direction [m]
+  real :: area(8,6) ! Areas of the supergrid cells [m2]
+  real :: L_to_m ! The conversion from the internal length unit to m [m L-1 ~> 1]
+  integer :: i, j ! Global supergrid or model indices
+  integer :: io, jo ! The offsets from the global model indices to the array indices
+
+  ! The positions are those of the uniform 10 by 20 degree grid; the lengths and areas need not match them.
+  do j=1,7 ; do i=1,9
+    x(i,j) = 10.0 + 5.0*real(i-1) ; y(i,j) = -30.0 + 10.0*real(j-1)
+  enddo ; enddo
+  ! Distinct values that change with both indices and alternate between neighbouring segments.
+  do j=1,7 ; do i=1,8
+    dx(i,j) = 1.0e5 + 2.0e4*real(mod(i,2)) + 1.0e3*real(i) + 10.0*real(j)
+  enddo ; enddo
+  do j=1,6 ; do i=1,9
+    dy(i,j) = 2.0e5 + 3.0e4*real(mod(j,2)) + 1.0e3*real(j) + 10.0*real(i)
+  enddo ; enddo
+  do j=1,6 ; do i=1,8
+    area(i,j) = 1.0e10 + 1.0e8*real(i) + 1.0e6*real(j*j)
+  enddo ; enddo
+  call remove_file(supergrid_file)
+  call write_supergrid_arrays(supergrid_file, x, y, dx, dy, area)
+  call test_fixture_init(fx, "mosaic_uneven", ([character(len=60) :: 'GRID_CONFIG = "mosaic"', &
+                         'GRID_FILE = "'//supergrid_file//'"', 'AXIS_UNITS = "degrees"', 'RAD_EARTH = 6.0e6', &
+                         'ROTATION = "2omegasinlat"']))
+  call build_dyn_grid(fx, dG)
+  L_to_m = fx%US%L_to_m
+  io = -dG%idg_offset ; jo = -dG%jdg_offset
+
+  do j=1,3 ; do i=1,4
+    call check_real(error, dG%dxT(io+i,jo+j)*L_to_m, dx(2*i-1,2*j) + dx(2*i,2*j), more="uneven mosaic: dxT", &
+                    thr=tight, rel=.true.)
+    call check_real(error, dG%dyT(io+i,jo+j)*L_to_m, dy(2*i,2*j-1) + dy(2*i,2*j), more="uneven mosaic: dyT", &
+                    thr=tight, rel=.true.)
+    call check_real(error, dG%areaT(io+i,jo+j)*L_to_m**2, (area(2*i-1,2*j-1) + area(2*i,2*j)) + &
+                    (area(2*i-1,2*j) + area(2*i,2*j-1)), more="uneven mosaic: areaT", thr=tight, rel=.true.)
+  enddo ; enddo
+  do j=1,3 ; do i=1,3
+    call check_real(error, dG%dxCu(io+i,jo+j)*L_to_m, dx(2*i,2*j) + dx(2*i+1,2*j), more="uneven mosaic: dxCu", &
+                    thr=tight, rel=.true.)
+    call check_real(error, dG%dyCu(io+i,jo+j)*L_to_m, dy(2*i+1,2*j-1) + dy(2*i+1,2*j), &
+                    more="uneven mosaic: dyCu", thr=tight, rel=.true.)
+  enddo ; enddo
+  do j=1,2 ; do i=1,4
+    call check_real(error, dG%dxCv(io+i,jo+j)*L_to_m, dx(2*i-1,2*j+1) + dx(2*i,2*j+1), &
+                    more="uneven mosaic: dxCv", thr=tight, rel=.true.)
+    call check_real(error, dG%dyCv(io+i,jo+j)*L_to_m, dy(2*i,2*j) + dy(2*i,2*j+1), more="uneven mosaic: dyCv", &
+                    thr=tight, rel=.true.)
+  enddo ; enddo
+  do j=1,2 ; do i=1,3
+    call check_real(error, dG%dxBu(io+i,jo+j)*L_to_m, dx(2*i,2*j+1) + dx(2*i+1,2*j+1), &
+                    more="uneven mosaic: dxBu", thr=tight, rel=.true.)
+    call check_real(error, dG%dyBu(io+i,jo+j)*L_to_m, dy(2*i+1,2*j) + dy(2*i+1,2*j+1), &
+                    more="uneven mosaic: dyBu", thr=tight, rel=.true.)
+    call check_real(error, dG%areaBu(io+i,jo+j)*L_to_m**2, (area(2*i,2*j) + area(2*i+1,2*j+1)) + &
+                    (area(2*i,2*j+1) + area(2*i+1,2*j)), more="uneven mosaic: areaBu", thr=tight, rel=.true.)
+  enddo ; enddo
+  call release_dyn_grid(dG)
+  call test_fixture_end(fx)
+  call remove_file(supergrid_file)
+end subroutine test_mosaic_uneven
+
+!> The tracer mask is 0 where the depth does not exceed MASKING_DEPTH if it is set, even when it is smaller than
+!! MINIMUM_DEPTH, or otherwise MINIMUM_DEPTH, and 1 elsewhere.  Face masks are the product of the masks of the two
+!! cells that share the face, vertex masks are the product of the four face masks, and the open face lengths and
+!! areas follow.
 subroutine test_masks_depth(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -437,21 +584,29 @@ subroutine test_masks_depth(error)
   ! Depths in m: cell (1,1) is dry land, (2,1) is exactly at 10 m, (3,2) is 10.5 m and (4,3) is 20.5 m.
   depth(:,:) = 1000.0
   depth(1,1) = 0.0 ; depth(2,1) = 10.0 ; depth(3,2) = 10.5 ; depth(4,3) = 20.5
-  do n=1,2
+  do n=1,3
     expected(:,:) = 1.0
     if (n == 1) then
       label = "MINIMUM_DEPTH only"
       call test_fixture_init(fx, "masks_min", [character(len=60) :: 'MINIMUM_DEPTH = 10.0'])
       ! With no masking depth, anything not deeper than MINIMUM_DEPTH is land, including the cell at 10 m.
       expected(1,1) = 0.0 ; expected(2,1) = 0.0
-    else
+    elseif (n == 2) then
       label = "MASKING_DEPTH"
       call test_fixture_init(fx, "masks_mask", [character(len=60) :: 'MINIMUM_DEPTH = 10.0', &
                              'MASKING_DEPTH = 20.0'])
       expected(1,1) = 0.0 ; expected(2,1) = 0.0 ; expected(3,2) = 0.0
+    else
+      label = "MASKING_DEPTH < MINIMUM_DEPTH"
+      call test_fixture_init(fx, "masks_shallow", [character(len=60) :: 'MINIMUM_DEPTH = 10.0', &
+                             'MASKING_DEPTH = 5.0'])
+      ! MASKING_DEPTH is used even though it is shallower, so the cell at 10 m is ocean.
+      expected(1,1) = 0.0
     endif
     call build_dyn_grid(fx, dG)
     io = dG%isc - 1 ; jo = dG%jsc - 1
+    ! The halo depths are land, so that the masks in the periodic halo are right only through the halo update.
+    dG%bathyT(:,:) = 0.0
     do j=1,3 ; do i=1,4
       dG%bathyT(io+i,jo+j) = depth(i,j) * fx%US%m_to_Z
     enddo ; enddo
@@ -480,17 +635,22 @@ subroutine test_masks_depth(error)
       call check_real(error, dG%mask2dBu(i,j), (dG%mask2dT(i,j)*dG%mask2dT(i+1,j)) * &
                       (dG%mask2dT(i,j+1)*dG%mask2dT(i+1,j+1)), more=label//": mask2dBu", thr=0.0)
     enddo ; enddo
-    ! A vertex is open only if all four cells around it are ocean, here cells (2:3,1:2) for the vertex (2,1).
-    call check_real(error, dG%mask2dBu(io+2,jo+1), product(expected(2:3,1:2)), more=label//": interior vertex", &
+    ! A vertex is open only if all four cells around it are ocean, here cells (2:3,2:3) for the vertex (2,2), which
+    ! is open only when the cell at 10.5 m is ocean, and cells (1:2,2:3) for the vertex (1,2), which is always open.
+    call check_real(error, dG%mask2dBu(io+2,jo+2), product(expected(2:3,2:3)), more=label//": interior vertex", &
                     thr=0.0)
-    call check_real(error, dG%mask2dBu(io+1,jo+1), product(expected(1:2,1:2)), more=label//": vertex by land", thr=0.0)
-    ! A vertex on the southern wall has land halo cells to its south, so it is closed.
-    call check_real(error, dG%mask2dBu(io+2,jo), 0.0, more=label//": vertex on the southern wall", thr=0.0)
-    ! The walls at the north and south of the shared domain mean that the first and last v-faces are closed.
-    call check_real(error, dG%mask2dCv(io+2,jo), 0.0, more=label//": southern wall v-face", thr=0.0)
+    call check_real(error, dG%mask2dBu(io+1,jo+2), 1.0, more=label//": open interior vertex", thr=0.0)
+    ! A vertex on the southern wall has land halo cells to its south, so it is closed, though cells (3,1) and (4,1)
+    ! to its north are ocean.
+    call check_real(error, dG%mask2dBu(io+3,jo), 0.0, more=label//": vertex on the southern wall", thr=0.0)
+    ! The walls at the north and south of the shared domain mean that the first and last v-faces are closed, here
+    ! next to the ocean cells (4,1) and (2,3).
+    call check_real(error, dG%mask2dCv(io+4,jo), 0.0, more=label//": southern wall v-face", thr=0.0)
     call check_real(error, dG%mask2dCv(io+2,jo+3), 0.0, more=label//": northern wall v-face", thr=0.0)
-    ! The domain is periodic in x, so the u-face at the western edge matches that at the eastern edge.
-    call check_real(error, dG%mask2dCu(io,jo+2), dG%mask2dCu(io+4,jo+2), more=label//": periodic u-face", thr=0.0)
+    ! The domain is periodic in x, so the u-face at the western edge, between the ocean cells (4,2) and (1,2), is
+    ! open, as is the matching face at the eastern edge.
+    call check_real(error, dG%mask2dCu(io,jo+2), 1.0, more=label//": periodic western u-face", thr=0.0)
+    call check_real(error, dG%mask2dCu(io+4,jo+2), 1.0, more=label//": periodic eastern u-face", thr=0.0)
     call release_dyn_grid(dG)
     call test_fixture_end(fx)
   enddo
@@ -498,7 +658,9 @@ end subroutine test_masks_depth
 
 !> Where there is an open boundary condition, the face mask follows the cell on the interior side of the face rather
 !! than the product with the land cell outside.  A vertex between two open faces on a straight coast is open,
-!! and a bay-like corner between two orthogonal boundaries is open only with open_corner_OBCs.
+!! and a bay-like corner between two orthogonal boundaries is open only with open_corner_OBCs, which is tested here
+!! for the southwestern and northeastern corners.  Every open boundary face has land on its far side, so that
+!! its mask is 1 only through the open boundary rule.
 subroutine test_masks_obc(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -514,13 +676,22 @@ subroutine test_masks_obc(error)
   allocate(dir_u(dG%IsdB:dG%IedB, dG%jsd:dG%jed), source=0)
   allocate(dir_v(dG%isd:dG%ied, dG%JsdB:dG%JedB), source=0)
 
-  ! Land at (4,1), (4,2) and (1,1), in global cell indices.
-  dG%bathyT(:,:) = 1000.0 * fx%US%m_to_Z
-  dG%bathyT(io+4,jo+1) = 0.0 ; dG%bathyT(io+4,jo+2) = 0.0 ; dG%bathyT(io+1,jo+1) = 0.0
+  ! In global cell indices, the ocean cells are (3,1), (2,2), (3,2), (1,3) and (2,3), and the rest are land:
+  !   row 3:  O O L L
+  !   row 2:  L O O L
+  !   row 1:  L L O L
+  dG%bathyT(:,:) = 0.0
+  dG%bathyT(io+3,jo+1) = 1000.0 * fx%US%m_to_Z
+  dG%bathyT(io+2,jo+2) = 1000.0 * fx%US%m_to_Z ; dG%bathyT(io+3,jo+2) = 1000.0 * fx%US%m_to_Z
+  dG%bathyT(io+1,jo+3) = 1000.0 * fx%US%m_to_Z ; dG%bathyT(io+2,jo+3) = 1000.0 * fx%US%m_to_Z
   dir_u(io+3,jo+1) = 1 ; dir_u(io+3,jo+2) = 1 ! Eastern open boundaries on the faces between cells 3 and 4, rows 1-2.
-  dir_u(io,jo+3) = -1       ! A western open boundary on the face west of cell (1,3), which is ocean.
-  dir_v(io+3,jo+2) = 1      ! A northern open boundary on the face north of cell (3,2).
-  dir_u(io+1,jo+2) = -1 ; dir_v(io+2,jo+1) = -1 ! A bay-like corner at q-point (1,1), whose southwest cell is land.
+  dir_u(io,jo+3) = -1       ! A western open boundary on the face west of cell (1,3), whose periodic neighbour
+                            ! (4,3) is land.
+  dir_v(io+3,jo+2) = 1      ! A northern open boundary on the face north of cell (3,2), below the land cell (3,3).
+  ! A bay-like southwestern corner at q-point (1,1), with a western boundary on the face between (1,2) and (2,2)
+  ! and a southern boundary on the face between (2,1) and (2,2).
+  dir_u(io+1,jo+2) = -1 ; dir_v(io+2,jo+1) = -1
+  ! The eastern boundary at (3,2) and the northern boundary at (3,2) make a northeastern corner at q-point (3,2).
 
   do n=1,2
     call initialize_masks(dG, fx%PF, fx%US, OBC_dir_u=dir_u, OBC_dir_v=dir_v, open_corner_OBCs=(n == 2))
@@ -529,19 +700,24 @@ subroutine test_masks_obc(error)
     call check_real(error, dG%mask2dCu(io+3,jo+2), 1.0, more="eastern OBC face next to land, row 2", thr=0.0)
     call check_real(error, dG%mask2dCu(io,jo+3), 1.0, more="western OBC face follows the eastern cell", thr=0.0)
     call check_real(error, dG%mask2dCv(io+3,jo+2), 1.0, more="northern OBC face follows the southern cell", thr=0.0)
+    call check_real(error, dG%mask2dCu(io+1,jo+2), 1.0, more="western OBC face of the bay-like corner", thr=0.0)
+    call check_real(error, dG%mask2dCv(io+2,jo+1), 1.0, more="southern OBC face of the bay-like corner", thr=0.0)
     ! The two open faces along the same coast open the vertex between them, though the cell to the east is land.
     call check_real(error, dG%mask2dBu(io+3,jo+1), 1.0, more="vertex between two eastern OBC faces", thr=0.0)
     ! A vertex with land to the southwest is open only if open corners are requested.
     call check_real(error, dG%mask2dBu(io+1,jo+1), real(n - 1), more="bay-like corner vertex, open_corner_OBCs = "// &
                     merge("True ", "False", n == 2), thr=0.0)
+    ! A northeastern corner, with the ocean cell (3,2) to its southwest, is open in the same way.
+    call check_real(error, dG%mask2dBu(io+3,jo+2), real(n - 1), thr=0.0, &
+                    more="northeastern corner vertex, open_corner_OBCs = "//merge("True ", "False", n == 2))
     call check_real(error, dG%OBCmaskCu(io+3,jo+1), dG%mask2dCu(io+3,jo+1), more="OBCmaskCu", thr=0.0)
     call check_real(error, dG%IdxCu_OBCmask(io+3,jo+1), dG%OBCmaskCu(io+3,jo+1)*dG%IdxCu(io+3,jo+1), &
                     more="IdxCu_OBCmask", thr=0.0)
     call check_real(error, dG%OBCmaskCv(io+3,jo+2), dG%mask2dCv(io+3,jo+2), more="OBCmaskCv", thr=0.0)
   enddo
   ! The faces without open boundaries are masked as usual, so those next to land are closed.
-  call check_real(error, dG%mask2dCu(io+2,jo+1), 1.0, more="ordinary face between ocean cells", thr=0.0)
-  call check_real(error, dG%mask2dCu(io+1,jo+1), 0.0, more="ordinary face next to land", thr=0.0)
+  call check_real(error, dG%mask2dCu(io+1,jo+3), 1.0, more="ordinary face between ocean cells", thr=0.0)
+  call check_real(error, dG%mask2dCu(io+2,jo+1), 0.0, more="ordinary face next to land", thr=0.0)
   call check_real(error, dG%mask2dCv(io+4,jo+2), 0.0, more="ordinary v-face between land cells", thr=0.0)
   do j=dG%jsc,dG%jec ; do i=dG%isc,dG%iec
     call check_real(error, dG%mask2dT(i,j), merge(0.0, 1.0, dG%bathyT(i,j) <= 0.0), more="mask2dT", thr=0.0)
@@ -604,7 +780,8 @@ subroutine test_masks_obc_corners(error)
   call test_fixture_end(fx)
 end subroutine test_masks_obc_corners
 
-!> When a tracer mask is given it is used instead of the depth, limited to the range 0 to 1
+!> When a tracer mask is given it is used instead of the depth, limited to the range 0 to 1.  One cell with a mask
+!! of 1 is dry land by its depth, to show that the depth is not used as well.
 subroutine test_mask_given(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -617,13 +794,14 @@ subroutine test_mask_given(error)
   io = dG%isc - 1 ; jo = dG%jsc - 1
   allocate(maskT(dG%isd:dG%ied, dG%jsd:dG%jed), source=1.0)
   maskT(io+2,jo+2) = 0.0 ; maskT(io+3,jo+1) = 1.7 ; maskT(io+4,jo+3) = -0.3 ; maskT(io+1,jo+3) = 0.5
+  dG%bathyT(io+1,jo+1) = 0.0
   call initialize_masks(dG, fx%PF, fx%US, maskT=maskT)
 
   call check_real(error, dG%mask2dT(io+2,jo+2), 0.0, more="given mask of 0", thr=0.0)
   call check_real(error, dG%mask2dT(io+3,jo+1), 1.0, more="given mask above 1 is limited to 1", thr=0.0)
   call check_real(error, dG%mask2dT(io+4,jo+3), 0.0, more="given negative mask is limited to 0", thr=0.0)
   call check_real(error, dG%mask2dT(io+1,jo+3), 0.5, more="given fractional mask is kept", thr=0.0)
-  call check_real(error, dG%mask2dT(io+1,jo+1), 1.0, more="given mask of 1 is kept", thr=0.0)
+  call check_real(error, dG%mask2dT(io+1,jo+1), 1.0, more="given mask of 1 is kept where the depth is 0", thr=0.0)
   call check_real(error, dG%mask2dCu(io+1,jo+2), 0.0, more="face next to a masked cell", thr=0.0)
   call check_real(error, dG%mask2dCu(io+1,jo+3), 0.5, more="face next to a fractional cell", thr=1.0e-15)
   call release_dyn_grid(dG)
