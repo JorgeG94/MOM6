@@ -41,3 +41,8 @@ target_sources(mom6_core PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/posix.F90
   ${CMAKE_CURRENT_SOURCE_DIR}/testing/MOM_file_parser_tests.F90
 )
+
+# posix.F90 binds to C library symbols whose names and buffer sizes are found
+# by cmake/MOM6Posix.cmake, as ac/configure.ac does for the Makefile build.
+include(MOM6Posix)
+mom6_add_posix_definitions(mom6_core ${CMAKE_CURRENT_SOURCE_DIR}/posix.F90)
