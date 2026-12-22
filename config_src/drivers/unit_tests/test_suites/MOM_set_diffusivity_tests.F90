@@ -13,8 +13,19 @@
 !! diffusivity that is uniform in space.  Inputs are set in MKS units and converted with the unit scaling
 !! and the vertical grid of the fixture, and results are compared in MKS units, so that running the suite
 !! with dimensional rescaling tests dimensional consistency.
+!!
+!! Two known problems of the module have checks in separate programs that fail until they are fixed, so that the
+!! programs of the main tests pass:
+!!  - #301: with BBL_MIXING_AS_MAX = False, a layer that the bottom drag energy fills takes the
+!!    excess energy over its limit instead of the energy that it can still use (collect_bbl_add_bug_tests, in
+!!    test_MOM_set_diffusivity_bbl_add).
+!!  - #302: with USE_CVMIX_DDIFF, the double diffusivities that are given to the buoyancy flux
+!!    diagnostics are copied from arrays that only the other double diffusion scheme sets
+!!    (collect_cvmix_vbf_bug_tests, in test_MOM_set_diffusivity_cvmix_vbf).
 module MOM_set_diffusivity_tests
 
+use MOM_CVMix_ddiff, only : compute_ddiff_coeffs
+use MOM_diag_mediator, only : enable_averaging, disable_averaging, diag_mediator_end
 use MOM_diagnose_KdWork, only : vbf_CS
 use MOM_EOS, only : EOS_type, EOS_init
 use MOM_forcing_type, only : forcing, optics_type
@@ -28,12 +39,16 @@ use MOM_set_diffusivity, only : set_diffusivity, set_BBL_TKE, set_diffusivity_in
 use MOM_set_diffusivity, only : set_diffusivity_CS
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
 use MOM_testdrive_utils, only : check, check_real, check_real_array, fail, remove_file
+use MOM_time_manager, only : time_type, set_time
 use MOM_variables, only : thermo_var_ptrs, vertvisc_type
+use netcdf, only : nf90_open, nf90_close, nf90_inq_varid, nf90_inquire_variable, nf90_inquire_dimension
+use netcdf, only : nf90_get_var, nf90_noerr, nf90_nowrite
 use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
 
 public :: collect_tests, collect_diag_tests, collect_shear_tests, collect_nonbous_tests
+public :: collect_bbl_add_bug_tests, collect_cvmix_vbf_bug_tests
 public :: sd_case, begin, finish, set_stratified, run_driver, dt_s, dz_m, N2_ref, KD_ref, omega_s
 
 real, parameter :: dt_s = 900.0 !< The time step used for the tests [s]
@@ -104,8 +119,33 @@ subroutine collect_tests(tests)
     new_unittest("user-specified diffusivity", test_user_change), &
     new_unittest("debugging output does not change results", test_debug), &
     new_unittest("bottom boundary layer TKE is zero without bottom drag mixing", test_bbl_tke_off), &
-    new_unittest("bottom boundary layer TKE from a velocity profile", test_bbl_tke) ]
+    new_unittest("bottom boundary layer TKE from a velocity profile", test_bbl_tke), &
+    new_unittest("bottom drag mixing with the default maximum decay scale", test_bbl_max_decay), &
+    new_unittest("tidal friction velocity and dissipation in bottom drag mixing", test_bbl_ustar_tidal), &
+    new_unittest("tidal friction velocity and dissipation in the law of the wall", test_lotw_tidal), &
+    new_unittest("law of the wall mixing in an unstratified column", test_lotw_unstratified), &
+    new_unittest("bottom drag mixing in layers of different thicknesses", test_bbl_uneven), &
+    new_unittest("bottom drag and background diffusivities for the buoyancy flux diagnostics", test_vbf_bbl_bkgnd), &
+    new_unittest("double diffusion via CVMix", test_cvmix_ddiff) ]
 end subroutine collect_tests
+
+!> Collect the test of the bottom drag mixing that is added to the other diffusivities, for layers that the energy
+!! fills.  It fails until #301 is fixed, so it is in a program of its own.
+subroutine collect_bbl_add_bug_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("bottom drag mixing added to full layers is limited by KD_MAX (#301)", &
+                         test_bbl_add_full) ]
+end subroutine collect_bbl_add_bug_tests
+
+!> Collect the test of the double diffusivities from CVMix that are given to the buoyancy flux diagnostics.  It fails
+!! until #302 is fixed, so it is in a program of its own.
+subroutine collect_cvmix_vbf_bug_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("CVMix double diffusivities for the buoyancy flux diagnostics (#302)", &
+                         test_cvmix_vbf) ]
+end subroutine collect_cvmix_vbf_bug_tests
 
 !> Collect the tests for the non-Boussinesq mode, which are all of them except the test of the values that the
 !! parameters are set to (the answer date is raised to the first one with the non-Boussinesq algorithms) and the test
@@ -180,6 +220,9 @@ subroutine begin(fx, c, name, params, physical_OBL, int_tides)
   allocate(c%VBF)
   c%tv%eqn_of_state => c%EOS
   c%tv%T => c%T ; c%tv%S => c%S
+  ! The coordinate reference pressure is given to the equation of state by the user diffusivity and the bulk mixed
+  ! layer code.  The linear equation of state does not depend on it, but it is set so that no undefined value is used.
+  c%tv%P_Ref = 2.0e7 * fx%US%Pa_to_RL2_T2
   call set_stratified(fx, c, 0.0)
 end subroutine begin
 
@@ -348,7 +391,12 @@ subroutine test_init_overrides(error)
   real :: hz ! The conversion from [H Z T-1] to [m2 s-1]
   real :: w ! The conversion from [R Z3 T-3] to [W m-2], divided by the scaling of the distances [m W-1 m-2]
 
+  ! USER_CHANGE_DIFFUSIVITY is given with a USER_KD_ADD and valid ranges because of #58: with USER_KD_ADD = 0
+  ! (its default), user_change_diff_init does not read USER_KD_ADD_LAT_RANGE or USER_KD_ADD_RHO_RANGE, but still checks
+  ! them, so the initialization stops with "bad latitude range" or not depending on what the memory holds.
   call begin(fx, c, "sd_init_overrides", [character(len=60) :: &
+      'USER_KD_ADD = 1.0e-4', 'USER_KD_ADD_LAT_RANGE = -1.0e9, -1.0e8, 1.0e8, 1.0e9', &
+      'USER_KD_ADD_RHO_RANGE = 900.0, 950.0, 1050.0, 1100.0', &
       'FLUX_RI_MAX = 0.15', 'OMEGA = 6.0e-5', 'SET_DIFF_ANSWER_DATE = 20230101', &
       'ML_RADIATION = True', 'ML_RAD_EFOLD_COEFF = 0.3', 'ML_RAD_BUG = True', 'ML_RAD_KD_MAX = 2.0e-3', &
       'ML_RAD_COEFF = 0.25', 'ML_RAD_APPLY_TKE_DECAY = False', 'MSTAR = 1.1', 'TKE_DECAY = 2.0', &
@@ -636,6 +684,29 @@ subroutine test_dissipation_floor(error)
   call check_columns(error, fx, c%Kd_int, fx%GV%HZ_T_to_m2_s, kd_exp, &
         "interface diffusivity from the N-dependent floor", &
                      1.0e-5)
+  ! The layers from 2 to nz-1 have the same floor, with the buoyancy frequency of the layers, which is the same.
+  kdl_exp(:) = KD_ref ; kdl_exp(2:nz-1) = floor
+  call check_columns(error, fx, c%Kd_lay, fx%GV%HZ_T_to_m2_s, kdl_exp, "layer diffusivity from the N-dependent floor", &
+                     1.0e-5)
+  call finish(fx, c)
+
+  ! With a constant floor that is the largest of the three, DISSIPATION_MIN sets the floor, at the interfaces
+  ! and in the layers.  The N-dependent floor is 1e-8 + 1e-4 * sqrt(1e-5) = 3.3e-7 W m-3.
+  call begin(fx, c, "sd_dissipation_min", [character(len=60) :: 'BOTTOMDRAGLAW = False', &
+                                           'DISSIPATION_MIN = 1.0e-5', 'DISSIPATION_N0 = 1.0e-8', &
+                                           'DISSIPATION_N1 = 1.0e-4'])
+  call set_stratified(fx, c, N2_ref)
+  call run_driver(fx, c)
+  floor = 1.0e-5 * (0.2 / (fx%GV%Rho0 * fx%US%R_to_kg_m3 * (N2_ref + omega_s**2)))
+  call check(error, floor > 2.0 * KD_ref, .true., more="the constant floor is above the background")
+  call check(error, 1.0e-5 > 2.0 * (1.0e-8 + 1.0e-4 * sqrt(N2_ref)), .true., &
+             more="the constant floor is the largest of the three")
+  kd_exp(:) = floor ; kd_exp(1) = KD_ref ; kd_exp(nz+1) = 0.0
+  kdl_exp(:) = KD_ref ; kdl_exp(2:nz-1) = floor
+  call check_columns(error, fx, c%Kd_int, fx%GV%HZ_T_to_m2_s, kd_exp, "interface diffusivity from DISSIPATION_MIN", &
+                     1.0e-5)
+  call check_columns(error, fx, c%Kd_lay, fx%GV%HZ_T_to_m2_s, kdl_exp, "layer diffusivity from DISSIPATION_MIN", &
+                     1.0e-5)
   call finish(fx, c)
 end subroutine test_dissipation_floor
 
@@ -706,10 +777,22 @@ subroutine test_double_diffusion(error)
   ! Column 4: alpha dT = -0.24 and beta dS = -0.4, the ratio 0.6 is above 0.5 for diffusive convection.
   dT = [1.0, 1.0, -0.5, -1.2] ; dS = [0.2, 0.1, -0.5, -0.5]
   call set_ts_columns(fx, c, dT, dS)
+  ! The double diffusivities of temperature and salinity are also given to the buoyancy flux diagnostics.
+  allocate(c%VBF%Kd_ddiff_T(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz+1), source=-1.0)
+  allocate(c%VBF%Kd_ddiff_S(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz+1), source=-1.0)
   call run_driver(fx, c)
   do n=1,4
     i = fx%G%isc + n - 1
     call dd_expected(dT(n), dS(n), 1.9, 1.0e-4, 1.5e-6, KT, KS)
+    ket(:) = 0.0 ; kes(:) = 0.0 ; ket(2:nz) = KT ; kes(2:nz) = KS
+    do j=fx%G%jsc,fx%G%jec
+      call check_real_array(error, c%VBF%Kd_ddiff_T(i,j,:) * fx%GV%HZ_T_to_m2_s, ket, &
+                            thr=1.0e-5*max(maxval(ket), 1.0e-12), &
+                            more="temperature double diffusivity for the diagnostics in column "//to_str(n))
+      call check_real_array(error, c%VBF%Kd_ddiff_S(i,j,:) * fx%GV%HZ_T_to_m2_s, kes, &
+                            thr=1.0e-5*max(maxval(kes), 1.0e-12), &
+                            more="salinity double diffusivity for the diagnostics in column "//to_str(n))
+    enddo
     ! Where salt fingers dominate, the extra diffusivity of salinity is KS - KT and the layers share KT between
     ! them; for diffusive convection, the extra diffusivity of temperature is KT - KS and the layers share KS.
     ket(:) = 0.0 ; kes(:) = 0.0
@@ -742,6 +825,7 @@ subroutine test_double_diffusion(error)
   call check(error, maxval(c%KdS(fx%G%isc,fx%G%jsc,:)) > 0.0, .true., &
         more="salt fingers give extra salinity diffusivity")
   call check(error, maxval(c%KdT(fx%G%isc+2,fx%G%jsc,:)) > 0.0, .true., more="diffusive convection gives extra heat")
+  deallocate(c%VBF%Kd_ddiff_T, c%VBF%Kd_ddiff_S)
   call finish(fx, c)
 
   ! A stable temperature gradient with unstable salinity (a negative density difference from salinity) is
@@ -808,25 +892,47 @@ end subroutine test_double_diffusion_dates
 !! energy input over the layers from the bottom up, as described in the documentation of the routine.
 !! Layer nz is not mixed, the energy decays exponentially with the Coriolis parameter and the
 !! friction velocity, and each layer takes the energy that gives a diffusivity of maxTKE ttk at most.
-subroutine bbl_reference(nz, h, f, ustar, E_eff, ttk, cap, Kbg, Kd_lay)
+!! The energy decays as exp(-2 I2decay z), with I2decay = f / ustar, or 1 / (2 BBL_MIXING_MAX_DECAY) if that is
+!! larger and the maximum decay scale is given as its inverse, imax_decay.
+subroutine bbl_reference(nz, h, f, ustar, E_eff, ttk, cap, Kbg, Kd_lay, imax_decay)
   integer, intent(in)  :: nz       !< The number of layers
   real,    intent(in)  :: h        !< The thickness of the layers [m]
   real,    intent(in)  :: f        !< The Coriolis parameter [s-1]
   real,    intent(in)  :: ustar    !< The friction velocity in the bottom boundary layer [m s-1]
   real,    intent(in)  :: E_eff    !< The energy flux available for mixing, BBL_EFFIC times the loss [m3 s-3]
-  real,    intent(in)  :: ttk(:)   !< The conversion from TKE to diffusivity in each layer [s2 m-1... m2 s-1 per m3 s-3]
+  real,    intent(in)  :: ttk(:)   !< The conversion from TKE to diffusivity in each layer [m2 s-1 m-3 s3 = s2 m-1]
   real,    intent(in)  :: cap(:)   !< The maximum TKE that each layer can use [m3 s-3]
   real,    intent(in)  :: Kbg      !< The background diffusivity of the layers [m2 s-1]
   real,    intent(out) :: Kd_lay(:) !< The resulting diffusivity of each layer [m2 s-1]
-  real :: I2decay, tke, to_layer ! The decay rate [m-1], the remaining energy and the energy used in a layer [m3 s-3]
+  real,  optional, intent(in) :: imax_decay !< The inverse of BBL_MIXING_MAX_DECAY, 0 by default [m-1]
+  real :: I2decay ! The inverse of twice the decay scale of the energy [m-1]
+
+  I2decay = 0.0
+  if (ustar > 0.0) I2decay = f / ustar
+  if (present(imax_decay)) I2decay = max(I2decay, 0.5 * imax_decay)
+  call bbl_reference_h(nz, spread(h, 1, nz), I2decay, E_eff, ttk, cap, Kbg, Kd_lay)
+end subroutine bbl_reference
+
+!> The diffusivity from bottom drag mixing in a column of layers of any thickness, with the energy taking the maximum
+!! of the background and its own diffusivity in each layer (BBL_MIXING_AS_MAX true): the energy decays by
+!! exp(-I2decay h) across the bottom layer and by exp(-I2decay (h(k) + h(k+1))) between the centers of layers k+1 and
+!! k, and layer k takes the energy that gives a diffusivity of cap(k) ttk(k) at most.
+subroutine bbl_reference_h(nz, h, I2decay, E_eff, ttk, cap, Kbg, Kd_lay)
+  integer, intent(in)  :: nz       !< The number of layers
+  real,    intent(in)  :: h(:)     !< The thickness of the layers [m]
+  real,    intent(in)  :: I2decay  !< The inverse of twice the decay scale of the energy [m-1]
+  real,    intent(in)  :: E_eff    !< The energy flux available for mixing, BBL_EFFIC times the loss [m3 s-3]
+  real,    intent(in)  :: ttk(:)   !< The conversion from TKE to diffusivity in each layer [m2 s-1 m-3 s3 = s2 m-1]
+  real,    intent(in)  :: cap(:)   !< The maximum TKE that each layer can use [m3 s-3]
+  real,    intent(in)  :: Kbg      !< The background diffusivity of the layers [m2 s-1]
+  real,    intent(out) :: Kd_lay(:) !< The resulting diffusivity of each layer [m2 s-1]
+  real :: tke, to_layer ! The remaining energy and the energy used in a layer [m3 s-3]
   integer :: k
 
   Kd_lay(:) = Kbg
-  I2decay = 0.0
-  if (ustar > 0.0) I2decay = f / ustar
-  tke = E_eff * exp(-I2decay * h)
+  tke = E_eff * exp(-I2decay * h(nz))
   do k=nz-1,2,-1
-    tke = tke * exp(-I2decay * 2.0 * h)
+    tke = tke * exp(-I2decay * (h(k) + h(k+1)))
     to_layer = min(tke, cap(k))
     if (to_layer > 0.0) then
       tke = tke - to_layer
@@ -834,7 +940,7 @@ subroutine bbl_reference(nz, h, f, ustar, E_eff, ttk, cap, Kbg, Kd_lay)
     endif
     if (tke <= 0.0) exit
   enddo
-end subroutine bbl_reference
+end subroutine bbl_reference_h
 
 !> The interface diffusivities from layer diffusivities that have a background, with each layer's increment
 !! shared between the interfaces that bound it, but only for the layers 2 to nz-1.
@@ -1002,7 +1108,17 @@ subroutine test_bbl_add(error)
     call check_real(error, c%Kd_lay(fx%G%isc,fx%G%jsc,k) * fx%GV%HZ_T_to_m2_s, KD_ref, rel=.true., thr=1.0e-12, &
                     more="no bottom drag mixing in layer "//to_str(k))
   enddo
-  ! With a lot of energy, the increment of each layer is limited by KD_MAX.
+  ! An energy that is just below what the layer can still use is all added, too.
+  E_eff = 0.9 * cap
+  call set_bbl_forcing(fx, c, ustar, E_eff / effic)
+  call run_driver(fx, c)
+  ex = KD_ref + E_eff * ttk * exp(-(f_cor_mks / ustar) * dz_m) * exp(-(f_cor_mks / ustar) * 2.0 * dz_m)
+  call check(error, ex < kmax, .true., more="the energy of the second case does not fill the layer")
+  call check_real(error, c%Kd_lay(fx%G%isc,fx%G%jsc,nz-1) * fx%GV%HZ_T_to_m2_s, ex, rel=.true., thr=1.0e-5, &
+                  more="an energy just below the limit of the layer is all added to the background diffusivity")
+  ! With a lot of energy, the increment of each layer is limited by KD_MAX.  The diffusivity of a layer that the
+  ! energy fills is only bounded here, as #301 makes it much less than KD_MAX; the values that it should
+  ! have are checked by test_bbl_add_full, in a program that fails until that is fixed.
   call set_bbl_forcing(fx, c, ustar, 50.0 * cap / effic)
   call run_driver(fx, c)
   do k=2,nz-1
@@ -1696,6 +1812,7 @@ subroutine test_bbl_tke(error)
   real :: ustar_conv, loss_conv ! The conversions of the results to MKS units
   real :: mask_save ! The saved value of a face mask [nondim]
   integer :: nz, ic, jc ! The number of layers and the indices of a cell that has open faces on all four sides
+  integer :: i ! A zonal index
 
   nullify(OBC)
   call begin(fx, c, "sd_bbl_tke", [character(len=60) :: 'BOTTOMDRAGLAW = True'])
@@ -1753,27 +1870,56 @@ subroutine test_bbl_tke(error)
   call check_real(error, c%visc%BBL_meanKE_loss(ic,jc) * loss_conv, &
                   sqrt(cdrag) * 2.0 * (us_u * 0.2**2 + us_v * vbar**2), rel=.true., thr=1.0e-10, &
                   more="BBL energy loss in a thin bottom boundary layer [m3 s-3]")
+
+  ! The thickness of a layer at a zonal face is the average of the cells on either side of it.  The bottom layer is
+  ! 100 m thick in the cell ic and every other column, and 60 m thick in the columns between them, so it is 80 m
+  ! thick at both zonal faces of the cell, and the mean zonal velocity over the 150 m of the bottom boundary layer is
+  ! (80 * 0.2 + 70 * 0.5) / 150 = 0.34 m/s.  The meridional faces of the cell have the thickness of the cell.
+  do i=fx%G%isd,fx%G%ied
+    if (mod(abs(i - ic), 2) == 1) c%h(i,:,nz) = 60.0 * fx%GV%m_to_H
+  enddo
+  c%visc%bbl_thick_u(:,:) = 150.0 * fx%US%m_to_Z
+  us_u = 2.0e-3 / (sqrt(cdrag) * 150.0)
+  call set_BBL_TKE(c%u, c%v, c%h, c%tv, c%fluxes, c%visc, fx%G, fx%GV, fx%US, c%CS, OBC)
+  call check_real(error, c%visc%BBL_meanKE_loss(ic,jc) * loss_conv, &
+                  sqrt(cdrag) * 2.0 * (us_u * 0.34**2 + us_v * vbar**2), rel=.true., thr=1.0e-10, &
+                  more="BBL energy loss with the face thickness averaged from cells of different thicknesses")
+  call check_real(error, c%visc%ustar_BBL(ic,jc) * ustar_conv, ex_ustar, rel=.true., thr=1.0e-10, &
+                  more="BBL friction velocity does not depend on the thicknesses [m s-1]")
   deallocate(c%visc%kv_bbl_u, c%visc%bbl_thick_u, c%visc%kv_bbl_v, c%visc%bbl_thick_v)
   call finish(fx, c)
 end subroutine test_bbl_tke
 
 !> The diagnostics of the driver are requested by the driver of this test, so that the code that
 !! stores and posts them runs.  The diffusivity is checked against the double diffusion, bottom drag and user
-!! contributions that the diagnostics report on.
+!! contributions that the diagnostics report on.  The driver is run once without bottom drag mixing and with
+!! averaging off, so that nothing is posted, and then with bottom drag mixing and averaging on.  The diagnostic
+!! manager is then closed, which writes the posted values to unit_test_diags.nc, and these are read back: the layer
+!! diffusivity is the one returned, the background diffusivity and viscosity are KD at the interior interfaces, the
+!! double diffusivities are those of the documented formulas, the user diffusivity is USER_KD_ADD at the interior
+!! interfaces, and the bottom boundary layer diffusivity is the difference between the interface diffusivities of the
+!! two runs.
 subroutine test_diagnostics(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
   type(sd_case), target :: c ! The state and structures of the test
+  integer, parameter :: post_secs = 172800 ! The time of the post, the end of the first output interval [s]
   real :: dT(4), dS(4) ! The decrease of temperature [degC] and salinity [ppt] downward in each column
   real :: E_eff, KT, KS ! The energy for mixing [m3 s-3] and the double diffusivities [m2 s-1]
+  real :: hz ! The conversion from [H Z T-1] to [m2 s-1]
   real, allocatable :: kdl(:), kes(:) ! Expected diffusivities [m2 s-1]
-  integer :: nz
+  real, allocatable :: kd_nodrag(:,:,:) ! The interface diffusivity without bottom drag mixing [H Z T-1 ~> m2 s-1]
+  real, allocatable :: ex_int(:,:,:)  ! An expected diagnostic at the interfaces of the computational domain [m2 s-1]
+  real, allocatable :: ex_KT(:,:,:), ex_KS(:,:,:) ! The expected double diffusivities [m2 s-1]
+  type(time_type) :: t_post ! The time at the end of the averaging interval
+  integer :: nz, is, ie, js, je, i, n, ncid, ierr
 
   call begin(fx, c, "sd_diagnostics", [character(len=60) :: 'DOUBLE_DIFFUSION = True', 'BBL_MIXING_MAX_DECAY = 0.0', &
                                        'USER_CHANGE_DIFFUSIVITY = True', 'USER_KD_ADD = 1.0e-4', &
                                        'USER_KD_ADD_LAT_RANGE = -1.0e9, -1.0e8, 1.0e8, 1.0e9', &
                                        'USER_KD_ADD_RHO_RANGE = 900.0, 950.0, 1050.0, 1100.0'])
-  nz = fx%GV%ke
+  nz = fx%GV%ke ; hz = fx%GV%HZ_T_to_m2_s
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
   allocate(kdl(nz), kes(nz+1))
   call check(error, c%CS%id_Kd_BBL > 0, .true., more="the bottom boundary layer diffusivity is requested")
   call check(error, c%CS%id_Kd_bkgnd > 0, .true., more="the background diffusivity is requested")
@@ -1783,26 +1929,547 @@ subroutine test_diagnostics(error)
   call check(error, c%CS%id_KS_extra > 0, .true., more="the extra salinity diffusivity is requested")
   call check(error, c%CS%id_Kd_user > 0, .true., more="the user diffusivity is requested")
   call check(error, c%CS%id_N2 > 0, .false., more="N2 is only registered with tidal mixing")
+  call check(error, all(fx%G%mask2dT(is:ie,js:je) > 0.0), .true., more="every point of the grid is ocean")
   dT = [1.0, 1.0, -0.5, -1.2] ; dS = [0.2, 0.1, -0.5, -0.5]
   call set_ts_columns(fx, c, dT, dS)
+  ! The run without bottom drag mixing, which posts nothing as averaging is off
+  call set_bbl_forcing(fx, c, 0.5, 0.0)
+  call run_driver(fx, c)
+  allocate(kd_nodrag, mold=c%Kd_int) ; kd_nodrag(:,:,:) = c%Kd_int(:,:,:)
+  ! The run with bottom drag mixing, whose diagnostics are posted
   E_eff = 1.0e-7
   call set_bbl_forcing(fx, c, 0.5, E_eff / effic)
+  t_post = set_time(post_secs)
+  call enable_averaging(dt_s, t_post, fx%diag)
   call run_driver(fx, c)
+  call disable_averaging(fx%diag)
   ! The first column has salt fingers, which add to the extra diffusivity of salinity, and the layers share the
   ! diffusivity of temperature.  The mixing from bottom drag and the user addition (1e-4, as the density is in the
   ! range) are added to this.
   call dd_expected(dT(1), dS(1), 1.9, 1.0e-4, 1.5e-6, KT, KS)
   kdl(:) = KD_ref + 1.0e-4
   kdl(1) = kdl(1) + 0.5 * KT ; kdl(nz) = kdl(nz) + 0.5 * KT ; kdl(2:nz-1) = kdl(2:nz-1) + KT
-  call check_real(error, c%Kd_lay(fx%G%isc,fx%G%jsc,2) * fx%GV%HZ_T_to_m2_s, kdl(2), rel=.true., thr=1.0e-4, &
+  call check_real(error, c%Kd_lay(is,js,2) * hz, kdl(2), rel=.true., thr=1.0e-4, &
                   more="layer 2 has the background, double diffusion and user diffusivities")
-  call check(error, c%Kd_lay(fx%G%isc,fx%G%jsc,nz-1) * fx%GV%HZ_T_to_m2_s > kdl(nz-1), .true., &
+  call check(error, c%Kd_lay(is,js,nz-1) * hz > kdl(nz-1), .true., &
              more="bottom drag mixing raises the diffusivity above that of the double diffusion")
   kes(:) = 0.0 ; kes(2:nz) = KS - KT
-  call check_real_array(error, c%KdS(fx%G%isc,fx%G%jsc,:) * fx%GV%HZ_T_to_m2_s, kes, thr=1.0e-5*(KS-KT), &
+  call check_real_array(error, c%KdS(is,js,:) * hz, kes, thr=1.0e-5*(KS-KT), &
                         more="extra salinity diffusivity with all of the diagnostics requested")
-  call check(error, c%Kd_int(fx%G%isc,fx%G%jsc,nz+1) == 0.0, .true., more="the bottom interface has no diffusivity")
+  call check(error, c%Kd_int(is,js,nz+1) == 0.0, .true., more="the bottom interface has no diffusivity")
+  call check(error, maxval(c%Kd_int(is:ie,js:je,:) - kd_nodrag(is:ie,js:je,:)) * hz > 1.0e-6, .true., &
+             more="the bottom drag mixing changes the interface diffusivity")
+
+  ! Close the diagnostics, which writes the posted values, and read them back.
+  call diag_mediator_end(t_post, fx%diag, end_diag_manager=.true.)
+  ierr = nf90_open("unit_test_diags.nc", nf90_nowrite, ncid)
+  call check(error, ierr == nf90_noerr, .true., more="the diagnostic file can be opened")
+  if (ierr == nf90_noerr) then
+    call check_file_field(error, ncid, "Kd_layer", c%Kd_lay(is:ie,js:je,:) * hz)
+    allocate(ex_int(is:ie,js:je,nz+1), source=0.0)
+    ex_int(:,:,2:nz) = KD_ref
+    call check_file_field(error, ncid, "Kd_bkgnd", ex_int)
+    call check_file_field(error, ncid, "Kv_bkgnd", ex_int)
+    ex_int(:,:,:) = (c%visc%Kv_slow(is:ie,js:je,:) - fx%GV%m2_s_to_HZ_T * KV_ref) * hz
+    call check_file_field(error, ncid, "Kv_bkgnd", ex_int, " (the slow viscosity less KV)")
+    ex_int(:,:,:) = 0.0 ; ex_int(:,:,2:nz) = 1.0e-4
+    call check_file_field(error, ncid, "Kd_user", ex_int)
+    ex_int(:,:,:) = (c%Kd_int(is:ie,js:je,:) - kd_nodrag(is:ie,js:je,:)) * hz
+    call check(error, maxval(ex_int) > 1.0e-6, .true., more="the expected bottom boundary layer diffusivity is not 0")
+    call check_file_field(error, ncid, "Kd_BBL", ex_int)
+    allocate(ex_KT(is:ie,js:je,nz+1), ex_KS(is:ie,js:je,nz+1), source=0.0)
+    do n=1,4
+      i = is + n - 1
+      call dd_expected(dT(n), dS(n), 1.9, 1.0e-4, 1.5e-6, KT, KS)
+      ex_KT(i,:,2:nz) = KT ; ex_KS(i,:,2:nz) = KS
+    enddo
+    ! The temperature and salinity used are filled in vertically, which changes the ends of linear profiles by a
+    ! relative 1e-7.
+    call check_file_field(error, ncid, "KT_extra", ex_KT, rtol=1.0e-5)
+    call check_file_field(error, ncid, "KS_extra", ex_KS, rtol=1.0e-5)
+    ierr = nf90_close(ncid)
+  endif
+  call remove_file("unit_test_diags.nc")
   call finish(fx, c)
 end subroutine test_diagnostics
+
+!> Check that a diagnostic of the computational domain in the output file, which is written in single precision,
+!! has the expected values to within a tolerance relative to the largest expected value
+subroutine check_file_field(error, ncid, name, want, note, rtol)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  integer,                    intent(in) :: ncid      !< The netCDF file
+  character(len=*),           intent(in) :: name      !< The name of the diagnostic
+  real,                       intent(in) :: want(:,:,:) !< The expected values, in MKS units [a]
+  character(len=*), optional, intent(in) :: note      !< A note for the failure messages
+  real,             optional, intent(in) :: rtol      !< The relative tolerance, 1e-6 by default [nondim]
+  real, allocatable :: vals(:), flat(:) ! The values in the file and the expected values as flat arrays [a]
+  real :: tol ! The relative tolerance [nondim]
+  integer :: vid, nd, d, n, ierr ! A variable id, its number of dimensions, a dimension, a size and a netCDF error
+  integer :: dimids(8), lens(8) ! The dimensions of the variable and their lengths
+  character(len=:), allocatable :: label ! The description of the field for the failure messages
+
+  tol = 1.0e-6 ; if (present(rtol)) tol = rtol
+  label = "the posted "//trim(name) ; if (present(note)) label = label//note
+  ierr = nf90_inq_varid(ncid, name, vid)
+  if (ierr /= nf90_noerr) then
+    call fail(error, trim(name)//" is not in the diagnostic file")
+    return
+  endif
+  ierr = nf90_inquire_variable(ncid, vid, ndims=nd, dimids=dimids)
+  n = 1
+  do d=1,nd
+    ierr = nf90_inquire_dimension(ncid, dimids(d), len=lens(d))
+    n = n * lens(d)
+  enddo
+  flat = pack(want, .true.)
+  call check(error, n, size(flat), more="the number of values of "//label)
+  if (n /= size(flat)) return
+  allocate(vals(n), source=0.0)
+  ierr = nf90_get_var(ncid, vid, vals, start=[(1, d=1,nd)], count=lens(1:nd))
+  call check(error, ierr == nf90_noerr, .true., more=label//" can be read")
+  call check_real_array(error, vals, flat, thr=tol*maxval(abs(flat)), more=label)
+end subroutine check_file_field
+
+!> With the default BBL_MIXING_MAX_DECAY of 200 m and a friction velocity of 0.5 m s-1, for which ustar / f is 5 km,
+!! the decay of the bottom drag energy is set by the maximum decay scale: the energy decays as exp(-z / 400 m) in the
+!! drag scheme, whose decay rate is half of the inverse of the maximum scale, and as exp(-z / 200 m) in the law of the
+!! wall.
+subroutine test_bbl_max_decay(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sd_case), target :: c ! The state and structures of the test
+  real, allocatable :: ttk(:), cap(:), kdl(:), kdi(:) ! Expected conversions [s2 m-1], limits [m3 s-3] and Kd [m2 s-1]
+  real, allocatable :: kdl_f(:) ! The layer diffusivities if the decay were set by the rotation [m2 s-1]
+  real :: E_eff, ustar, kw ! The energy for mixing [m3 s-3], the friction velocity [m s-1] and a diffusivity [m2 s-1]
+  integer :: nz, n
+
+  ustar = 0.5
+  call begin(fx, c, "sd_bbl_max_decay", [character(len=60) :: 'BOTTOMDRAGLAW = True'])
+  nz = fx%GV%ke
+  allocate(ttk(nz), cap(nz), kdl(nz), kdi(nz+1), kdl_f(nz))
+  call check_real(error, c%CS%IMax_decay * fx%GV%m_to_H, 1.0 / 200.0, more="the default maximum decay scale is 200 m")
+  call check(error, f_cor_mks / ustar < 0.1 * (0.5 / 200.0), .true., &
+             more="the decay of the test is set by the maximum decay scale")
+  call set_stratified(fx, c, N2_ref)
+  call layered_limits(nz, N2_ref, dt_s, ttk, cap)
+  do n=1,2
+    ! An energy that is all used in the layer above the bottom layer, and one that fills it and spills into the next
+    if (n == 1) then ; E_eff = 1.0e-7 ; else ; E_eff = 3.0 * cap(nz-1) ; endif
+    call set_bbl_forcing(fx, c, ustar, E_eff / effic)
+    call run_driver(fx, c)
+    call bbl_reference(nz, dz_m, f_cor_mks, ustar, E_eff, ttk, cap, KD_ref, kdl, imax_decay=1.0/200.0)
+    call bbl_interfaces(nz, KD_ref, kdl, kdi)
+    call check_columns(error, fx, c%Kd_lay, fx%GV%HZ_T_to_m2_s, kdl, "layer diffusivity with the maximum decay "// &
+                       "scale, case "//to_str(n), 1.0e-9)
+    call check_columns(error, fx, c%Kd_int, fx%GV%HZ_T_to_m2_s, kdi, "interface diffusivity with the maximum decay "// &
+                       "scale, case "//to_str(n), 1.0e-9)
+    ! The decay set by the rotation alone would give a clearly different diffusivity.
+    call bbl_reference(nz, dz_m, f_cor_mks, ustar, E_eff, ttk, cap, KD_ref, kdl_f)
+    call check(error, maxval(abs(kdl_f(:) - kdl(:))) > 0.1 * maxval(kdl(:) - KD_ref), .true., &
+               more="the maximum decay scale changes the expected diffusivity, case "//to_str(n))
+    if (n == 2) call check(error, kdl(nz-2) > 2.0 * KD_ref, .true., more="the second case mixes two layers")
+  enddo
+  call finish(fx, c)
+
+  ! The law of the wall with an energy that is all used at the bottom interface, after the decay over the bottom layer
+  call begin(fx, c, "sd_lotw_max_decay", [character(len=60) :: 'USE_LOTW_BBL_DIFFUSIVITY = True', 'KD_MAX = 0.1'])
+  call set_stratified(fx, c, N2_ref)
+  E_eff = 1.0e-6
+  call set_bbl_forcing(fx, c, ustar, E_eff / effic)
+  call run_driver(fx, c)
+  kw = E_eff * exp(-dz_m / 200.0) / (dz_m * max(N2_ref, omega_s**2))
+  call check(error, lotw_kd(nz, nz, ustar, f_cor_mks, 0.41) > 10.0 * kw, .true., &
+             more="the energy limits the law of the wall diffusivity")
+  kdi(:) = KD_ref ; kdi(nz) = KD_ref + kw ; kdi(nz+1) = 0.0
+  kdl(:) = KD_ref ; kdl(nz-1:nz) = KD_ref + 0.5 * kw
+  ! The diffusivity is inversely proportional to the stratification at the bottom interface, which the filling of
+  ! the temperature changes by a relative 1e-7 at the ends of the column, so the tolerance is 1e-6.
+  call check_columns(error, fx, c%Kd_int, fx%GV%HZ_T_to_m2_s, kdi, &
+                     "interface diffusivity of the law of the wall with the maximum decay scale", 1.0e-6)
+  call check_columns(error, fx, c%Kd_lay, fx%GV%HZ_T_to_m2_s, kdl, &
+                     "layer diffusivity of the law of the wall with the maximum decay scale", 1.0e-6)
+  call finish(fx, c)
+end subroutine test_bbl_max_decay
+
+!> The tidal friction velocity, fluxes%ustar_tidal, adds to the friction velocity of the bottom boundary layer in the
+!! drag scheme, which sets the decay of the energy and the thickness of the boundary layer, so that friction velocities
+!! of 0.3 m s-1 from the mean flow and 0.2 m s-1 from the tides give the diffusivity of 0.5 m s-1 from the mean flow.
+subroutine test_bbl_ustar_tidal(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sd_case), target :: c ! The state and structures of the test
+  real, allocatable :: ttk(:), cap(:), kdl(:), kdi(:) ! Expected conversions [s2 m-1], limits [m3 s-3] and Kd [m2 s-1]
+  real, allocatable :: kdl_mean(:) ! The layer diffusivities with the mean flow friction velocity alone [m2 s-1]
+  real :: E_eff ! The energy for mixing [m3 s-3]
+  integer :: nz
+
+  call begin(fx, c, "sd_bbl_ustar_tidal", [character(len=60) :: 'BBL_MIXING_MAX_DECAY = 0.0'])
+  nz = fx%GV%ke
+  allocate(ttk(nz), cap(nz), kdl(nz), kdi(nz+1), kdl_mean(nz))
+  call set_stratified(fx, c, N2_ref)
+  call layered_limits(nz, N2_ref, dt_s, ttk, cap)
+  E_eff = 1.5 * cap(nz-1)
+  call set_bbl_forcing(fx, c, 0.3, E_eff / effic)
+  allocate(c%fluxes%ustar_tidal(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed))
+  c%fluxes%ustar_tidal(:,:) = 0.2 * fx%US%m_to_Z * fx%US%T_to_s
+  call run_driver(fx, c)
+  call bbl_reference(nz, dz_m, f_cor_mks, 0.5, E_eff, ttk, cap, KD_ref, kdl)
+  call bbl_interfaces(nz, KD_ref, kdl, kdi)
+  call check_columns(error, fx, c%Kd_lay, fx%GV%HZ_T_to_m2_s, kdl, "layer diffusivity with a tidal friction velocity", &
+                     1.0e-9)
+  call check_columns(error, fx, c%Kd_int, fx%GV%HZ_T_to_m2_s, kdi, &
+                     "interface diffusivity with a tidal friction velocity", 1.0e-9)
+  call bbl_reference(nz, dz_m, f_cor_mks, 0.3, E_eff, ttk, cap, KD_ref, kdl_mean)
+  call check(error, maxval(abs(kdl_mean - kdl)) > 1.0e-3 * maxval(kdl), .true., &
+             more="the tidal friction velocity changes the expected diffusivity")
+  deallocate(c%fluxes%ustar_tidal)
+  call finish(fx, c)
+end subroutine test_bbl_ustar_tidal
+
+!> The tidal friction velocity and the tidal dissipation at the bottom in the law of the wall mixing, with an energy
+!! that is all used at the bottom interface: kw dz N2 = E exp(-f dz / ustar), where ustar is the sum of the friction
+!! velocities of the mean flow, 0.006 m s-1, and of the tides, 0.004 m s-1, and the energy is the sum of half from the
+!! mean flow and half from the tidal dissipation, which is in W m-2.
+subroutine test_lotw_tidal(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sd_case), target :: c ! The state and structures of the test
+  real, allocatable :: kdl(:), kdi(:) ! Expected diffusivities [m2 s-1]
+  real :: E_eff, kw, rho0 ! The energy for mixing [m3 s-3], a diffusivity [m2 s-1] and the density [kg m-3]
+  integer :: nz
+
+  ! In add_LOTW_BBL_diffusivity, the square of the friction velocity in the numerator of the law of the wall
+  ! diffusivity is taken before the tidal friction velocity is added, while the denominator includes it.  It is not
+  ! clear whether that is intended, so the unconstrained law of the wall diffusivity with tides is not checked here;
+  ! with the energy limiting the diffusivity, as here, only the decay of the energy depends on the friction velocity.
+  call begin(fx, c, "sd_lotw_tidal", [character(len=60) :: 'USE_LOTW_BBL_DIFFUSIVITY = True', 'KD_MAX = 0.1', &
+                                      'BBL_MIXING_MAX_DECAY = 0.0'])
+  nz = fx%GV%ke
+  allocate(kdl(nz), kdi(nz+1))
+  call set_stratified(fx, c, N2_ref)
+  E_eff = 1.0e-6
+  rho0 = fx%GV%Rho0 * fx%US%R_to_kg_m3
+  call set_bbl_forcing(fx, c, 0.006, 0.5 * E_eff / effic)
+  allocate(c%fluxes%ustar_tidal(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed))
+  c%fluxes%ustar_tidal(:,:) = 0.004 * fx%US%m_to_Z * fx%US%T_to_s
+  allocate(c%fluxes%BBL_tidal_dis(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed))
+  c%fluxes%BBL_tidal_dis(:,:) = (0.5 * (E_eff / effic) * rho0) * (fx%US%W_m2_to_RZ3_T3 * fx%US%Z_to_L**2)
+  call run_driver(fx, c)
+  kw = E_eff * exp(-(f_cor_mks / 0.01) * dz_m) / (dz_m * max(N2_ref, omega_s**2))
+  call check(error, lotw_kd(nz, nz, 0.006, f_cor_mks, 0.41) > 10.0 * kw, .true., &
+             more="the energy limits the law of the wall diffusivity")
+  call check(error, abs(kw - E_eff * exp(-(f_cor_mks / 0.006) * dz_m) / (dz_m * N2_ref)) > 0.1 * kw, .true., &
+             more="the tidal friction velocity changes the expected diffusivity")
+  kdi(:) = KD_ref ; kdi(nz) = KD_ref + kw ; kdi(nz+1) = 0.0
+  kdl(:) = KD_ref ; kdl(nz-1:nz) = KD_ref + 0.5 * kw
+  ! The filling of the temperature changes the near-bottom stratification by a relative 1e-7.
+  call check_columns(error, fx, c%Kd_int, fx%GV%HZ_T_to_m2_s, kdi, &
+                     "interface diffusivity of the law of the wall with tides", 1.0e-6)
+  call check_columns(error, fx, c%Kd_lay, fx%GV%HZ_T_to_m2_s, kdl, &
+                     "layer diffusivity of the law of the wall with tides", 1.0e-6)
+  deallocate(c%fluxes%ustar_tidal, c%fluxes%BBL_tidal_dis)
+  call finish(fx, c)
+end subroutine test_lotw_tidal
+
+!> The law of the wall mixing in a column with no stratification.  With LOTW_BBL_USE_OMEGA (the default), the rotation
+!! rate squared is used in place of N2, so a small energy is all used at the bottom interface, kw dz Omega2 =
+!! E exp(-f dz / ustar).  Without it, the energy of a diffusivity is zero, so every interface where energy remains has
+!! the diffusivity KD_MAX, and the energy is never used.  The column is very slightly unstable, with a temperature
+!! that increases downward, so that N2 is exactly 0 at every interface, as the density differences are limited to be
+!! non-negative; in a uniform column the vertical filling of the temperature leaves a stratification of the order of
+!! round-off at some interfaces, which is enough for the law of the wall diffusivity to be used there.
+subroutine test_lotw_unstratified(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sd_case), target :: c ! The state and structures of the test
+  real, allocatable :: kdl(:), kdi(:) ! Expected diffusivities [m2 s-1]
+  real :: E_eff, ustar, kw ! The energy for mixing [m3 s-3], the friction velocity [m s-1] and a diffusivity [m2 s-1]
+  integer :: nz, n
+
+  ustar = 0.01 ; E_eff = 1.0e-9
+  do n=1,2
+    if (n == 1) then
+      call begin(fx, c, "sd_lotw_unstrat1", [character(len=60) :: 'USE_LOTW_BBL_DIFFUSIVITY = True', &
+                                             'KD_MAX = 0.1', 'BBL_MIXING_MAX_DECAY = 0.0'])
+    else
+      call begin(fx, c, "sd_lotw_unstrat2", [character(len=60) :: 'USE_LOTW_BBL_DIFFUSIVITY = True', &
+                                             'KD_MAX = 0.1', 'BBL_MIXING_MAX_DECAY = 0.0', &
+                                             'LOTW_BBL_USE_OMEGA = False'])
+    endif
+    nz = fx%GV%ke
+    if (n == 1) allocate(kdl(nz), kdi(nz+1))
+    call set_stratified(fx, c, -1.0e-8)
+    call set_bbl_forcing(fx, c, ustar, E_eff / effic)
+    call run_driver(fx, c)
+    kdi(:) = KD_ref ; kdi(nz+1) = 0.0 ; kdl(:) = KD_ref
+    if (n == 1) then
+      kw = E_eff * exp(-(f_cor_mks / ustar) * dz_m) / (dz_m * omega_s**2)
+      call check(error, lotw_kd(nz, nz, ustar, f_cor_mks, 0.41) > 10.0 * kw, .true., &
+                 more="the energy limits the law of the wall diffusivity with Omega")
+      kdi(nz) = KD_ref + kw ; kdl(nz-1:nz) = KD_ref + 0.5 * kw
+    else
+      kdi(2:nz) = KD_ref + 0.1
+      kdl(2:nz-1) = KD_ref + 0.1 ; kdl(nz) = KD_ref + 0.05
+    endif
+    call check_columns(error, fx, c%Kd_int, fx%GV%HZ_T_to_m2_s, kdi, &
+                       "interface diffusivity of the law of the wall without stratification, case "//to_str(n), 1.0e-9)
+    call check_columns(error, fx, c%Kd_lay, fx%GV%HZ_T_to_m2_s, kdl, &
+                       "layer diffusivity of the law of the wall without stratification, case "//to_str(n), 1.0e-9)
+    call finish(fx, c)
+  enddo
+end subroutine test_lotw_unstratified
+
+!> Set layers of the given thicknesses, uniformly in the horizontal, with a temperature that gives a uniform squared
+!! buoyancy frequency at the interfaces, which are a distance 0.5 (h(k-1) + h(k)) apart, and a uniform salinity.
+subroutine set_uneven(fx, c, hs, N2)
+  type(test_fixture_type), intent(in)    :: fx    !< The model setup
+  type(sd_case),           intent(inout) :: c     !< The state and structures of the test
+  real,                    intent(in)    :: hs(:) !< The thickness of each layer [m]
+  real,                    intent(in)    :: N2    !< The squared buoyancy frequency [s-2]
+  real :: g, rho0   ! The gravitational acceleration [m s-2] and Boussinesq reference density [kg m-3]
+  real :: dbuoy_dT  ! The change in buoyancy with temperature, 0.2 g / rho0 [m s-2 degC-1]
+  real :: temp      ! The temperature of a layer [degC]
+  integer :: k
+
+  g = fx%GV%g_Earth_Z_T2 * (fx%US%Z_to_m * fx%US%s_to_T**2)
+  rho0 = fx%GV%Rho0 * fx%US%R_to_kg_m3
+  dbuoy_dT = 0.2 * g / rho0
+  temp = 20.0
+  do k=1,fx%GV%ke
+    if (k > 1) temp = temp - (N2 / dbuoy_dT) * (0.5 * (hs(k-1) + hs(k)))
+    c%h(:,:,k) = hs(k) * fx%GV%m_to_H
+    c%T(:,:,k) = temp * fx%US%degC_to_C
+    c%S(:,:,k) = 35.0 * fx%US%ppt_to_S
+  enddo
+end subroutine set_uneven
+
+!> Bottom drag mixing with the simple estimate of the diffusivity from the energy, in layers of different thicknesses
+!! with a uniform stratification at the interfaces.  The energy decays across half of the bottom layer and between the
+!! centers of the layers, so by exp(-I2decay h(nz)) and then by exp(-I2decay (h(k) + h(k+1))), and the conversion of the
+!! energy to diffusivity in a layer, 1 / (h (N2_lay + Omega2)), and the energy that it can use, h (N2_lay + Omega2)
+!! KD_MAX, are those of its own thickness.  The layer above the bottom layer has the near-bottom N2, which is that of
+!! the interfaces, and the layers above it have 0.25 N2 (h(k-1) + 2 h(k) + h(k+1)) / h(k), from the average of the
+!! density differences of their interfaces divided by their thickness.
+subroutine test_bbl_uneven(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sd_case), target :: c ! The state and structures of the test
+  real, parameter :: hs(5) = [50.0, 150.0, 80.0, 120.0, 60.0] ! The thicknesses of the layers [m]
+  real, parameter :: kmax = 1.0e-2 ! KD_MAX [m2 s-1]
+  real :: ttk(5), cap(5), kdl(5), kdi(6) ! Expected conversions [s2 m-1], limits [m3 s-3] and diffusivities [m2 s-1]
+  real :: n2_lay(5) ! The squared buoyancy frequency of the layers [s-2]
+  real :: E_eff, ustar ! The energy for mixing [m3 s-3] and the friction velocity [m s-1]
+  integer :: nz, n, k
+
+  call begin(fx, c, "sd_bbl_uneven", [character(len=60) :: 'BBL_MIXING_MAX_DECAY = 0.0', 'SIMPLE_TKE_TO_KD = True', &
+                                      'KD_MAX = 1.0e-2'])
+  nz = fx%GV%ke
+  call check(error, nz, 5, more="the tests have five layers")
+  if (nz /= 5) then ; call finish(fx, c) ; return ; endif
+  call set_uneven(fx, c, hs, N2_ref)
+  n2_lay(:) = N2_ref
+  do k=2,nz-2 ; n2_lay(k) = 0.25 * N2_ref * ((hs(k-1) + 2.0 * hs(k)) + hs(k+1)) / hs(k) ; enddo
+  do k=1,nz
+    ttk(k) = 1.0 / (hs(k) * (n2_lay(k) + omega_s**2))
+    cap(k) = hs(k) * (n2_lay(k) + omega_s**2) * kmax
+  enddo
+  ustar = 0.5
+  do n=1,2
+    ! An energy that is all used in the layer above the bottom layer, and one that fills it and spills into the next
+    if (n == 1) then ; E_eff = 0.4 * cap(nz-1) ; else ; E_eff = 2.5 * cap(nz-1) ; endif
+    call set_bbl_forcing(fx, c, ustar, E_eff / effic)
+    call run_driver(fx, c)
+    call bbl_reference_h(nz, hs, f_cor_mks / ustar, E_eff, ttk, cap, KD_ref, kdl)
+    call bbl_interfaces(nz, KD_ref, kdl, kdi)
+    call check_columns(error, fx, c%Kd_lay, fx%GV%HZ_T_to_m2_s, kdl, "layer diffusivity in uneven layers, case "// &
+                       to_str(n), 1.0e-6)
+    call check_columns(error, fx, c%Kd_int, fx%GV%HZ_T_to_m2_s, kdi, "interface diffusivity in uneven layers, case "// &
+                       to_str(n), 1.0e-6)
+    if (n == 2) then
+      call check_real(error, kdl(nz-1), kmax, rel=.true., thr=1.0e-12, more="the second case fills the layer")
+      call check(error, kdl(nz-2) > 2.0 * KD_ref, .true., more="the second case mixes the next layer up")
+    endif
+  enddo
+  call finish(fx, c)
+end subroutine test_bbl_uneven
+
+!> The diffusivities that are given to the buoyancy flux diagnostics: the background diffusivity is KD at the interior
+!! interfaces, and the bottom boundary layer diffusivity is the increment of the interface diffusivity from the bottom
+!! drag mixing, so that the two add up to the interface diffusivity at the interior interfaces, with the drag scheme
+!! and with the law of the wall, where it is the law of the wall diffusivity.
+subroutine test_vbf_bbl_bkgnd(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sd_case), target :: c ! The state and structures of the test
+  real, allocatable :: ttk(:), cap(:), kdl(:), kdi(:) ! Expected conversions [s2 m-1], limits [m3 s-3] and Kd [m2 s-1]
+  real, allocatable :: kbg(:), kbbl(:) ! The expected background and bottom boundary layer diffusivities [m2 s-1]
+  real :: E_eff, ustar, hz ! The energy for mixing [m3 s-3], the friction velocity [m s-1] and [m2 s-1 H-1 Z-1 T]
+  integer :: nz, i, j, k
+
+  call begin(fx, c, "sd_vbf_drag", [character(len=60) :: 'BBL_MIXING_MAX_DECAY = 0.0'])
+  nz = fx%GV%ke ; hz = fx%GV%HZ_T_to_m2_s
+  allocate(ttk(nz), cap(nz), kdl(nz), kdi(nz+1), kbg(nz+1), kbbl(nz+1))
+  allocate(c%VBF%Kd_BBL(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz+1), source=-1.0)
+  allocate(c%VBF%Kd_bkgnd(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz+1), source=-1.0)
+  call set_stratified(fx, c, N2_ref)
+  call layered_limits(nz, N2_ref, dt_s, ttk, cap)
+  ustar = 0.5 ; E_eff = cap(nz-1) + cap(nz-2) * 1.2
+  call set_bbl_forcing(fx, c, ustar, E_eff / effic)
+  call run_driver(fx, c)
+  call bbl_reference(nz, dz_m, f_cor_mks, ustar, E_eff, ttk, cap, KD_ref, kdl)
+  call bbl_interfaces(nz, KD_ref, kdl, kdi)
+  kbg(:) = KD_ref ; kbg(1) = 0.0 ; kbg(nz+1) = 0.0
+  kbbl(:) = 0.0 ; kbbl(2:nz) = kdi(2:nz) - KD_ref
+  call check(error, maxval(kbbl) > 2.0 * KD_ref, .true., more="the drag case has bottom boundary layer mixing")
+  call check_columns(error, fx, c%VBF%Kd_bkgnd, hz, kbg, "background diffusivity for the diagnostics", 1.0e-12)
+  call check_columns(error, fx, c%VBF%Kd_BBL, hz, kbbl, "bottom drag diffusivity for the diagnostics", 1.0e-9)
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec ; do K=2,nz
+    call check_real(error, (c%VBF%Kd_bkgnd(i,j,K) + c%VBF%Kd_BBL(i,j,K)) * hz, c%Kd_int(i,j,K) * hz, &
+                    rel=.true., thr=1.0e-12, more="the background and bottom drag diffusivities add up to the "// &
+                    "interface diffusivity at interface "//to_str(K))
+  enddo ; enddo ; enddo
+  deallocate(c%VBF%Kd_BBL, c%VBF%Kd_bkgnd)
+  call finish(fx, c)
+
+  ! The law of the wall, with so much energy that every interior interface has the unconstrained diffusivity
+  call begin(fx, c, "sd_vbf_lotw", [character(len=60) :: 'USE_LOTW_BBL_DIFFUSIVITY = True', 'KD_MAX = 0.1', &
+                                    'BBL_MIXING_MAX_DECAY = 0.0'])
+  allocate(c%VBF%Kd_BBL(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz+1), source=-1.0)
+  call set_stratified(fx, c, N2_ref)
+  ustar = 0.01
+  call set_bbl_forcing(fx, c, ustar, 1.0 / effic)
+  call run_driver(fx, c)
+  kbbl(:) = 0.0
+  do K=2,nz ; kbbl(K) = lotw_kd(nz, K, ustar, f_cor_mks, 0.41) ; enddo
+  call check_columns(error, fx, c%VBF%Kd_BBL, hz, kbbl, "law of the wall diffusivity for the diagnostics", 2.0e-6)
+  deallocate(c%VBF%Kd_BBL)
+  call finish(fx, c)
+end subroutine test_vbf_bbl_bkgnd
+
+!> Double diffusion via CVMix sets the extra diffusivities of temperature and salinity to those of the CVMix module,
+!! for the columns of test_double_diffusion, and does not change the diffusivities of the layers and interfaces.
+subroutine test_cvmix_ddiff(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sd_case), target :: c ! The state and structures of the test
+  real, allocatable :: KT2(:,:,:), KS2(:,:,:) ! The diffusivities from CVMix directly [H Z T-1 ~> m2 s-1]
+  real, allocatable :: kdl(:), kdi(:) ! The expected layer and interface diffusivities [m2 s-1]
+  integer :: nz, j
+
+  call begin(fx, c, "sd_cvmix_ddiff", [character(len=60) :: 'BOTTOMDRAGLAW = False', 'USE_CVMIX_DDIFF = True'])
+  nz = fx%GV%ke
+  call check(error, c%CS%use_CVMix_ddiff, .true., more="USE_CVMIX_DDIFF turns on double diffusion via CVMix")
+  call check(error, c%double_diffuse, .true., more="double diffusion via CVMix is reported to the caller")
+  call set_ts_columns(fx, c, [1.0, 1.0, -0.5, -1.2], [0.2, 0.1, -0.5, -0.5])
+  call run_driver(fx, c)
+  allocate(KT2, mold=c%KdT) ; allocate(KS2, mold=c%KdS)
+  KT2(:,:,:) = 0.0 ; KS2(:,:,:) = 0.0
+  do j=fx%G%jsc,fx%G%jec
+    call compute_ddiff_coeffs(c%h, c%tv, fx%G, fx%GV, fx%US, j, KT2, KS2, c%CS%CVMix_ddiff_csp)
+  enddo
+  call check(error, maxval(KS2) > 0.0, .true., more="CVMix gives a salinity double diffusivity for the columns")
+  call check(error, maxval(KT2) > 0.0, .true., more="CVMix gives a temperature double diffusivity for the columns")
+  call check_real(error, maxval(abs(c%KdT - KT2)), 0.0, thr=0.0, &
+                  more="the extra temperature diffusivity is that of CVMix")
+  call check_real(error, maxval(abs(c%KdS - KS2)), 0.0, thr=0.0, &
+                  more="the extra salinity diffusivity is that of CVMix")
+  allocate(kdl(nz), kdi(nz+1))
+  kdl(:) = KD_ref ; kdi(:) = KD_ref ; kdi(nz+1) = 0.0
+  call check_columns(error, fx, c%Kd_lay, fx%GV%HZ_T_to_m2_s, kdl, "layer diffusivity with CVMix double diffusion", &
+                     1.0e-12)
+  call check_columns(error, fx, c%Kd_int, fx%GV%HZ_T_to_m2_s, kdi, &
+                     "interface diffusivity with CVMix double diffusion", 1.0e-12)
+  call finish(fx, c)
+end subroutine test_cvmix_ddiff
+
+!> When the bottom drag diffusivity is added to the other diffusivities (BBL_MIXING_AS_MAX false), a layer can take
+!! the energy that raises its diffusivity to maxTKE TKE_to_Kd, which is KD_MAX with the simple estimate of the
+!! diffusivity from the energy, and the rest of the energy goes on to the layers above it.  So the diffusivity of the
+!! layer above the bottom layer is min(KD + E ttk decay, KD_MAX) for an energy E that is 0.9, 1.1 and 1.5 times the
+!! energy that gives KD_MAX, and the layer above it has the energy that is left, after its decay.  With 50 times that
+!! energy, every layer from 2 to nz-1 is filled.
+!!
+!! #301: add_drag_diffusivity gives a full layer the excess energy over its limit,
+!! (E + Kd_lay / TKE_to_Kd) - maxTKE, instead of the energy that it can still use, maxTKE - Kd_lay / TKE_to_Kd, and
+!! takes the excess from the energy that goes on to the layers above.  The diffusivity of a layer drops from close to
+!! KD_MAX to twice the background as the energy reaches the limit, so these checks fail until that is fixed.
+subroutine test_bbl_add_full(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sd_case), target :: c ! The state and structures of the test
+  real, parameter :: frac(3) = [0.9, 1.1, 1.5] ! The energy relative to the energy that gives KD_MAX [nondim]
+  real :: E_eff, ustar, ttk, kmax, ex, ex2 ! Energy [m3 s-3], friction velocity [m s-1], the conversion from energy to
+                                           ! diffusivity [s2 m-1], KD_MAX and expected diffusivities [m2 s-1]
+  real :: cap, decay, rest ! The energy that gives KD_MAX [m3 s-3], the decay to the layer above the bottom layer
+                           ! [nondim] and the energy that is left after that layer [m3 s-3]
+  integer :: nz, k, n
+
+  kmax = 1.0e-2
+  ttk = 1.0 / (dz_m * (N2_ref + omega_s**2))
+  cap = dz_m * (N2_ref + omega_s**2) * kmax
+  ustar = 1000.0
+  decay = exp(-(f_cor_mks / ustar) * dz_m) * exp(-(f_cor_mks / ustar) * 2.0 * dz_m)
+  call begin(fx, c, "sd_bbl_add_full", [character(len=60) :: 'BBL_MIXING_MAX_DECAY = 0.0', &
+                                        'SIMPLE_TKE_TO_KD = True', 'KD_MAX = 1.0e-2', 'BBL_MIXING_AS_MAX = False'])
+  nz = fx%GV%ke
+  call set_stratified(fx, c, N2_ref)
+  do n=1,3
+    E_eff = frac(n) * cap
+    call set_bbl_forcing(fx, c, ustar, E_eff / effic)
+    call run_driver(fx, c)
+    ex = min(KD_ref + E_eff * ttk * decay, kmax)
+    rest = max(E_eff * decay - (cap - KD_ref / ttk), 0.0)
+    ex2 = min(KD_ref + rest * exp(-(f_cor_mks / ustar) * 2.0 * dz_m) * ttk, kmax)
+    call check_real(error, c%Kd_lay(fx%G%isc,fx%G%jsc,nz-1) * fx%GV%HZ_T_to_m2_s, ex, rel=.true., thr=1.0e-5, &
+                    more="the diffusivity of the layer above the bottom layer with an energy of "// &
+                    to_real(frac(n))//" times the limit (#301)")
+    call check_real(error, c%Kd_lay(fx%G%isc,fx%G%jsc,nz-2) * fx%GV%HZ_T_to_m2_s, ex2, rel=.true., thr=1.0e-5, &
+                    more="the diffusivity of the next layer up with an energy of "// &
+                    to_real(frac(n))//" times the limit (#301)")
+  enddo
+  call set_bbl_forcing(fx, c, ustar, 50.0 * cap / effic)
+  call run_driver(fx, c)
+  do k=2,nz-1
+    call check_real(error, c%Kd_lay(fx%G%isc,fx%G%jsc,k) * fx%GV%HZ_T_to_m2_s, kmax, rel=.true., thr=1.0e-5, &
+                    more="layer "//to_str(k)//" is filled to KD_MAX by 50 times the energy (#301)")
+  enddo
+  call finish(fx, c)
+end subroutine test_bbl_add_full
+
+!> With double diffusion via CVMix, the double diffusivities of temperature and salinity that are given to the
+!! buoyancy flux diagnostics, VBF%Kd_ddiff_T and VBF%Kd_ddiff_S, are those of CVMix, which set_diffusivity returns in
+!! Kd_extra_T and Kd_extra_S.
+!!
+!! #302: set_diffusivity copies KT_extra and KS_extra into VBF%Kd_ddiff_T and VBF%Kd_ddiff_S in the
+!! CVMix branch, but only the other double diffusion scheme (DOUBLE_DIFFUSION) sets those local arrays, so the
+!! diagnostics get undefined values.  These checks fail until that is fixed.
+subroutine test_cvmix_vbf(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(sd_case), target :: c ! The state and structures of the test
+  real :: hz ! The conversion from [H Z T-1] to [m2 s-1]
+  integer :: nz, i, j
+
+  call begin(fx, c, "sd_cvmix_vbf", [character(len=60) :: 'BOTTOMDRAGLAW = False', 'USE_CVMIX_DDIFF = True'])
+  nz = fx%GV%ke ; hz = fx%GV%HZ_T_to_m2_s
+  allocate(c%VBF%Kd_ddiff_T(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz+1), source=0.0)
+  allocate(c%VBF%Kd_ddiff_S(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz+1), source=0.0)
+  call set_ts_columns(fx, c, [1.0, 1.0, -0.5, -1.2], [0.2, 0.1, -0.5, -0.5])
+  call run_driver(fx, c)
+  call check(error, maxval(c%KdS) > 0.0, .true., more="CVMix gives a salinity double diffusivity")
+  call check(error, maxval(c%KdT) > 0.0, .true., more="CVMix gives a temperature double diffusivity")
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    call check_real_array(error, c%VBF%Kd_ddiff_T(i,j,:) * hz, c%KdT(i,j,:) * hz, &
+                          thr=1.0e-12*max(maxval(abs(c%KdT(i,j,:))) * hz, 1.0e-12), &
+                          more="the temperature double diffusivity for the diagnostics is that of CVMix at i,j = "// &
+                          to_str(i)//","//to_str(j)//" (#302)")
+    call check_real_array(error, c%VBF%Kd_ddiff_S(i,j,:) * hz, c%KdS(i,j,:) * hz, &
+                          thr=1.0e-12*max(maxval(abs(c%KdS(i,j,:))) * hz, 1.0e-12), &
+                          more="the salinity double diffusivity for the diagnostics is that of CVMix at i,j = "// &
+                          to_str(i)//","//to_str(j)//" (#302)")
+  enddo ; enddo
+  deallocate(c%VBF%Kd_ddiff_T, c%VBF%Kd_ddiff_S)
+  call finish(fx, c)
+end subroutine test_cvmix_vbf
 
 end module MOM_set_diffusivity_tests
