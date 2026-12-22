@@ -21,7 +21,8 @@
 !! itself, which exists, so the initialization stops with "NetCDF: Unknown file format" unless every one of these
 !! files is given.  Until that is fixed the tests give each of them that is not set otherwise as a file with the
 !! values that the module uses when there is no file (see itl and write_issue10_files), so the results are those
-!! that the defaults would give.  The helpers it_lines and write_h2, which other suites use, are left unchanged.
+!! that the defaults would give.  The helpers it_lines and write_h2, which other suites use, are left unchanged;
+!! itl, write_issue10_files and issue10_files are public so that other suites can use the same workaround.
 module MOM_internal_tides_tests
 
 use MOM_diag_mediator, only : enable_averaging, disable_averaging
@@ -49,6 +50,8 @@ use testdrive, only : error_type, new_unittest, unittest_type, to_string
 implicit none ; private
 
 public :: collect_tests, collect_diag_tests, collect_ridge_tests, collect_kdint_tests, it_lines, write_h2
+! The workaround for issue #10 and the closed forms of the low-mode profiles, which MOM_set_diffusivity_tides_tests uses
+public :: itl, write_issue10_files, issue10_files, profile_fractions
 
 real, parameter :: pi = 4.0 * atan(1.0) !< The ratio of the circumference of a circle to its diameter [nondim]
 real, parameter :: period_s = 44712.0   !< The period of the tidal frequency band, close to that of M2 [s]
