@@ -418,20 +418,21 @@ subroutine test_init_flags(error)
   type(test_fixture_type) :: fx ! The model setup
   type(sd_case), target :: c ! The state and structures of the test
   type(set_diffusivity_CS), pointer :: first ! The control structure after the first call
-  integer :: halo, n ! The halo size returned by the second call and the second answer date
-  logical :: dd ! True if double diffusion is reported by the second call
+  integer :: halo, n ! The halo size argument of the second call, which it leaves undefined, and an answer date
+  logical :: dd ! The double diffusion argument of the second call, which it leaves undefined
 
   call begin(fx, c, "sd_init_ml_omega", [character(len=60) :: 'ML_RADIATION = True', 'ML_USE_OMEGA = True'])
   call check(error, c%CS%useKappaShear, .false., more="kappa shear is not used by default")
   call check(error, c%halo_TS, 0, more="no tracer halo is needed without vertex shear")
   call check(error, c%double_diffuse, .false., more="no double diffusion without it being requested")
   call check_real(error, c%CS%ML_omega_frac, 1.0, more="the deprecated ML_USE_OMEGA sets the fraction to 1")
-  ! A second call with an associated control structure only warns, and changes nothing.
+  ! A second call with an associated control structure only warns, and changes nothing.  Its halo_TS and
+  ! double_diffuse arguments are intent(out), and the early return leaves them undefined (#272),
+  ! so they cannot be checked: a value stored in them before the call need not survive it, and with
+  ! optimization it does not.
   first => c%CS
-  halo = -7 ; dd = .true.
   call set_diffusivity_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, c%CS, c%itCS, halo, dd, .true.)
   call check(error, associated(c%CS, first), .true., more="a second call leaves the control structure alone")
-  call check(error, halo, -7, more="a second call does not set the halo size")
   call finish(fx, c)
 
   call begin(fx, c, "sd_init_ddiff", [character(len=60) :: 'DOUBLE_DIFFUSION = True'])

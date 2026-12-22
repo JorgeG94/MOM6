@@ -187,12 +187,19 @@ subroutine test_oblique_tangential(error)
         u_old(:,1+jo,k) = s*(at + ratio_in_layer(k)*d) ; u_old(:,2+jo,k) = s*(at - d + ratio_in_layer(k)*d)
       endif
     enddo
+    ! The nudged gradient is only allocated for segments with NUDGED_GRAD, which case 2 does not have.
     do n=1,4
       do k=1,5
         cs%OBC%segment(n)%nudged_tangential_vel(:,:,k) = (7.0 + k)*s
-        cs%OBC%segment(n)%nudged_tangential_grad(:,:,k) = 2.0e-6*(1.0 + k)*fx%US%T_to_s
       enddo
+      if (allocated(cs%OBC%segment(n)%nudged_tangential_grad)) then
+        do k=1,5
+          cs%OBC%segment(n)%nudged_tangential_grad(:,:,k) = 2.0e-6*(1.0 + k)*fx%US%T_to_s
+        enddo
+      endif
     enddo
+    if (n0 == 2) call check(error, allocated(cs%OBC%segment(3)%nudged_tangential_grad), .false., &
+                            more="no nudged gradient is allocated without NUDGED_GRAD")
     call radiation_open_bdry_conds(cs%OBC, u_new, u_old, v_new, v_old, fx%G, fx%GV, fx%US, 86400.0*fx%US%s_to_T)
     do n=n_first,merge(2, 4, n0 == 1)
       do k=1,5
