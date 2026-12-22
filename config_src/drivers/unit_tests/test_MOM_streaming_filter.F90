@@ -6,15 +6,16 @@
 program test_MOM_streaming_filter
 
 use MOM_domains, only : MOM_infra_init, MOM_infra_end
-use MOM_error_handler, only : set_skip_mpi
 use MOM_streaming_filter_tests, only : collect_tests
-use MOM_testdrive_utils, only : run_unit_test_driver
+use MOM_testdrive_utils, only : run_unit_test_driver, set_failure_hook
 
 implicit none
 
 integer :: io_unit ! i/o unit for creating input.nml
 
-call set_skip_mpi(.true.) ! This unit test is not expecting MPI to be used
+! This driver does not call set_skip_mpi(.true.), because with that set a FATAL error from MOM_error is only written
+! out and the code under test carries on, so a test that triggers one would still pass.  Once MOM_infra_init has
+! started MPI and FMS, a FATAL error stops this program with a nonzero status, so that it fails.
 
 ! The FMS infrastructure, which the time manager requires, needs the file "input.nml" to exist, but an empty
 ! input.nml is sufficient.
@@ -22,6 +23,8 @@ open(newunit=io_unit, file="input.nml", status="replace", action="write")
 close(io_unit)
 
 call MOM_infra_init()
+! If a test fails, MPI and FMS are stopped before the program stops.
+call set_failure_hook(MOM_infra_end)
 
 call run_unit_test_driver(collect_tests, "test_MOM_streaming_filter")
 
