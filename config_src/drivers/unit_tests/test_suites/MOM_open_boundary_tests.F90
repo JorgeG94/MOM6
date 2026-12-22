@@ -1219,7 +1219,11 @@ end subroutine test_tracer_reservoirs
 
 !> The ramp factor of the open boundaries grows linearly from zero over the ramping timescale after it is activated,
 !! and then ramping is turned off with a factor of one.  With a timescale of 4 days, the factor is 1/4 after one day
-!! and 3/4 after three days, and it is exactly one after four days or more.
+!! and 3/4 after three days, and it is exactly one after four days or more.  The ramp factor has no value before
+!! update_OBC_ramp activates the ramp (OBC%ramp_value has no default), so it is not checked before that.  In the
+!! model it is used before then: by the first update of the boundary data in initialize_MOM, and for the whole run
+!! when a run from a restart file (activate = .false.) or a time-stepping scheme that never calls update_OBC_ramp
+!! leaves the ramp unactivated (#288).  That use of an undefined value is not tested.
 subroutine test_ramp(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -1232,7 +1236,7 @@ subroutine test_ramp(error)
   day = 86400.0
   t0 = set_time(0, 10)
   call check(error, cs%OBC%ramp, .true., more="ramping is requested")
-  call check_real(error, cs%OBC%ramp_value, 0.0, thr=0.0, more="the ramp factor starts at zero")
+  call check(error, cs%OBC%ramping_is_activated, .false., more="the ramp is not activated by the configuration")
   call update_OBC_ramp(t0, cs%OBC, fx%US)
   call check(error, cs%OBC%ramping_is_activated, .false., more="no ramping before it is activated")
   call update_OBC_ramp(t0, cs%OBC, fx%US, activate=.true.)
