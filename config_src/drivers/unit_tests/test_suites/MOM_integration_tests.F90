@@ -14,8 +14,13 @@
 !! Every run has a "rest" phase with no forcing, in which a flat-bottomed, horizontally uniform ocean
 !! must stay at rest while conserving mass, heat and salt, and a "forced" phase in which a uniform zonal
 !! wind stress and a uniform longwave heat flux are applied.  The wind stress is zonally uniform and the
-!! domain is zonally periodic with no rotation, so the momentum balance is a column with no pressure
-!! gradient, and the heat flux changes the heat content by the flux times the area times the time.
+!! domain is zonally periodic with no rotation (F_0 = 0 and BETA = 0, which are set explicitly), so the momentum
+!! balance is a column with no pressure gradient, and the heat flux changes the heat content by the flux times the
+!! area times the time.
+!!
+!! Because the state stays horizontally uniform and f = 0, the pressure gradient, Coriolis, kinetic energy gradient,
+!! horizontal viscosity and flux divergence terms are exactly zero in these runs, so they are exercised but not
+!! checked.  The restart test, which only needs bitwise reproduction, is rotating and develops horizontal structure.
 module MOM_integration_tests
 
 use MOM, only : initialize_MOM, step_MOM, MOM_end, finish_MOM_initialization, MOM_control_struct
@@ -41,7 +46,7 @@ use MOM_EOS, only : calculate_density
 use MOM_verticalGrid, only : verticalGrid_type
 use testdrive, only : error_type, new_unittest, unittest_type
 use netcdf, only : nf90_open, nf90_close, nf90_inq_varid, nf90_get_var, nf90_inquire_variable, NF90_NOWRITE, NF90_NOERR
-use netcdf, only : nf90_inquire_dimension
+use netcdf, only : nf90_inquire_dimension, nf90_get_att
 use MOM_testdrive_utils, only : check, check_real, fail, set_failure_hook, to_string
 
 implicit none ; private
@@ -55,6 +60,7 @@ public :: collect_restart_tests, integration_end
 public :: collect_rk2b_obc_tests, collect_rk2b_opts_tests, collect_waves_pgf_tests, collect_nonbous_obc_tests
 public :: collect_unsplit_obc_tests
 public :: collect_ale_opts_tests, collect_nonbous_opts_tests, collect_rotated_obc_tests, collect_resolved_tests
+public :: collect_obc_ssh_tests
 
 !> The description of a run of the model
 type :: run_spec
@@ -91,6 +97,13 @@ type :: run_spec
                                 !! direction, as the non-local momentum mixing needs
   logical :: p_atm_eos = .false. !< If true, the density in the sea level correction is from the equation of
                                 !! state, as with CALC_RHO_FOR_SEA_LEVEL
+  real :: f0 = 0.0              !< The Coriolis parameter, F_0, which is uniform as BETA is 0 [s-1]
+  real :: sfc_depth_uv = 0.0    !< The depth over which the surface velocity is averaged, HMIX_UV_SFC_PROP, or 0 if
+                                !! the surface velocity is that of the top layer [m]
+  real :: sfc_depth_ts = 0.0    !< The depth over which the surface temperature and salinity are averaged,
+                                !! HMIX_SFC_PROP, or 0 if they are those of the top layer [m]
+  real :: obc_ssh = 0.0         !< The sea level of the data of the open boundaries, or 0 if they have none, in
+                                !! which case the ocean must stay at rest with a flat sea level [m]
 end type run_spec
 
 !> The quantities that a run of the model returns for the tests to check
@@ -107,11 +120,18 @@ type :: run_result
   real :: vmax_rest = 0.0       !< Largest meridional velocity magnitude after the rest phase [m s-1]
   real :: u_forced_mean = 0.0   !< The mean zonal velocity of the top layer at the end [m s-1]
   real :: u_forced_expected = 0.0 !< The mean zonal velocity that the stress implies [m s-1]
-  real :: sfc_u_err = 0.0       !< The largest difference between sfc_state%u and the top-layer velocity [m s-1]
-  real :: sfc_v_err = 0.0       !< The largest difference between sfc_state%v and the top-layer velocity [m s-1]
+  real :: sfc_u_err = 0.0       !< The largest difference between sfc_state%u and the top-layer velocity, or its
+                                !! mean over spec%sfc_depth_uv [m s-1]
+  real :: sfc_v_err = 0.0       !< The largest difference between sfc_state%v and the top-layer velocity, or its
+                                !! mean over spec%sfc_depth_uv [m s-1]
   real :: sfc_T_err = 0.0       !< The largest difference between sfc_state%SST and the top-layer
-                                !! temperature [degC]
-  real :: sfc_S_err = 0.0       !< The largest difference between sfc_state%SSS and the top-layer salinity [ppt]
+                                !! temperature, or its mean over spec%sfc_depth_ts [degC]
+  real :: sfc_S_err = 0.0       !< The largest difference between sfc_state%SSS and the top-layer salinity, or its
+                                !! mean over spec%sfc_depth_ts [ppt]
+  real :: sfc_u_spread = 0.0    !< The largest difference between the top-layer zonal velocity and the mean zonal
+                                !! velocity over spec%sfc_depth_uv, which shows whether the mean is distinct [m s-1]
+  real :: sfc_T_spread = 0.0    !< The largest difference between the top-layer temperature and the mean
+                                !! temperature over spec%sfc_depth_ts [degC]
   real :: sea_lev_max = 0.0     !< The largest magnitude of the sea level at the end, relative to the rise that an
                                 !! atmospheric pressure causes [m]
   real :: time_err = 0.0        !< The difference of the model time from its expected value after a
@@ -140,6 +160,12 @@ type :: run_result
   real :: u_sfc_mean = 0.0      !< The mean zonal surface velocity [m s-1]
   real :: v_sfc_max = 0.0       !< The largest magnitude of the meridional surface velocity [m s-1]
   real :: u_bt_expected = 0.0   !< The depth-mean zonal velocity that the wind stress implies [m s-1]
+  real :: ssh_mean = 0.0        !< The area mean of the sea level at the end, relative to the rise that an
+                                !! atmospheric pressure causes [m]
+  real :: ssh_min = 0.0         !< The smallest sea level at the end, as for ssh_mean [m]
+  real :: ssh_max = 0.0         !< The largest sea level at the end, as for ssh_mean [m]
+  real :: area_tot = 0.0        !< The area of the ocean [m2]
+  real :: rho0 = 0.0            !< The Boussinesq reference density [kg m-3]
 end type run_result
 
 logical :: infra_started = .false. !< True once MPI and FMS have been started
@@ -307,6 +333,14 @@ subroutine collect_nonbous_obc_tests(tests)
   tests = [ new_unittest("non-Boussinesq split RK2 model with open boundaries on all sides", test_nonbous_obc) ]
 end subroutine collect_nonbous_obc_tests
 
+!> Collect the test of a layered model whose open boundaries have a raised sea level
+subroutine collect_obc_ssh_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("layered split RK2 model filled through open boundaries with a raised sea level", &
+                         test_obc_ssh) ]
+end subroutine collect_obc_ssh_tests
+
 !> Collect the test of a restart round trip
 subroutine collect_restart_tests(tests)
   type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
@@ -403,13 +437,29 @@ function ale_spec(name, rescaled) result(spec)
   spec%taux = 0.1 ; spec%heat = -50.0 ; spec%geo_heat = 0.05
 end function ale_spec
 
-!> An ALE z* split RK2 model with ePBL and thermodynamics.
+!> Average the surface properties over a depth that spans more than the top layer, so that both the full-layer and
+!! the partial-layer parts of the averages in extract_surface_state are used.  ale_spec sets HMIX_UV_SFC_PROP to a
+!! depth inside the top layer, so it is overridden.
+subroutine set_sfc_averaging(spec, depth)
+  type(run_spec), intent(inout) :: spec !< The description of the run
+  real,           intent(in)    :: depth !< The depth over which the surface properties are averaged [m]
+  character(len=20) :: depth_str ! The depth as a string
+
+  write(depth_str, '(f8.1)') depth
+  spec%params = [character(len=120) :: spec%params, '#override HMIX_UV_SFC_PROP = '//trim(adjustl(depth_str)), &
+                 'HMIX_SFC_PROP = '//trim(adjustl(depth_str))]
+  spec%sfc_depth_uv = depth ; spec%sfc_depth_ts = depth
+end subroutine set_sfc_averaging
+
+!> An ALE z* split RK2 model with ePBL and thermodynamics, whose surface properties are averaged over 200 m, which is
+!! the top layer of 125 m and part of the second.
 subroutine test_ale(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(run_spec) :: spec ! The run to make
   type(run_result) :: res ! The results of the run
 
   spec = ale_spec("ale", .false.)
+  call set_sfc_averaging(spec, 200.0)
   call run_model(spec, res)
 
   call check_state(error, res, spec, "ALE")
@@ -418,13 +468,15 @@ subroutine test_ale(error)
 end subroutine test_ale
 
 !> The ALE model of test_ale with every dimensional unit of the model rescaled by a power of 2.  All the
-!! quantities that are checked are converted to MKS units, so the checks are the same as for test_ale.
+!! quantities that are checked are converted to MKS units, so the checks are the same as for test_ale, including the
+!! average of the surface properties over 200 m.
 subroutine test_ale_rescaled(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(run_spec) :: spec ! The run to make
   type(run_result) :: res ! The results of the run
 
   spec = ale_spec("ale_rescaled", .true.)
+  call set_sfc_averaging(spec, 200.0)
   call run_model(spec, res)
 
   call check_state(error, res, spec, "rescaled ALE")
@@ -593,9 +645,10 @@ end subroutine test_nonbous
 !> An unsplit layered model with open boundaries with zero inflow on all four sides, with the RK3 or the RK2 time
 !! stepper, which must remain at rest and conserve its mass.  The boundary data are updated and the normal
 !! components of the accelerations are zeroed on the open boundaries in each stage of the stepper.  Only the RK3
-!! stepper is run, because the RK2 one has a production bug: initialize_dyn_unsplit_RK2 does not set its
-!! update_OBC_CSp from its argument, so that step_MOM_dyn_unsplit_RK2 with open boundaries passes an unassociated
-!! pointer to update_OBC_data (MOM_dynamics_unsplit_RK2.F90, line 329), which is dereferenced and crashes.
+!! stepper is run, because the RK2 one has a production bug (issue #50): initialize_dyn_unsplit_RK2 does not set
+!! its update_OBC_CSp from its argument, so that step_MOM_dyn_unsplit_RK2 with open boundaries passes an
+!! unassociated pointer to update_OBC_data (MOM_dynamics_unsplit_RK2.F90, line 329), which is dereferenced and
+!! crashes.  The use_rk2 argument is kept so that the RK2 case can be run once #50 is fixed.
 subroutine run_unsplit_obc(error, name, use_rk2)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   character(len=*), intent(in) :: name !< The name of the run
@@ -658,6 +711,34 @@ subroutine test_obc(error)
   call check_state(error, res, spec, "open boundaries")
 end subroutine test_obc
 
+!> The layered split RK2 model of test_obc, whose open boundaries have a sea level of 0.1 m and no inflow velocity
+!! in their data.  The Flather conditions let water in until the sea level inside rises toward that outside, so the
+!! mass grows, the sea level stays between 0 and 0.1 m, and the mass that came in matches the rise of the sea level.
+subroutine test_obc_ssh(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(run_spec) :: spec ! The run to make
+  type(run_result) :: res ! The results of the run
+
+  spec%name = "obc_ssh"
+  spec%params = [character(len=120) :: &
+    'REENTRANT_X = False', 'SPLIT = True', 'USE_POROUS_BARRIER = False', 'ENABLE_THERMODYNAMICS = False', &
+    'ADIABATIC = True', 'NIGLOBAL = 8', 'NJGLOBAL = 6', 'NK = 3', 'NIHALO = 4', 'NJHALO = 4', 'DT = 600.0', &
+    'DTBT_RESET_PERIOD = -1.0', 'COORD_CONFIG = "gprime"', 'GFS = 0.5', 'GINT = 0.5', 'MAXIMUM_DEPTH = 300.0', &
+    'KV = 1.0E-04', 'HBBL = 10.0', 'HMIX_FIXED = 1.0', 'MAXVEL = 10.0', &
+    'OBC_NUMBER_OF_SEGMENTS = 4', 'OBC_SEGMENT_001 = "J=6,I=8:0,FLATHER,ORLANSKI"', &
+    'OBC_SEGMENT_002 = "J=0,I=0:8,FLATHER,ORLANSKI"', 'OBC_SEGMENT_003 = "I=8,J=0:6,FLATHER,ORLANSKI"', &
+    'OBC_SEGMENT_004 = "I=0,J=6:0,FLATHER,ORLANSKI"', &
+    'OBC_SEGMENT_001_DATA = "U=value:0.0,V=value:0.0,SSH=value:0.1"', &
+    'OBC_SEGMENT_002_DATA = "U=value:0.0,V=value:0.0,SSH=value:0.1"', &
+    'OBC_SEGMENT_003_DATA = "U=value:0.0,V=value:0.0,SSH=value:0.1"', &
+    'OBC_SEGMENT_004_DATA = "U=value:0.0,V=value:0.0,SSH=value:0.1"']
+  spec%dt = 600.0 ; spec%dt_forcing = 1800.0 ; spec%n_rest = 2 ; spec%n_forced = 3
+  spec%taux = 0.0 ; spec%obc_ssh = 0.1
+  call run_model(spec, res)
+
+  call check_state(error, res, spec, "open boundaries with a raised sea level")
+end subroutine test_obc_ssh
+
 !> An ALE model with an atmospheric pressure that raises the sea level, and with the optional settings for
 !! truncation diagnostics, geometry files, remapping of auxiliary variables with the old velocity algorithm,
 !! a separate tracer advection step, MEKE, the properties of a surface layer of fixed depth with the earlier
@@ -699,22 +780,39 @@ subroutine test_resolved(error)
   call check_state(error, res, spec, "resolved advection diagnostics")
   ! The wind is zonal, so that the heat and salt transports by the resolved flow are nonzero, and the transports of
   ! the diffusion of the thicknesses (KHTH = 1 m2 s-1) and the filter are smaller than those by the resolved flow.
-  call check(error, abs(file_max_abs("integration_diags.nc", "T_adx_resolved")) > 1.0e6, &
+  ! file_max_abs returns -1 for a field that is not in the file, so every field is first checked to be written.
+  ! In this horizontally uniform state the interfaces are flat, so the parameterized transports are all zero, and
+  ! with no meridional flow the resolved meridional transports are zero too; the checks of the parameterized
+  ! transports can only show that they are written, and that they are not larger than the resolved ones.
+  call check(error, file_max_abs("integration_diags.nc", "T_adx_resolved") > 1.0e6, &
              more="resolved zonal advection of heat is written and nonzero")
-  call check(error, abs(file_max_abs("integration_diags.nc", "S_adx_resolved")) > 1.0e3, &
+  call check(error, file_max_abs("integration_diags.nc", "S_adx_resolved") > 1.0e3, &
              more="resolved zonal advection of salt is written and nonzero")
+  call check_real(error, file_max_abs("integration_diags.nc", "T_ady_resolved"), 0.0, thr=0.0, &
+             more="resolved meridional advection of heat is written and zero, as there is no meridional flow")
+  call check_real(error, file_max_abs("integration_diags.nc", "S_ady_resolved"), 0.0, thr=0.0, &
+             more="resolved meridional advection of salt is written and zero, as there is no meridional flow")
+  call check(error, file_max_abs("integration_diags.nc", "T_adx_param") >= 0.0, &
+             more="parameterized zonal advection of heat is written")
+  call check(error, file_max_abs("integration_diags.nc", "T_ady_param") >= 0.0, &
+             more="parameterized meridional advection of heat is written")
+  call check(error, file_max_abs("integration_diags.nc", "S_adx_param") >= 0.0, &
+             more="parameterized zonal advection of salt is written")
+  call check(error, file_max_abs("integration_diags.nc", "S_ady_param") >= 0.0, &
+             more="parameterized meridional advection of salt is written")
   call check(error, file_max_abs("integration_diags.nc", "T_adx_param") <= &
                     file_max_abs("integration_diags.nc", "T_adx_resolved"), &
              more="parameterized zonal advection of heat does not exceed the resolved advection")
-  call check(error, file_max_abs("integration_diags.nc", "S_ady_param") >= 0.0, &
-             more="parameterized meridional advection of salt is written")
 end subroutine test_resolved
 
-!> The largest absolute value of a variable of a netCDF file, or -1 if the file or variable cannot be read
+!> The largest absolute value of a variable of a netCDF file, leaving out the points that have its missing value
+!! (such as the faces on the walls), or -1 if the file or variable cannot be read.  It is 0 if every point is missing.
 real function file_max_abs(filename, varname)
   character(len=*), intent(in) :: filename !< The name of the file
   character(len=*), intent(in) :: varname  !< The name of the variable
   real(kind=4), allocatable :: a(:,:,:,:) ! The values of the variable [various]
+  real(kind=4) :: missing ! The missing value of the variable [various]
+  logical :: has_missing ! True if the variable has a missing value
   integer :: ncid, id, ndims, dimids(4), dimlen(4), n
 
   file_max_abs = -1.0
@@ -722,8 +820,18 @@ real function file_max_abs(filename, varname)
   if (nf90_inq_varid(ncid, varname, id) == NF90_NOERR) then
     if ((nf90_inquire_variable(ncid, id, ndims=ndims, dimids=dimids) == NF90_NOERR) .and. (ndims == 4)) then
       do n=1,4 ; if (nf90_inquire_dimension(ncid, dimids(n), len=dimlen(n)) /= NF90_NOERR) dimlen(n) = 0 ; enddo
+      missing = 0.0
+      has_missing = (nf90_get_att(ncid, id, "missing_value", missing) == NF90_NOERR)
+      if (.not.has_missing) has_missing = (nf90_get_att(ncid, id, "_FillValue", missing) == NF90_NOERR)
       allocate(a(dimlen(1), dimlen(2), dimlen(3), dimlen(4)))
-      if (nf90_get_var(ncid, id, a) == NF90_NOERR) file_max_abs = real(maxval(abs(a)))
+      if (nf90_get_var(ncid, id, a) == NF90_NOERR) then
+        if (has_missing) then
+          file_max_abs = 0.0
+          if (any(a /= missing)) file_max_abs = real(maxval(abs(a), mask=(a /= missing)))
+        else
+          file_max_abs = real(maxval(abs(a)))
+        endif
+      endif
       deallocate(a)
     endif
   endif
@@ -937,7 +1045,11 @@ subroutine test_waves(error)
   call check_state(error, res, spec, "waves")
 end subroutine test_waves
 
-!> The parameters of the model for the restart test
+!> The parameters of the model for the restart test.  Unlike the other runs, this one is rotating (F_0 = 1e-4 s-1)
+!! and has a Laplacian viscosity, so that the wind drives a meridional Ekman flow against the walls in the north
+!! and south, and the state develops horizontal gradients.  Then the restart fields that act only through the
+!! Coriolis term or the horizontal gradients, such as the time-averaged velocities and the horizontal viscous
+!! accelerations of the split RK2 stepper, change the continued run if they are not restored.
 function restart_spec(name, n_steps, restart_in, state_file) result(spec)
   character(len=*), intent(in) :: name !< The name of the run
   integer, intent(in) :: n_steps !< The number of coupling intervals
@@ -954,7 +1066,9 @@ function restart_spec(name, n_steps, restart_in, state_file) result(spec)
     'T_TOP = 20.0', 'T_RANGE = 15.0', 'S_TOP = 35.0', 'S_RANGE = 1.0', 'MAXIMUM_DEPTH = 1000.0', &
     'ENERGETICS_SFC_PBL = True', 'KV = 1.0E-04', 'HBBL = 10.0', 'HMIX_FIXED = 0.5', 'KD = 2.0E-05', &
     'C_P = 3925.0', 'DTBT_RESET_PERIOD = 0.0', 'USE_IDEAL_AGE_TRACER = True', 'THICKNESSDIFFUSE = True', &
-    'KHTH = 1.0', 'EQN_OF_STATE = "WRIGHT"', 'MAXVEL = 10.0', 'HFREEZE = 20.0']
+    'KHTH = 1.0', 'EQN_OF_STATE = "WRIGHT"', 'MAXVEL = 10.0', 'HFREEZE = 20.0', 'LAPLACIAN = True', &
+    'KH = 1.0E+04']
+  spec%f0 = 1.0e-4
   spec%dt = 1800.0 ; spec%dt_forcing = 3600.0 ; spec%n_rest = 0 ; spec%n_forced = n_steps
   spec%use_temp = .true. ; spec%check_melt = .false.
   spec%taux = 0.1 ; spec%heat = -50.0
@@ -1110,15 +1224,33 @@ subroutine check_state(error, res, spec, label)
   type(run_spec),   intent(in) :: spec !< The description of the run
   character(len=*), intent(in) :: label !< A label for the failure messages
   real :: dheat ! The change of heat content in the forced phase [J]
+  real :: rise  ! The mean rise of the sea level that the mass that came in implies [m]
 
-  ! A resting, horizontally uniform ocean with no forcing has no pressure gradients or other force.
-  call check_real(error, res%umax_rest, 0.0, more=label//": a resting ocean stays at rest (u)", thr=spec%rest_tol)
-  call check_real(error, res%vmax_rest, 0.0, more=label//": a resting ocean stays at rest (v)", thr=spec%rest_tol)
-  ! No mass flux enters, so the mass is conserved to rounding in the sum.
-  call check_real(error, res%mass_rest, res%mass0, more=label//": mass is conserved at rest", &
-                  thr=1.0e-12*res%mass0)
-  call check_real(error, res%mass_end, res%mass0, more=label//": mass is conserved with forcing", &
-                  thr=1.0e-12*res%mass0)
+  if (spec%obc_ssh == 0.0) then
+    ! A resting, horizontally uniform ocean with no forcing has no pressure gradients or other force.
+    call check_real(error, res%umax_rest, 0.0, more=label//": a resting ocean stays at rest (u)", thr=spec%rest_tol)
+    call check_real(error, res%vmax_rest, 0.0, more=label//": a resting ocean stays at rest (v)", thr=spec%rest_tol)
+    ! No mass flux enters, so the mass is conserved to rounding in the sum.
+    call check_real(error, res%mass_rest, res%mass0, more=label//": mass is conserved at rest", &
+                    thr=1.0e-12*res%mass0)
+    call check_real(error, res%mass_end, res%mass0, more=label//": mass is conserved with forcing", &
+                    thr=1.0e-12*res%mass0)
+    call check_real(error, res%sea_lev_max, 0.0, more=label//": sea level stays flat", thr=spec%sea_lev_tol)
+  else
+    ! The open boundaries let water in while the sea level inside is below that of their data, and never more than
+    ! enough to raise the sea level to it.  The inflow is about 5% of the full rise in the first hour.
+    call check(error, res%mass_rest > res%mass0 + 0.01*res%rho0*res%area_tot*spec%obc_ssh, &
+               more=label//": water comes in through the open boundaries in the first two intervals")
+    call check(error, res%mass_end > res%mass_rest + 0.01*res%rho0*res%area_tot*spec%obc_ssh, &
+               more=label//": water keeps coming in through the open boundaries")
+    rise = (res%mass_end - res%mass0) / (res%rho0*res%area_tot)
+    call check(error, (rise > 0.0) .and. (rise < spec%obc_ssh), &
+               more=label//": the mean sea level rise ("//to_string(rise)//" m) is below that of the boundary data")
+    ! The sea level of the surface state is its mean over the last coupling interval.
+    call check(error, (res%ssh_min > 0.0) .and. (res%ssh_max < spec%obc_ssh), &
+               more=label//": the sea level is between 0 and that of the boundary data, with min "// &
+               to_string(res%ssh_min)//" m and max "//to_string(res%ssh_max)//" m")
+  endif
   call check(error, res%nstep_tot == res%nstep_expected, more=label//": number of dynamics steps")
   ! After a single call the model time is at the middle of the last dynamics step
   if (.not.spec%split_calls) &
@@ -1138,8 +1270,14 @@ subroutine check_state(error, res, spec, label)
     if (res%heat_expected /= 0.0) &
       call check_real(error, dheat, res%heat_expected, more=label//": heat added equals flux * area * time", &
                       thr=1.0e-4*abs(res%heat_expected))
-    call check_real(error, res%sfc_T_err, 0.0, more=label//": SST is the top-layer temperature", thr=1.0e-6)
-    call check_real(error, res%sfc_S_err, 0.0, more=label//": SSS is the top-layer salinity", thr=1.0e-6)
+    call check_real(error, res%sfc_T_err, 0.0, thr=1.0e-6, &
+                    more=label//": SST is the top-layer temperature, or its mean over HMIX_SFC_PROP")
+    call check_real(error, res%sfc_S_err, 0.0, thr=1.0e-6, &
+                    more=label//": SSS is the top-layer salinity, or its mean over HMIX_SFC_PROP")
+    ! A mean that spans several layers must differ from the top-layer value for the check above to test it.
+    if (spec%sfc_depth_ts > 0.0) &
+      call check(error, res%sfc_T_spread > 1.0e-3, &
+                 more=label//": the mean temperature over HMIX_SFC_PROP differs from the top-layer temperature")
     if (spec%check_extrema) &
       call check(error, res%T_min >= res%T_min0 - 1.0e-6 .and. res%T_max <= res%T_max0 + 1.0e-6, &
                  more=label//": cooling does not create new temperature extrema")
@@ -1167,9 +1305,13 @@ subroutine check_state(error, res, spec, label)
     call check_real(error, res%v_sfc_max, 0.0, more=label//": a zonal wind on a non-rotating ocean drives no v", &
                     thr=1.0e-9)
   endif
-  call check_real(error, res%sfc_u_err, 0.0, more=label//": sfc_state%u is the top-layer velocity", thr=1.0e-9)
-  call check_real(error, res%sfc_v_err, 0.0, more=label//": sfc_state%v is the top-layer velocity", thr=1.0e-9)
-  call check_real(error, res%sea_lev_max, 0.0, more=label//": sea level stays flat", thr=spec%sea_lev_tol)
+  call check_real(error, res%sfc_u_err, 0.0, thr=1.0e-9, &
+                  more=label//": sfc_state%u is the top-layer velocity, or its mean over HMIX_UV_SFC_PROP")
+  call check_real(error, res%sfc_v_err, 0.0, thr=1.0e-9, &
+                  more=label//": sfc_state%v is the top-layer velocity, or its mean over HMIX_UV_SFC_PROP")
+  if ((spec%sfc_depth_uv > 0.0) .and. (spec%taux /= 0.0) .and. .not.spec%rotated) &
+    call check(error, res%sfc_u_spread > 1.0e-6, &
+               more=label//": the mean velocity over HMIX_UV_SFC_PROP differs from the top-layer velocity")
   call check(error, res%fluxes_used, more=label//": the thermodynamic step marks the fluxes as used")
   call check(error, res%restart_written, more=label//": restart file was written")
   call check(error, res%surf_alloc_ok, more=label//": allocate and deallocate of the surface state")
@@ -1207,7 +1349,10 @@ subroutine run_model(spec, res)
   logical :: use_temp ! True if temperature is a state variable
   real :: p_rise, rho_conv ! The rise of the sea level due to the atmospheric pressure [Z ~> m] and the density
                          ! that converts the pressure to a sea level [R ~> kg m-3]
-  real :: u_sum, v_max, tmp ! The sum of the zonal and the largest meridional surface velocity, and a temporary
+  real :: u_sum, v_max, tmp ! The sum of the zonal and the largest meridional surface velocity [L T-1 ~> m s-1],
+                            ! and a temporary for a momentum [H L T-1 ~> m2 s-1] or a surface value [various]
+  real, allocatable :: h_col(:) ! The thicknesses of the layers of a column [m]
+  real, allocatable :: val_col(:) ! The values of a property in the layers of a column [various]
   integer :: n_u ! The number of zonal velocity points in the sum
   integer :: unit ! A file unit
 
@@ -1227,6 +1372,7 @@ subroutine run_model(spec, res)
                       tracer_flow_CSp=tracer_flow_CSp, diag_ptr=diag, waves_CSp=waves_CSp)
   call get_MOM_state_elements(CS, G=G, GV=GV, US=US, use_temp=use_temp, C_p_scaled=fluxes%C_p)
   res%use_temp = use_temp ; res%ke = GV%ke ; Gm => CS%G
+  allocate(h_col(GV%ke), source=0.0) ; allocate(val_col(GV%ke), source=0.0)
   call MOM_wave_interface_init(Time, G, GV, US, param_file, waves_CSp, diag)
   dt = spec%dt * US%s_to_T ; dt_forcing = spec%dt_forcing * US%s_to_T
   dt_therm = dt ; if (spec%dt_therm > 0.0) dt_therm = spec%dt_therm * US%s_to_T
@@ -1355,15 +1501,27 @@ subroutine run_model(spec, res)
   res%v_sfc_max = v_max * US%L_T_to_m_s
   res%u_bt_expected = spec%taux * (spec%dt_forcing * spec%n_forced) * area_tot / res%mass0
   if (.not.spec%rotated) then
+    ! The expected surface velocities are the thickness-weighted means over the averaging depth of the velocities of
+    ! the layers, with the thicknesses averaged to the faces, or the top-layer velocities if there is no such depth.
     do j=G%jsc,G%jec ; do I=G%isc-1,G%iec
-      if (G%mask2dCu(I,j) > 0.0) &
-        res%sfc_u_err = max(res%sfc_u_err, abs(sfc_state%u(I,j) - CS%u(I,j,1)))
+      if (G%mask2dCu(I,j) > 0.0) then
+        do k=1,GV%ke
+          h_col(k) = 0.5*(CS%h(i,j,k) + CS%h(i+1,j,k)) * GV%H_to_m ; val_col(k) = CS%u(I,j,k) * US%L_T_to_m_s
+        enddo
+        tmp = top_mean(val_col(1:GV%ke), h_col(1:GV%ke), spec%sfc_depth_uv)
+        res%sfc_u_err = max(res%sfc_u_err, abs(sfc_state%u(I,j)*US%L_T_to_m_s - tmp))
+        res%sfc_u_spread = max(res%sfc_u_spread, abs(val_col(1) - tmp))
+      endif
     enddo ; enddo
     do J=G%jsc-1,G%jec ; do i=G%isc,G%iec
-      if (G%mask2dCv(i,J) > 0.0) &
-        res%sfc_v_err = max(res%sfc_v_err, abs(sfc_state%v(i,J) - CS%v(i,J,1)))
+      if (G%mask2dCv(i,J) > 0.0) then
+        do k=1,GV%ke
+          h_col(k) = 0.5*(CS%h(i,j,k) + CS%h(i,j+1,k)) * GV%H_to_m ; val_col(k) = CS%v(i,J,k) * US%L_T_to_m_s
+        enddo
+        tmp = top_mean(val_col(1:GV%ke), h_col(1:GV%ke), spec%sfc_depth_uv)
+        res%sfc_v_err = max(res%sfc_v_err, abs(sfc_state%v(i,J)*US%L_T_to_m_s - tmp))
+      endif
     enddo ; enddo
-    res%sfc_u_err = res%sfc_u_err * US%L_T_to_m_s ; res%sfc_v_err = res%sfc_v_err * US%L_T_to_m_s
     ! The depth-integrated zonal momentum per unit area, which is changed only by the wind stress
     tmp = 0.0
     do j=G%jsc,G%jec ; do i=G%isc,G%iec ; do k=1,GV%ke
@@ -1373,10 +1531,16 @@ subroutine run_model(spec, res)
     res%u_forced_expected = spec%taux * (spec%dt_forcing * spec%n_forced)
     if (use_temp) then
       do j=G%jsc,G%jec ; do i=G%isc,G%iec
-        res%sfc_T_err = max(res%sfc_T_err, abs(sfc_state%SST(i,j) - CS%tv%T(i,j,1)))
-        res%sfc_S_err = max(res%sfc_S_err, abs(sfc_state%SSS(i,j) - CS%tv%S(i,j,1)))
+        do k=1,GV%ke
+          h_col(k) = CS%h(i,j,k) * GV%H_to_m ; val_col(k) = CS%tv%T(i,j,k) * US%C_to_degC
+        enddo
+        tmp = top_mean(val_col(1:GV%ke), h_col(1:GV%ke), spec%sfc_depth_ts)
+        res%sfc_T_err = max(res%sfc_T_err, abs(sfc_state%SST(i,j)*US%C_to_degC - tmp))
+        res%sfc_T_spread = max(res%sfc_T_spread, abs(val_col(1) - tmp))
+        do k=1,GV%ke ; val_col(k) = CS%tv%S(i,j,k) * US%S_to_ppt ; enddo
+        tmp = top_mean(val_col(1:GV%ke), h_col(1:GV%ke), spec%sfc_depth_ts)
+        res%sfc_S_err = max(res%sfc_S_err, abs(sfc_state%SSS(i,j)*US%S_to_ppt - tmp))
       enddo ; enddo
-      res%sfc_T_err = res%sfc_T_err * US%C_to_degC ; res%sfc_S_err = res%sfc_S_err * US%S_to_ppt
     endif
   endif
   do j=G%jsc,G%jec ; do i=G%isc,G%iec
@@ -1389,7 +1553,16 @@ subroutine run_model(spec, res)
       p_rise = (spec%p_atm*US%Pa_to_RL2_T2) / (rho_conv * GV%g_Earth)
     endif
     res%sea_lev_max = max(res%sea_lev_max, abs(sfc_state%sea_lev(i,j) - p_rise) * US%Z_to_m)
+    tmp = (sfc_state%sea_lev(i,j) - p_rise) * US%Z_to_m
+    if ((i == G%isc) .and. (j == G%jsc)) then
+      res%ssh_min = tmp ; res%ssh_max = tmp
+    else
+      res%ssh_min = min(res%ssh_min, tmp) ; res%ssh_max = max(res%ssh_max, tmp)
+    endif
+    res%ssh_mean = res%ssh_mean + (US%L_to_m**2) * G%areaT(i,j) * G%mask2dT(i,j) * tmp
   enddo ; enddo
+  res%ssh_mean = res%ssh_mean / area_tot
+  res%area_tot = area_tot ; res%rho0 = GV%Rho0 * US%R_to_kg_m3
   ! The area integrals of the vertically integrated surface fields are the stocks
   call surface_integrals(sfc_state, G, US, use_temp, fluxes%C_p, res)
 
@@ -1438,6 +1611,31 @@ subroutine surface_integrals(sfc, G, US, use_temp, C_p, res)
   endif
   if (.not.allocated(sfc%melt_potential)) res%melt_pot_min = 0.0
 end subroutine surface_integrals
+
+!> The thickness-weighted mean of a property over the top part of a column, as extract_surface_state takes it, or
+!! the value in the top layer if the depth is not positive.  The layers are added from the top until their
+!! thicknesses reach the depth, and the last layer contributes only the part that is above the depth.
+function top_mean(val, h, depth) result(mean)
+  real, intent(in) :: val(:) !< The values of the property in the layers [A]
+  real, intent(in) :: h(:)   !< The thicknesses of the layers [m]
+  real, intent(in) :: depth  !< The depth over which to average [m]
+  real :: mean               !< The mean value [A]
+  ! Local variables
+  real :: sum_val ! The integral of the property over the depth [A m]
+  real :: top     ! The depth of the top of a layer [m]
+  real :: dh      ! The thickness of the part of a layer above the depth [m]
+  integer :: k    ! A layer index
+
+  mean = val(1)
+  if (depth <= 0.0) return
+  sum_val = 0.0 ; top = 0.0
+  do k=1,size(h)
+    dh = max(min(h(k), depth - top), 0.0)
+    sum_val = sum_val + dh * val(k)
+    top = top + dh
+  enddo
+  if (top > 0.0) mean = sum_val / top
+end function top_mean
 
 !> The record of the state of the model that the restart test compares: the time since the start [s], the
 !! mass [kg], heat [J] and salt [kg], and sums of u**2 [m2 s-2], v**2 [m2 s-2] and h*T [m degC] over all points.
@@ -1596,6 +1794,8 @@ subroutine write_input_files(spec)
   write(unit, '(a)') 'LENLON = 800.0'
   write(unit, '(a)') 'TOPO_CONFIG = "flat"'
   write(unit, '(a)') 'ROTATION = "beta"'
+  write(unit, '(a,es12.4)') 'F_0 = ', spec%f0
+  write(unit, '(a)') 'BETA = 0.0'
   write(unit, '(a)') 'ENERGYSAVEDAYS = 1.0'
   do n = 1, size(spec%params)
     write(unit, '(a)') trim(spec%params(n))
