@@ -67,6 +67,7 @@ subroutine collect_tests(tests)
     new_unittest("Morel penetrating fraction clamps chlorophyll to 0.02-60", test_morel_pen_clamp), &
     new_unittest("Ohlmann lookup returns Table 1a entries at nodes", test_ohlmann_nodes), &
     new_unittest("Ohlmann lookup is nearest-neighbour within table resolution", test_ohlmann_between), &
+    new_unittest("Ohlmann lookup at its own table points is the interpolant in chl", test_ohlmann_table_points), &
     new_unittest("Ohlmann lookup is clamped outside the table", test_ohlmann_clamp), &
     new_unittest("Ohlmann opacity is positive and increases with chlorophyll", test_ohlmann_monotone), &
     new_unittest("Ohlmann swpen coefficients are in (0,1) and sum below 1", test_ohlmann_swpen_range), &
@@ -98,12 +99,14 @@ end function horner
 subroutine test_morel_opacity_formula(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(opacity_CS) :: CS ! The control structure
-  real :: chl(5) ! Chlorophyll concentrations [mg m-3]
+  real :: chl(7) ! Chlorophyll concentrations [mg m-3]
   integer :: n
 
-  chl = [0.03, 0.1, 1.0, 10.0, 50.0]
+  ! The two ends of the range of the clamp, 0.02 and 60 mg m-3, are included, so that limits that are inside
+  ! the range would be found.
+  chl = [0.02, 0.03, 0.1, 1.0, 10.0, 50.0, 60.0]
   call set_morel_cs(CS, 1.0)
-  do n=1,5
+  do n=1,7
     ! The only difference from the expected value is the order of the floating point arithmetic.
     call check_real(error, opacity_morel(chl(n), CS), 1.0 / horner(morel_ext, log10(chl(n))), &
                     more="opacity_morel [m-1] at chl [mg m-3] = "//real_str(chl(n)), thr=1.0e-12, rel=.true.)
@@ -120,7 +123,7 @@ subroutine test_morel_opacity_chl1(error)
 end subroutine test_morel_opacity_chl1
 
 !> The blue opacity increases (e-folding length decreases) with chlorophyll from 0.02 to 20 mg m-3.
-!! (The published fifth-order polynomial turns over at about 30 mg m-3, near the end of its 0.02-60 range.)
+!! (The published fifth-order polynomial has its largest opacity at about 24.4 mg m-3, within its 0.02-60 range.)
 subroutine test_morel_opacity_monotone(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(opacity_CS) :: CS ! The control structure
@@ -138,7 +141,8 @@ subroutine test_morel_opacity_monotone(error)
   enddo
 end subroutine test_morel_opacity_monotone
 
-!> Chlorophyll outside 0.02-60 mg m-3 is limited to that range.
+!> Chlorophyll outside 0.02-60 mg m-3 is limited to that range.  The values at the limits themselves are those of
+!! the formula, which test_morel_opacity_formula checks.
 subroutine test_morel_opacity_clamp(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(opacity_CS) :: CS ! The control structure
@@ -169,12 +173,14 @@ end subroutine test_morel_opacity_scaling
 subroutine test_morel_pen_formula(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(opacity_CS) :: CS ! The control structure
-  real :: chl(5) ! Chlorophyll concentrations [mg m-3]
+  real :: chl(7) ! Chlorophyll concentrations [mg m-3]
   integer :: n
 
-  chl = [0.03, 0.1, 1.0, 10.0, 50.0]
+  ! The two ends of the range of the clamp, 0.02 and 60 mg m-3, are included, so that limits that are inside
+  ! the range would be found.
+  chl = [0.02, 0.03, 0.1, 1.0, 10.0, 50.0, 60.0]
   call set_morel_cs(CS, 1.0)
-  do n=1,5
+  do n=1,7
     call check_real(error, SW_pen_frac_morel(chl(n), CS), 1.0 - horner(morel_pen, log10(chl(n))), &
                     more="SW_pen_frac_morel [nondim] at chl [mg m-3] = "//real_str(chl(n)), thr=1.0e-13)
   enddo
@@ -204,7 +210,8 @@ subroutine test_morel_pen_range(error)
   enddo
 end subroutine test_morel_pen_range
 
-!> Chlorophyll outside 0.02-60 mg m-3 is limited to that range.
+!> Chlorophyll outside 0.02-60 mg m-3 is limited to that range.  The values at the limits themselves are those of
+!! the formula, which test_morel_pen_formula checks.
 subroutine test_morel_pen_clamp(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(opacity_CS) :: CS ! The control structure
@@ -227,8 +234,9 @@ subroutine test_ohlmann_nodes(error)
     B = lookup_ohlmann_opacity(tab_chl(n), optics)
     ! The lookup is nearest-neighbour in a 401-point table in log10(chl), which was interpolated linearly in
     ! chl from Table 1a.  The nearest table point is within half a table step (0.005 decades, or 1.2% in chl)
-    ! of the node, and no coefficient changes by more than about 0.45 times the relative change in chl
-    ! (a 0.5% change in the value), so a 0.7% relative tolerance has a margin of about a third.
+    ! of the node.  The largest sensitivity of a coefficient to the relative change in chl is 0.60 (a2), and the
+    ! largest error at a node is 0.64% (a2 at chl = 7), so the 0.7% relative tolerance has a margin of only about
+    ! 6%.  The exact values of the table are checked at its own points in test_ohlmann_table_points.
     call check_real(error, A(1), tab_a1(n), more="a1 at chl [mg m-3] = "//real_str(tab_chl(n)), thr=7.0e-3, rel=.true.)
     call check_real(error, A(2), tab_a2(n), more="a2 at chl [mg m-3] = "//real_str(tab_chl(n)), thr=7.0e-3, rel=.true.)
     call check_real(error, B(1), tab_b1(n), more="b1 at chl [mg m-3] = "//real_str(tab_chl(n)), thr=7.0e-3, rel=.true.)
@@ -256,8 +264,8 @@ subroutine test_ohlmann_between(error)
     A = lookup_ohlmann_swpen(chl, optics)
     B = lookup_ohlmann_opacity(chl, optics)
     ! The table is linear in chl between nodes, but the lookup takes the nearest of the table points, which
-    ! are within 1.2% in chl of the requested value.  This shifts the result by at most about 0.5%, so the
-    ! tolerance of 0.7% has a margin of about a third.
+    ! are within 1.2% in chl of the requested value.  The largest error at a midpoint is 0.66% (a2 at 7.5), so
+    ! the tolerance of 0.7% has a margin of only about 6%.
     call check_real(error, A(1), 0.5*tab_a1(n) + 0.5*tab_a1(n+1), thr=7.0e-3, rel=.true., &
                     more="a1 at midpoint chl [mg m-3] = "//real_str(chl))
     call check_real(error, A(2), 0.5*tab_a2(n) + 0.5*tab_a2(n+1), thr=7.0e-3, rel=.true., &
@@ -268,6 +276,47 @@ subroutine test_ohlmann_between(error)
                     more="b2 at midpoint chl [mg m-3] = "//real_str(chl))
   enddo
 end subroutine test_ohlmann_between
+
+!> At the points of the 401-point table, chl = 10**(-3 + 0.01*(n-1)), the lookup returns the linear interpolant in
+!! chl of the two Table 1a nodes that bracket the point, up to rounding, for all four coefficients.  This is exact,
+!! unlike the checks at the nodes and the midpoints, so it finds errors in single entries of Table 1a.
+subroutine test_ohlmann_table_points(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(optics_type) :: optics ! The optics type holding the lookup tables
+  real :: A(2), B(2) ! Band coefficients [nondim] and decay scales [m-1]
+  real :: chl ! Chlorophyll at a table point [mg m-3]
+  real :: w   ! The interpolation weight of the upper node [nondim]
+  real :: want(4) ! The interpolated a1, a2 [nondim], b1 and b2 [m-1]
+  real :: got(4)  ! The looked up a1, a2 [nondim], b1 and b2 [m-1]
+  character(len=2), parameter :: names(4) = ['a1', 'a2', 'b1', 'b2'] ! The names of the coefficients
+  integer :: n, m, q, n_bad
+
+  call init_ohlmann_table(optics)
+  n_bad = 0
+  do n=1,401
+    chl = 10.0**(-3.0 + 0.01*real(n-1))
+    chl = max(tab_chl(1), min(chl, tab_chl(31)))
+    m = 2
+    do while ((chl > tab_chl(m)) .and. (m < 31)) ; m = m + 1 ; enddo
+    w = (chl - tab_chl(m-1)) / (tab_chl(m) - tab_chl(m-1))
+    want(1) = (1.0 - w)*tab_a1(m-1) + w*tab_a1(m)
+    want(2) = (1.0 - w)*tab_a2(m-1) + w*tab_a2(m)
+    want(3) = (1.0 - w)*tab_b1(m-1) + w*tab_b1(m)
+    want(4) = (1.0 - w)*tab_b2(m-1) + w*tab_b2(m)
+    A = lookup_ohlmann_swpen(chl, optics)
+    B = lookup_ohlmann_opacity(chl, optics)
+    got(1:2) = A(:) ; got(3:4) = B(:)
+    if (any(abs(got - want) > 1.0e-12*abs(want))) then
+      n_bad = n_bad + 1
+      if (n_bad <= 3) then ; do q=1,4
+        call check_real(error, got(q), want(q), thr=1.0e-12, rel=.true., &
+                        more=names(q)//" at the table point chl [mg m-3] = "//real_str(chl))
+      enddo ; endif
+    endif
+  enddo
+  call check(error, n_bad == 0, "the lookup at "//real_str(real(n_bad))//" of the 401 table points is not the "// &
+             "linear interpolant of Table 1a")
+end subroutine test_ohlmann_table_points
 
 !> Chlorophyll below 0.001 or above 10 mg m-3 returns the end values of the table.
 subroutine test_ohlmann_clamp(error)
@@ -346,10 +395,12 @@ end subroutine test_ohlmann_table_params
 !> optics_nbands and extract_optics_fields return the number of bands that was set.
 subroutine test_optics_nbands(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
-  type(optics_type), pointer :: optics => NULL() ! An optics structure
+  type(optics_type), pointer :: optics ! An optics structure
   type(optics_type), target :: optics_t ! The target of the optics pointer
   integer :: nb ! The number of bands returned
 
+  ! The pointer is nullified here, not in its declaration, which would give it the save attribute.
+  nullify(optics)
   call check(error, optics_nbands(optics) == 0, "optics_nbands of an unassociated pointer should be 0")
   optics_t%nbands = 3
   optics => optics_t
@@ -360,9 +411,8 @@ subroutine test_optics_nbands(error)
   optics_t%nbands = 0
   call extract_optics_fields(optics_t, nbands=nb)
   call check(error, nb == 0, "extract_optics_fields nbands should be 0")
-  nb = 7
+  ! With no optional arguments there is nothing to return, and the call must simply work.
   call extract_optics_fields(optics_t)
-  call check(error, nb == 7, "extract_optics_fields without nbands must not modify anything")
 end subroutine test_optics_nbands
 
 !> A short text representation of a real number for failure messages.

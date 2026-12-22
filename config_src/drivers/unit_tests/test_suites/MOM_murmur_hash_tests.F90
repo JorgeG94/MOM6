@@ -10,7 +10,9 @@
 !! single word z'64636261'.  The length mixed into the hash is 4*size(key) bytes.  Reals and 64-bit
 !! integers are converted to int32 words with transfer(), so a 64-bit item is two words, the low-order
 !! word first.  The reference vectors below are therefore applicable only to byte strings whose length
-!! is a multiple of 4, and they assume a little-endian processor.
+!! is a multiple of 4, and they assume a little-endian processor.  On a big-endian processor the checks
+!! that compare a 64-bit item with a fixed order of its two words would fail, as the hash is defined on the
+!! words in memory.
 module MOM_murmur_hash_tests
 
 use, intrinsic :: iso_fortran_env, only : int32, int64, real32, real64
@@ -37,7 +39,7 @@ subroutine collect_tests(tests)
     new_unittest("real64 hashes its bit pattern", test_r64_bits), &
     new_unittest("real32 and real64 are consistent", test_r32_r64_consistency), &
     new_unittest("rank independence of arrays", test_rank_independence), &
-    new_unittest("deterministic", test_determinism), &
+    new_unittest("reference values of a real64 array", test_determinism), &
     new_unittest("default seed is zero", test_default_seed), &
     new_unittest("seed changes the hash", test_seed_sensitivity), &
     new_unittest("any element change alters the hash", test_element_sensitivity), &
@@ -101,7 +103,8 @@ subroutine test_i64_words(error)
   integer(int64) :: k(2) ! Test keys
   integer(int32) :: w(4) ! The same data as words
 
-  ! The string "abcdefgh" is the little-endian 64-bit integer z'6867666564636261'.
+  ! The string "abcdefgh" is the little-endian 64-bit integer z'6867666564636261'.  This, and the comparisons
+  ! of 64-bit items with a fixed order of their words in this suite, would fail on a big-endian processor.
   k(1) = int(z'6867666564636261', kind=int64)
   call check(error, murmur_hash(k(1:1)), int(z'49DDCCC4', kind=int32), more='int64 "abcdefgh"')
 
@@ -125,11 +128,15 @@ subroutine test_r32_bits(error)
   x = 1.0_real32
   call check(error, murmur_hash(x), murmur_hash([int(z'3F800000', kind=int32)]), more='real32 1.0 vs bits')
   call check(error, murmur_hash(x), int(z'E597B0D0', kind=int32), more='real32 1.0 reference value')
+  ! The seed is passed on by the scalar interface.
+  call check(error, murmur_hash(x, seed=17_int32), murmur_hash([int(z'3F800000', kind=int32)], seed=17_int32), &
+             more='real32 1.0 vs bits, seed 17')
   call check(error, murmur_hash([1.0_real32, 2.0_real32]), &
              murmur_hash([int(z'3F800000', kind=int32), int(z'40000000', kind=int32)]), more='real32 [1,2] vs bits')
 end subroutine test_r32_bits
 
-!> A 64-bit real is hashed as two int32 words, the low-order word first.
+!> A 64-bit real is hashed as two int32 words, the low-order word first.  The comparisons with words in a fixed
+!! order here, and in test_signed_zero and test_nan_bits, assume a little-endian processor.
 subroutine test_r64_bits(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
@@ -138,6 +145,9 @@ subroutine test_r64_bits(error)
   call check(error, murmur_hash(1.0_real64), murmur_hash([0_int32, int(z'3FF00000', kind=int32)]), &
              more='real64 1.0 vs bits')
   call check(error, murmur_hash(1.0_real64), int(z'F783608F', kind=int32), more='real64 1.0 reference value')
+  ! The seed is passed on by the scalar interface.
+  call check(error, murmur_hash(1.0_real64, seed=17_int32), &
+             murmur_hash([0_int32, int(z'3FF00000', kind=int32)], seed=17_int32), more='real64 1.0 vs bits, seed 17')
   call check(error, murmur_hash(0.0_real64), murmur_hash([0_int32, 0_int32]), more='real64 0.0 vs two zero words')
   call check(error, murmur_hash([1.0_real64, 2.0_real64]), int(z'DC8D878B', kind=int32), &
              more='real64 [1,2] reference value')
@@ -157,12 +167,16 @@ subroutine test_r32_r64_consistency(error)
   call check(error, murmur_hash(1.0_real32) /= murmur_hash(1.0_real64), .true., more='1.0 in real32 vs real64')
 end subroutine test_r32_r64_consistency
 
-!> Arrays of any rank hash the same as the 1d array of their elements in memory order.
+!> Arrays of any rank hash the same as the 1d array of their elements in memory order, with or without a seed.
+!! With a seed, the 1d arrays are also compared with their int32 words, so that every interface is checked
+!! to pass the seed on (a seed that is dropped gives the hash for seed 0).
 subroutine test_rank_independence(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   real(real32) :: a32(24) ! 1d 32-bit data [arbitrary]
   real(real64) :: a64(24) ! 1d 64-bit data [arbitrary]
   real(real64) :: a2(4,6) ! 2d 64-bit data [arbitrary]
+  integer(int32) :: w32(24), w64(48) ! The words of a32 and a64
+  integer(int32), parameter :: seed = 17_int32 ! A seed that is not zero
   integer :: i ! A loop index
 
   do i = 1, 24
@@ -181,16 +195,34 @@ subroutine test_rank_independence(error)
   call check(error, murmur_hash(a2(2:3, 2:5)), &
              murmur_hash([a64(6), a64(7), a64(10), a64(11), a64(14), a64(15), a64(18), a64(19)]), &
              more='real64 2d section')
+
+  w32 = transfer(a32, w32) ; w64 = transfer(a64, w64)
+  call check(error, murmur_hash(a32, seed=seed) /= murmur_hash(a32), .true., more='the seed changes the real32 hash')
+  call check(error, murmur_hash(a32, seed=seed), murmur_hash(w32, seed=seed), more='real32 1d vs words, seed 17')
+  call check(error, murmur_hash(reshape(a32, [4, 6]), seed=seed), murmur_hash(a32, seed=seed), &
+             more='real32 2d, seed 17')
+  call check(error, murmur_hash(reshape(a32, [2, 3, 4]), seed=seed), murmur_hash(a32, seed=seed), &
+             more='real32 3d, seed 17')
+  call check(error, murmur_hash(reshape(a32, [2, 3, 2, 2]), seed=seed), murmur_hash(a32, seed=seed), &
+             more='real32 4d, seed 17')
+  call check(error, murmur_hash(a64, seed=seed), murmur_hash(w64, seed=seed), more='real64 1d vs words, seed 17')
+  call check(error, murmur_hash(reshape(a64, [4, 6]), seed=seed), murmur_hash(a64, seed=seed), &
+             more='real64 2d, seed 17')
+  call check(error, murmur_hash(reshape(a64, [2, 3, 4]), seed=seed), murmur_hash(a64, seed=seed), &
+             more='real64 3d, seed 17')
+  call check(error, murmur_hash(reshape(a64, [2, 3, 2, 2]), seed=seed), murmur_hash(a64, seed=seed), &
+             more='real64 4d, seed 17')
 end subroutine test_rank_independence
 
-!> Repeated calls with the same data give the same hash.
+!> The hash of an array of reals is a fixed value, with and without a seed.  The reference values were computed
+!! with an independent transcription of the reference algorithm, which reproduces the published vectors.
 subroutine test_determinism(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   real(real64) :: a(5) ! Test data [arbitrary]
 
   a = [0.1_real64, 0.2_real64, 0.3_real64, 4.0e8_real64, -5.0e-8_real64]
-  call check(error, murmur_hash(a, seed=3_int32), murmur_hash(a, seed=3_int32), more='repeat call with a seed')
-  call check(error, murmur_hash(a), murmur_hash(a), more='repeat call without a seed')
+  call check(error, murmur_hash(a, seed=3_int32), int(z'3AB2ADAD', kind=int32), more='reference value with seed 3')
+  call check(error, murmur_hash(a), int(z'3D3F0F78', kind=int32), more='reference value without a seed')
 end subroutine test_determinism
 
 !> Omitting the seed is the same as a seed of zero.
