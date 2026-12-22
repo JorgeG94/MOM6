@@ -71,6 +71,7 @@ set(MOM6_TWO_RANK_TESTS
   test_MOM_file_parser
   test_MOM_checksums
   test_MOM_coms_more
+  test_reproducing_sum
 )
 
 # The wrapper script removes the transient files a test writes to its working
