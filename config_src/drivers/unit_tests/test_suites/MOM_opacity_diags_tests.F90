@@ -169,7 +169,7 @@ subroutine test_manizza_diags(error)
   nz = fx%GV%ke
   allocate(chl(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
   do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied ; chl(i,j) = chl_at(i, j, fx) ; enddo ; enddo
-  call enable_averaging(dt_s * fx%US%s_to_T, set_time(post_secs), fx%diag)
+  call enable_averaging(dt_s, set_time(post_secs), fx%diag)
   call set_opacity(optics, sw_total, no_sw, no_sw, no_sw, no_sw, fx%G, fx%GV, fx%US, CS, chl_2d=chl)
   sw_on = optics%sw_pen_band ; op_on = optics%opacity_band
   CS%id_sw_pen = -1 ; CS%id_sw_vis_pen = -1 ; CS%id_opacity(:) = -1
@@ -217,7 +217,7 @@ subroutine test_single_exp_diags(error)
              'EXP_OPACITY_SCHEME = "SINGLE_EXP"', 'PEN_SW_SCALE = 20.0', 'PEN_SW_FRAC = 0.4', 'PEN_SW_NBANDS = 1'], &
              1, CS, optics, sw_total, no_sw)
   nz = fx%GV%ke
-  call enable_averaging(dt_s * fx%US%s_to_T, set_time(post_secs), fx%diag)
+  call enable_averaging(dt_s, set_time(post_secs), fx%diag)
   call set_opacity(optics, sw_total, no_sw, no_sw, no_sw, no_sw, fx%G, fx%GV, fx%US, CS)
   sw_on = optics%sw_pen_band ; op_on = optics%opacity_band
   CS%id_sw_pen = -1 ; CS%id_sw_vis_pen = -1 ; CS%id_opacity(:) = -1
@@ -260,7 +260,7 @@ subroutine test_opaque_diags(error)
              'EXP_OPACITY_SCHEME = "SINGLE_EXP"', 'PEN_SW_SCALE = 0.0', 'PEN_SW_NBANDS = 1'], &
              1, CS, optics, sw_total, no_sw)
   nz = fx%GV%ke
-  call enable_averaging(dt_s * fx%US%s_to_T, set_time(post_secs), fx%diag)
+  call enable_averaging(dt_s, set_time(post_secs), fx%diag)
   call set_opacity(optics, sw_total, no_sw, no_sw, no_sw, no_sw, fx%G, fx%GV, fx%US, CS)
   sw_on = optics%sw_pen_band ; op_on = optics%opacity_band
   CS%id_sw_pen = -1 ; CS%id_sw_vis_pen = -1 ; CS%id_opacity(:) = -1
