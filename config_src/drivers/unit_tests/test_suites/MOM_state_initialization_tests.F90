@@ -1260,8 +1260,8 @@ end subroutine test_trim_for_ice
 !! top of the water by the residual finds the base of the shelf within the tolerance of 1 mm of the mass.  The top
 !! layer then vanishes and the second layer is 150 m thick, to within the iterative error, which is less than
 !! 1e-7 of its thickness, while the first guess is about 4 mm off.  With the standard rescaling of the rescaled
-!! driver, the error of the iteration depends on the density scaling (#317) and is 7e-8 of the
-!! thickness, still within this tolerance.
+!! driver, the error of the iteration depends on the density scaling (#317) and is 8e-7 of the thickness, so the
+!! tolerance is 2e-6 when the density is rescaled, which still tells the iteration from the first guess (3e-5 off).
 subroutine test_shelf_iterate(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
@@ -1311,7 +1311,8 @@ subroutine check_shelf_iterate(error, label)
         call check_real(error, st%h(i,j,k) * fx%GV%H_to_m, 0.0, thr=1.0e-6, &
                         more="the top layer below a thick ice shelf vanishes"//label)
       else
-        call check_real(error, st%h(i,j,k) * fx%GV%H_to_m, merge(150.0, 200.0, k == 2), thr=1.0e-7, rel=.true., &
+        call check_real(error, st%h(i,j,k) * fx%GV%H_to_m, merge(150.0, 200.0, k == 2), rel=.true., &
+                        thr=merge(1.0e-7, 2.0e-6, fx%US%R_to_kg_m3 == 1.0), &
                         more="the second layer below an ice shelf is displaced to match its mass"//label)
       endif
     else

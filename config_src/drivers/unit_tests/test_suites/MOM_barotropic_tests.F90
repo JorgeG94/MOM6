@@ -1351,7 +1351,9 @@ end subroutine test_standing_wave_cont
 
 
 !> Options that change the work that the solver does but not the standing wave, or only by the small effect of the
-!! sea surface height on the face areas.
+!! sea surface height on the face areas.  Whether the equations are Boussinesq is set by the shared vertical grid,
+!! not by the parameters of a case, so test_MOM_barotropic_nonbous runs all of these cases in the non-Boussinesq
+!! equations, which use the column mass, and the other drivers run them in the Boussinesq equations.
 subroutine test_standing_wave_options(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
@@ -1369,9 +1371,6 @@ subroutine test_standing_wave_options(error)
   call standing_wave(error, "bt_wave_dyn", [character(len=60) :: 'DT_BT_FILTER = 0.0', 'BT_PROJECT_VELOCITY = False', &
                      'DYNAMIC_SURFACE_PRESSURE = True', 'ICE_LENGTH_DYN_PSURF = 100000.0'], &
                      0.2, .false., .false., dyn_frac=0.3)
-  ! The non-Boussinesq equations use the column mass, with the same wave.
-  call standing_wave(error, "bt_wave_nonbous", [character(len=60) :: 'DT_BT_FILTER = 0.0', &
-                     'BT_PROJECT_VELOCITY = False', 'BOUSSINESQ = False'], 0.2, .false., .false.)
   ! A scalar self-attraction and loading of 0.1 reduces the geopotential response to the sea surface height by a
   ! tenth, or increases it by a tenth with the sign convention that the parameter BAROTROPIC_TIDAL_SAL_BUG retains.
   call standing_wave(error, "bt_wave_sal", [character(len=60) :: 'DT_BT_FILTER = 0.0', 'BT_PROJECT_VELOCITY = False', &
@@ -1387,14 +1386,11 @@ subroutine test_standing_wave_options(error)
                      'BT_USE_VISC_REM_U_UH0 = True', 'ADJUST_BT_CONT = True', 'BT_PROJECT_VELOCITY = False'], &
                      0.2, .false., .false., 2)
   ! Non-blocking halo updates, which start the halo updates and complete them after other work, do not change the
-  ! waves: with the face areas from the depths, with a BT_cont_type, in the non-Boussinesq equations, and with the
-  ! diagnostics posted.
+  ! waves: with the face areas from the depths, and with a BT_cont_type and the diagnostics posted.
   call standing_wave(error, "bt_wave_nonblock", [character(len=60) :: 'DT_BT_FILTER = 0.0', &
                      'BT_PROJECT_VELOCITY = False'], 0.2, .false., .false., nonblocking=.true.)
   call standing_wave(error, "bt_wave_nonblock_cont", [character(len=60) :: 'DT_BT_FILTER = 0.0', &
                      'BT_PROJECT_VELOCITY = False'], 0.2, .false., .false., 1, nonblocking=.true., averaging=.true.)
-  call standing_wave(error, "bt_wave_nonblock_nb", [character(len=60) :: 'DT_BT_FILTER = 0.0', &
-                     'BT_PROJECT_VELOCITY = False', 'BOUSSINESQ = False'], 0.2, .false., .false., nonblocking=.true.)
 end subroutine test_standing_wave_options
 
 !> A flow on an f-plane that is in geostrophic balance with a sea surface height that varies in y, which has a
