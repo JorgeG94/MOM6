@@ -8,14 +8,24 @@
 !! The tests run on the shared grid of the test fixture, with columns of five layers of different thicknesses and
 !! tracer concentrations that vary between layers and columns.  The implicit solution of the vertical diffusion
 !! is compared with a dense solution of the same linear system, which is built from the documented balance of each
-!! layer, (h_k + e_k + e_{k+1}) T_k - e_k T_{k-1} - e_{k+1} T_{k+1} = h_k T_k(old), where e_K is the mixing
+!! layer, (h_k + ea_k + eb_k) T_k - ea_k T_{k-1} - eb_k T_{k+1} = h_k T_k(old), where ea_k and eb_k are the
+!! water that layer k entrains from the layers above and below it (ea_1 enters through the surface and eb_n through
+!! the bottom, both without tracer), or, in the Eulerian form, ea_k = e_K and eb_k = e_{K+1} with e_K the mixing
 !! across interface K.  Sinking adds an upwind transport that is implicit as well, with the sinking distance
 !! s_K = min(s, s_{K+1} + h_k) at interface K, and so a term s_{K+1} T_k - s_K T_{k-1} in the balance of layer k.
 !! Conservation, the maximum principle, the response to surface and bottom fluxes and two-layer closed forms are
-!! also checked.  The boundary fluxes are checked against hand calculations of the dilution or concentration of
-!! the surface layer by precipitation and evaporation, and of the distribution of evaporation over thin layers.
+!! also checked, with entrainment that differs on the two sides of an interface, massless layers, sinking into a
+!! bottom reservoir, land columns and fluxes that differ between columns.  The boundary fluxes are checked against
+!! hand calculations of the dilution or concentration of the surface layer by precipitation and evaporation, and
+!! of the distribution of evaporation over thin, massless and CFL-limited layers.
 !! Inputs are set in MKS units and converted to model units, and results are converted back to MKS units, so
 !! that running the suite with dimensional rescaling tests dimensional consistency.
+!!
+!! Tests in collect_known_bug_tests check the intended behavior where the code has known bugs, so they fail on
+!! purpose until the bugs are fixed: tracer_vertdiff and tracer_vertdiff_Eulerian do not conserve the tracer when
+!! water enters through the surface (ea_1 or e_1 not 0) without sinking (#347), and
+!! applyTracerBoundaryFluxesInOut changes the tracer by roundoff in layers that no water leaves
+!! (#349).  The test driver test_MOM_tracer_diabatic_known_bugs runs them.
 module MOM_tracer_diabatic_tests
 
 use MOM_forcing_type, only : forcing
@@ -26,7 +36,7 @@ use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
 
-public :: collect_tests, collect_single_layer_tests, solve_dense
+public :: collect_tests, collect_single_layer_tests, collect_known_bug_tests, solve_dense
 
 real, parameter :: h0_m(5) = [100.0, 60.0, 150.0, 40.0, 200.0] !< The thicknesses of the layers of the first column [m]
 real, parameter :: e0_m(2:5) = [3.0, 1.0, 5.0, 2.0] !< The mixing across interfaces 2 to 5 in the first column [m]
@@ -47,12 +57,21 @@ subroutine collect_tests(tests)
     new_unittest("surface and bottom fluxes change the content by flux times time", test_fluxes), &
     new_unittest("sinking is an implicit upwind transport", test_sinking), &
     new_unittest("sinking into a bottom reservoir conserves content", test_reservoir), &
+    new_unittest("sinking by more than the column into a bottom reservoir, with a land column", &
+                 test_deep_reservoir), &
+    new_unittest("entrainment that differs on the two sides of an interface agrees with the implicit solution", &
+                 test_unequal_entrainment), &
+    new_unittest("massless layers keep their concentrations or take those of the implicit solution", test_massless), &
+    new_unittest("surface and bottom fluxes that differ between columns are applied to their own columns", &
+                 test_varying_fluxes), &
     new_unittest("Eulerian mixing agrees with the entrainment form", test_eulerian), &
     new_unittest("land columns are not changed", test_land), &
     new_unittest("precipitation dilutes the surface layer", test_dilution), &
     new_unittest("evaporation concentrates the surface layer", test_evaporation), &
     new_unittest("evaporation is applied to deeper layers when the surface layer is thin", test_thin_layers), &
     new_unittest("evaporation is limited by the CFL fraction", test_cfl_limit), &
+    new_unittest("rain and evaporation in one step, over thin, massless, CFL-limited and land columns", &
+                 test_rain_and_evaporation), &
     new_unittest("boundary fluxes can leave the thicknesses unchanged or be absent", test_update_h), &
     new_unittest("evaporation of more than the column grounds out", test_grounding) ]
 end subroutine collect_tests
@@ -63,6 +82,18 @@ subroutine collect_single_layer_tests(tests)
 
   tests = [ new_unittest("a single layer is left unchanged", test_single_layer) ]
 end subroutine collect_single_layer_tests
+
+!> Collect the tests of the intended behavior where the code has known bugs.  These tests fail on purpose until
+!! the bugs are fixed, and they are run by their own driver so that the main drivers stay green.
+subroutine collect_known_bug_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ &
+    new_unittest("water entering through the surface without sinking conserves the tracer (#347)", &
+                 test_surface_entrainment_bug), &
+    new_unittest("no fresh water leaves a uniform tracer exactly unchanged (#349)", &
+                 test_no_fresh_water_bug) ]
+end subroutine collect_known_bug_tests
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Helpers
@@ -101,7 +132,9 @@ end function solve_dense
 !> The layer thicknesses, mixing and tracer concentrations of the columns in model units.  The thicknesses and the
 !! mixing of column (i,j) are those of the first column times 1 + 0.1 (i - isc) + 0.05 (j - jsc), and the tracer
 !! is tr0 + 0.5 (i - isc) - 0.25 (j - jsc).  The mixing is the same across an interface for the layers on both
-!! sides, ea(k) = eb(k-1), as it has to be for the content of a column to be conserved.
+!! sides, ea(k) = eb(k-1), with ea(1) = eb(nz) = 0, so the thicknesses do not change and the content of a column
+!! with these thicknesses is conserved.  (For any ea and eb the content is conserved with the new thicknesses
+!! h(k) + ea(k) + eb(k) - eb(k-1) - ea(k+1), see new_thickness and test_unequal_entrainment.)
 subroutine set_columns(fx, h, tr, ea, eb)
   type(test_fixture_type), intent(in)  :: fx !< The model setup
   real, allocatable,       intent(out) :: h(:,:,:)  !< The layer thicknesses [H ~> m or kg m-2]
@@ -129,12 +162,13 @@ subroutine set_columns(fx, h, tr, ea, eb)
 end subroutine set_columns
 
 !> The tracer concentrations of a column after an implicit step in which the balance of layer k is
-!! (h_k + s_{k+1} + e_k + e_{k+1}) T_k - (s_k + e_k) T_{k-1} - e_{k+1} T_{k+1} = h_k T_k(old) + the sources.
-function column_solution(h, tr, e, sink, src_top, src_bot) result(tr_new)
+!! (h_k + s_{k+1} + ea_k + eb_k) T_k - (s_k + ea_k) T_{k-1} - eb_k T_{k+1} = h_k T_k(old) + the sources,
+!! where the water ea_1 that enters through the surface and eb_n that enters through the bottom bring no tracer.
+function column_solution(h, tr, ea, eb, sink, src_top, src_bot) result(tr_new)
   real, intent(in) :: h(:)    !< The layer thicknesses [H ~> m or kg m-2]
   real, intent(in) :: tr(:)   !< The concentrations before the step [conc]
-  real, intent(in) :: e(:)    !< The mixing across the interfaces, of which e(1) and e(n+1) are not used
-                              !! [H ~> m or kg m-2]
+  real, intent(in) :: ea(:)   !< The water entrained from the layer above [H ~> m or kg m-2]
+  real, intent(in) :: eb(:)   !< The water entrained from the layer below [H ~> m or kg m-2]
   real, intent(in) :: sink(:) !< The sinking distances at the interfaces, of which sink(1) is not used
                               !! [H ~> m or kg m-2]
   real, intent(in) :: src_top !< The time-integrated source of the tracer in the top layer [conc H ~> conc m]
@@ -147,11 +181,9 @@ function column_solution(h, tr, e, sink, src_top, src_bot) result(tr_new)
 
   n = size(h) ; A(:,:) = 0.0
   do k=1,n
-    A(k,k) = h(k) + sink(k+1) + (e(k) + e(k+1))
-    if (k == 1) A(k,k) = h(k) + sink(k+1) + e(k+1)
-    if (k == n) A(k,k) = h(k) + sink(k+1) + e(k)
-    if (k > 1) A(k,k-1) = -(sink(k) + e(k))
-    if (k < n) A(k,k+1) = -e(k+1)
+    A(k,k) = h(k) + sink(k+1) + (ea(k) + eb(k))
+    if (k > 1) A(k,k-1) = -(sink(k) + ea(k))
+    if (k < n) A(k,k+1) = -eb(k)
     b(k) = h(k) * tr(k)
   enddo
   b(1) = b(1) + src_top ; b(n) = b(n) + src_bot
@@ -177,13 +209,46 @@ function sink_distances(h, s, reservoir) result(sink)
   endif
 end function sink_distances
 
-!> The interface mixing of a column, from the mixing with the layer above, e_K = ea(k=K), with e(1) = e(n+1) = 0
-function interface_mixing(ea) result(e)
-  real, intent(in) :: ea(:) !< The mixing with the layer above [H ~> m or kg m-2]
-  real :: e(size(ea)+1) !< The mixing across the interfaces [H ~> m or kg m-2]
+!> The thicknesses of a column after the entrainment, h(k) + ea(k) + eb(k) - eb(k-1) - ea(k+1), in which the water
+!! ea(1) enters through the surface and eb(n) through the bottom.  The content of the column with these thicknesses
+!! is conserved by the entrainment.
+function new_thickness(h, ea, eb) result(h_new)
+  real, intent(in) :: h(:)  !< The layer thicknesses before the entrainment [H ~> m or kg m-2]
+  real, intent(in) :: ea(:) !< The water entrained from the layer above [H ~> m or kg m-2]
+  real, intent(in) :: eb(:) !< The water entrained from the layer below [H ~> m or kg m-2]
+  real :: h_new(size(h)) !< The layer thicknesses after the entrainment [H ~> m or kg m-2]
+  integer :: k, n
 
-  e(1) = 0.0 ; e(2:size(ea)) = ea(2:size(ea)) ; e(size(ea)+1) = 0.0
-end function interface_mixing
+  n = size(h)
+  do k=1,n
+    h_new(k) = h(k) + (ea(k) + eb(k))
+    if (k > 1) h_new(k) = h_new(k) - eb(k-1)
+    if (k < n) h_new(k) = h_new(k) - ea(k+1)
+  enddo
+end function new_thickness
+
+!> Set entrainment that differs on the two sides of each interface and that varies between columns, with water
+!! that enters through the surface (ea(1)) if surface is true and through the bottom (eb(nz)).  The entrainment of
+!! column (i,j) is that of the first column times 1 + 0.1 (i - isc) + 0.05 (j - jsc).
+subroutine set_unequal_entrainment(fx, ea, eb, surface)
+  type(test_fixture_type), intent(in)    :: fx !< The model setup
+  real,                    intent(inout) :: ea(:,:,:) !< The water entrained from the layer above [H ~> m or kg m-2]
+  real,                    intent(inout) :: eb(:,:,:) !< The water entrained from the layer below [H ~> m or kg m-2]
+  logical,                 intent(in)    :: surface !< If true, water enters through the surface
+  ! Local variables
+  real, parameter :: ea_m(5) = [0.5, 3.0, 0.4, 6.0, 2.5] !< The entrainment from above in the first column [m]
+  real, parameter :: eb_m(5) = [1.5, 2.0, 4.0, 0.7, 0.8] !< The entrainment from below in the first column [m]
+  real :: sc ! The factor that varies the columns [nondim]
+  integer :: i, j, k
+
+  do j=1,size(ea,2) ; do i=1,size(ea,1)
+    sc = 1.0 + 0.1*real(i-1+fx%G%isd-fx%G%isc) + 0.05*real(j-1+fx%G%jsd-fx%G%jsc)
+    do k=1,size(ea,3)
+      ea(i,j,k) = (sc * ea_m(k)) * fx%GV%m_to_H ; eb(i,j,k) = (sc * eb_m(k)) * fx%GV%m_to_H
+    enddo
+    if (.not.surface) ea(i,j,1) = 0.0
+  enddo ; enddo
+end subroutine set_unequal_entrainment
 
 !> The content of tracer in a column in MKS units, in conc m (Boussinesq) or conc kg m-2
 real function content(fx, h, tr, i, j)
@@ -209,13 +274,15 @@ real function rho_ref(fx)
 end function rho_ref
 
 !> Check the tracers of all columns against a column solution computed with the given inputs
-subroutine check_columns(error, fx, h, tr_old, tr_new, ea, sink_in, src_top, src_bot, label)
+subroutine check_columns(error, fx, h, tr_old, tr_new, ea, eb, sink_in, src_top, src_bot, label)
   type(error_type), allocatable, intent(inout) :: error !< Accumulated failures for the test
   type(test_fixture_type),       intent(in)    :: fx    !< The model setup
   real,                          intent(in)    :: h(:,:,:)      !< The layer thicknesses [H ~> m or kg m-2]
   real,                          intent(in)    :: tr_old(:,:,:) !< The concentrations before the step [conc]
   real,                          intent(in)    :: tr_new(:,:,:) !< The concentrations after the step [conc]
-  real,                          intent(in)    :: ea(:,:,:)     !< The mixing with the layer above
+  real,                          intent(in)    :: ea(:,:,:)     !< The water entrained from the layer above
+                                                                !! [H ~> m or kg m-2]
+  real,                          intent(in)    :: eb(:,:,:)     !< The water entrained from the layer below
                                                                 !! [H ~> m or kg m-2]
   real,                          intent(in)    :: sink_in       !< The sinking distance in a step, or a negative
                                                                 !! number for no sinking [H ~> m or kg m-2]
@@ -226,7 +293,6 @@ subroutine check_columns(error, fx, h, tr_old, tr_new, ea, sink_in, src_top, src
   character(len=*),              intent(in)    :: label         !< A description of the case
   ! Local variables
   real :: sink(size(h,3)+1) ! The sinking distances at the interfaces [H ~> m or kg m-2]
-  real :: e(size(h,3)+1) ! The mixing across the interfaces [H ~> m or kg m-2]
   real :: expect(size(h,3)) ! The expected concentrations [conc]
   integer :: i, j, i0, j0
 
@@ -234,8 +300,8 @@ subroutine check_columns(error, fx, h, tr_old, tr_new, ea, sink_in, src_top, src
   do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
     sink(:) = 0.0
     if (sink_in >= 0.0) sink(:) = sink_distances(h(i-i0,j-j0,:), sink_in, .false.)
-    e = interface_mixing(ea(i-i0,j-j0,:))
-    expect = column_solution(h(i-i0,j-j0,:), tr_old(i-i0,j-j0,:), e, sink, src_top(i-i0,j-j0), src_bot(i-i0,j-j0))
+    expect = column_solution(h(i-i0,j-j0,:), tr_old(i-i0,j-j0,:), ea(i-i0,j-j0,:), eb(i-i0,j-j0,:), sink, &
+                             src_top(i-i0,j-j0), src_bot(i-i0,j-j0))
     call check_real_array(error, tr_new(i-i0,j-j0,:), expect, thr=1.0e-10, more=label)
   enddo ; enddo
 end subroutine check_columns
@@ -275,7 +341,7 @@ subroutine test_vertdiff(error)
   allocate(zero(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
   allocate(tr_old, source=tr)
   call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV)
-  call check_columns(error, fx, h, tr_old, tr, ea, -1.0, zero, zero, "mixing agrees with the implicit solution")
+  call check_columns(error, fx, h, tr_old, tr, ea, eb, -1.0, zero, zero, "mixing agrees with the implicit solution")
   do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
     call check_real(error, content(fx, h, tr, i, j), content(fx, h, tr_old, i, j), thr=1.0e-12, rel=.true., &
                     more="mixing conserves the content of the column")
@@ -372,21 +438,21 @@ subroutine test_fluxes(error)
   ! The sources in H units are the flux times dt divided by rho_ref, converted from m or kg m-2.
   src_sfc(:,:) = (f_sfc * dt_s / rho_ref(fx)) / fx%GV%H_to_MKS
   src_btm(:,:) = (f_btm * dt_s / rho_ref(fx)) / fx%GV%H_to_MKS
-  call check_columns(error, fx, h, tr_old, tr, ea, -1.0, src_sfc, src_btm, "mixing with surface and bottom fluxes")
+  call check_columns(error, fx, h, tr_old, tr, ea, eb, -1.0, src_sfc, src_btm, "mixing with surface and bottom fluxes")
 
   ! Fluxes that are already time integrated, in [conc H], are used as they are.
   tr(:,:,:) = tr_old(:,:,:)
   call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, sfc_flux=src_sfc, btm_flux=src_btm, &
                        convert_flux_in=.false.)
-  call check_columns(error, fx, h, tr_old, tr, ea, -1.0, src_sfc, src_btm, "integrated surface and bottom fluxes")
+  call check_columns(error, fx, h, tr_old, tr, ea, eb, -1.0, src_sfc, src_btm, "integrated surface and bottom fluxes")
 
   ! Only a surface flux, and only a bottom flux
   tr(:,:,:) = tr_old(:,:,:)
   call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, sfc_flux=sfc)
-  call check_columns(error, fx, h, tr_old, tr, ea, -1.0, src_sfc, zero, "mixing with a surface flux")
+  call check_columns(error, fx, h, tr_old, tr, ea, eb, -1.0, src_sfc, zero, "mixing with a surface flux")
   tr(:,:,:) = tr_old(:,:,:)
   call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, btm_flux=btm)
-  call check_columns(error, fx, h, tr_old, tr, ea, -1.0, zero, src_btm, "mixing with a bottom flux")
+  call check_columns(error, fx, h, tr_old, tr, ea, eb, -1.0, zero, src_btm, "mixing with a bottom flux")
   call test_fixture_end(fx)
 end subroutine test_fluxes
 
@@ -433,7 +499,7 @@ subroutine test_sinking(error)
       call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, &
                            sink_rate=rate*fx%US%m_to_Z*fx%US%T_to_s)
       write(label, '("sinking with mixing at ",f5.3," m s-1")') rate
-      call check_columns(error, fx, h, tr_old, tr, ea, s, zero, zero, trim(label))
+      call check_columns(error, fx, h, tr_old, tr, ea, eb, s, zero, zero, trim(label))
     endif
     do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
       call check_real(error, content(fx, h, tr, i, j), content(fx, h, tr_old, i, j), thr=1.0e-12, rel=.true., &
@@ -445,7 +511,7 @@ subroutine test_sinking(error)
   tr(:,:,:) = tr_old(:,:,:)
   s = (0.004 * dt_s) * fx%GV%m_to_H
   call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, sink_rate=0.004*fx%US%m_to_Z*fx%US%T_to_s)
-  call check_columns(error, fx, h, tr_old, tr, ea, s, zero, zero, "sinking limited by a thin bottom layer")
+  call check_columns(error, fx, h, tr_old, tr, ea, eb, s, zero, zero, "sinking limited by a thin bottom layer")
   call test_fixture_end(fx)
 end subroutine test_sinking
 
@@ -473,7 +539,7 @@ subroutine test_reservoir(error)
                        sink_rate=rate*fx%US%m_to_Z*fx%US%T_to_s)
   do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
     sink = sink_distances(h(i-i0,j-j0,:), s, .true.)
-    expect = column_solution(h(i-i0,j-j0,:), tr_old(i-i0,j-j0,:), interface_mixing(ea(i-i0,j-j0,:)), &
+    expect = column_solution(h(i-i0,j-j0,:), tr_old(i-i0,j-j0,:), ea(i-i0,j-j0,:), eb(i-i0,j-j0,:), &
                              sink, 0.0, 0.0)
     call check_real_array(error, tr(i-i0,j-j0,:), expect, thr=1.0e-10, more="sinking with a bottom reservoir")
     ! The reservoir is in [conc R Z] = [conc kg m-2] in MKS units times R_to_kg_m3 * Z_to_m, and it gains the
@@ -487,6 +553,67 @@ subroutine test_reservoir(error)
   enddo ; enddo
   call test_fixture_end(fx)
 end subroutine test_reservoir
+
+!> With a bottom reservoir the sinking distance is not limited by the thicknesses, so a tracer that sinks 600 m in
+!! a step, more than the whole column, sinks through every interface by 600 m, in the entrainment and the Eulerian
+!! forms.  The reservoir gains s T_n, and the column and the reservoir together conserve the content.  A land
+!! column and its reservoir are not changed.
+subroutine test_deep_reservoir(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  real, allocatable :: h(:,:,:), tr(:,:,:), tr_old(:,:,:), ea(:,:,:), eb(:,:,:) ! The state [H ~> m or kg m-2], [conc]
+  real, allocatable :: tr_e(:,:,:) ! The concentrations from the Eulerian form [conc]
+  real, allocatable :: ent(:,:,:) ! The mixing across interfaces [H ~> m or kg m-2]
+  real, allocatable :: res(:,:), res_e(:,:) ! The tracer in the bottom reservoirs [conc R Z ~> conc kg m-2]
+  real :: sink(6), expect(5), s ! The sinking distances and expected concentrations, [H ~> m or kg m-2] and [conc]
+  real :: lost ! The tracer content that has left the column [conc m or conc kg m-2]
+  real :: mask_save ! The land mask of the land column [nondim]
+  real, parameter :: rate = 0.5 ! The sinking rate, which gives 600 m in a step [m s-1]
+  integer :: i, j, k, i0, j0, iland, jland, iform
+  character(len=10) :: form ! The name of the form that is checked
+
+  call test_fixture_init(fx, "tracer_deep_reservoir")
+  call set_columns(fx, h, tr, ea, eb)
+  allocate(tr_old, source=tr) ; allocate(tr_e, source=tr)
+  allocate(ent(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke+1), source=0.0)
+  do k=2,fx%GV%ke ; ent(:,:,k) = ea(:,:,k) ; enddo
+  allocate(res(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=2.0)
+  allocate(res_e(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=2.0)
+  i0 = fx%G%isd - 1 ; j0 = fx%G%jsd - 1
+  iland = fx%G%iec ; jland = fx%G%jsc
+  mask_save = fx%G%mask2dT(iland,jland) ; fx%G%mask2dT(iland,jland) = 0.0
+  s = (rate * dt_s) * fx%GV%m_to_H
+  call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, btm_reservoir=res, &
+                       sink_rate=rate*fx%US%m_to_Z*fx%US%T_to_s)
+  call tracer_vertdiff_Eulerian(h, ent, dt_s*fx%US%s_to_T, tr_e, fx%G, fx%GV, btm_reservoir=res_e, &
+                                sink_rate=rate*fx%US%m_to_Z*fx%US%T_to_s)
+  fx%G%mask2dT(iland,jland) = mask_save
+  do iform=1,2
+    form = "entrainment" ; if (iform == 2) form = "Eulerian"
+    if (iform == 2) then ; tr(:,:,:) = tr_e(:,:,:) ; res(:,:) = res_e(:,:) ; endif
+    do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+      if ((i == iland) .and. (j == jland)) then
+        call check_real_array(error, tr(i-i0,j-j0,:), tr_old(i-i0,j-j0,:), &
+                              more=trim(form)//" sinking leaves a land column unchanged")
+        call check_real(error, res(i,j), 2.0, thr=0.0, &
+                        more=trim(form)//" sinking leaves the reservoir of a land column unchanged")
+        cycle
+      endif
+      sink = sink_distances(h(i-i0,j-j0,:), s, .true.)
+      expect = column_solution(h(i-i0,j-j0,:), tr_old(i-i0,j-j0,:), ea(i-i0,j-j0,:), eb(i-i0,j-j0,:), &
+                               sink, 0.0, 0.0)
+      call check_real_array(error, tr(i-i0,j-j0,:), expect, thr=1.0e-10, &
+                            more=trim(form)//" sinking of 600 m into a bottom reservoir")
+      lost = (res(i,j) - 2.0) * fx%US%RZ_to_kg_m2
+      call check_real(error, lost, ((s * tr(i-i0,j-j0,5)) * fx%GV%H_to_MKS) * rho_ref(fx), &
+                      thr=1.0e-12, rel=.true., more=trim(form)//" reservoir gains the tracer that sinks out")
+      call check_real(error, content(fx, h, tr, i, j) * rho_ref(fx) + lost, &
+                      content(fx, h, tr_old, i, j) * rho_ref(fx), thr=1.0e-12, rel=.true., &
+                      more=trim(form)//" column and reservoir together conserve the content")
+    enddo ; enddo
+  enddo
+  call test_fixture_end(fx)
+end subroutine test_deep_reservoir
 
 !> Mixing across interfaces in the Eulerian form, with ent(K) the mixing across interface K, is the entrainment form
 !! with ea(k) = ent(k) and eb(k) = ent(k+1), also with sinking, sources and a reservoir.
@@ -589,12 +716,201 @@ subroutine test_land(error)
   call tracer_vertdiff_Eulerian(h, ent, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, btm_reservoir=res, &
                                 sink_rate=0.004*fx%US%m_to_Z*fx%US%T_to_s)
   call check_real_array(error, tr(i-i0,j-j0,:), tr_old(i-i0,j-j0,:), more="Eulerian sinking leaves land unchanged")
+  call check_real(error, res(i,j), 1.0, more="Eulerian sinking leaves the reservoir of a land column unchanged")
+  call check(error, res(i+1,j) /= 1.0, more="Eulerian sinking fills the reservoir of the neighbor of the land column")
   fx%G%mask2dT(i,j) = mask_save
   call test_fixture_end(fx)
 end subroutine test_land
 
+!> Entrainment that differs on the two sides of each interface, with water that enters through the bottom (eb(nz))
+!! and, with sinking, through the surface (ea(1)), agrees with the implicit solution, and conserves the content of
+!! the column with the new thicknesses h(k) + ea(k) + eb(k) - eb(k-1) - ea(k+1), in which the entering water
+!! brings no tracer.  The Eulerian form with mixing through the surface (e(1)) and the bottom (e(nz+1)) is the
+!! entrainment form with ea(k) = e(K) and eb(k) = e(K+1).  Without sinking, water that enters through the surface
+!! is not handled correctly (#347), so here it is only used with sinking, and the case without
+!! sinking is in test_surface_entrainment_bug.
+subroutine test_unequal_entrainment(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  real, allocatable :: h(:,:,:), tr(:,:,:), tr_old(:,:,:), ea(:,:,:), eb(:,:,:) ! The state [H ~> m or kg m-2], [conc]
+  real, allocatable :: h_new(:,:,:) ! The thicknesses after the entrainment [H ~> m or kg m-2]
+  real, allocatable :: ent(:,:,:) ! The mixing across interfaces [H ~> m or kg m-2]
+  real, allocatable :: zero(:,:) ! No sources [conc H ~> conc m]
+  real :: s ! The sinking distance [H ~> m or kg m-2]
+  real, parameter :: rate = 0.004 ! The sinking rate, which gives 4.8 m in a step [m s-1]
+  integer :: i, j, k, icase, i0, j0
+  logical :: sinking, surface, eulerian
+  character(len=80) :: label
+
+  call test_fixture_init(fx, "tracer_unequal_ent")
+  call set_columns(fx, h, tr, ea, eb)
+  allocate(tr_old, source=tr) ; allocate(h_new, source=h)
+  allocate(ent(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke+1), source=0.0)
+  allocate(zero(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  i0 = fx%G%isd - 1 ; j0 = fx%G%jsd - 1
+  s = (rate * dt_s) * fx%GV%m_to_H
+  do icase=1,4
+    ! Cases: 1, entrainment form with sinking; 2, entrainment form without sinking and with no water through the
+    ! surface; 3 and 4, the same in the Eulerian form.
+    sinking = (mod(icase,2) == 1) ; surface = sinking ; eulerian = (icase > 2)
+    call set_unequal_entrainment(fx, ea, eb, surface)
+    if (eulerian) then
+      ! The Eulerian mixing e(K) with e(1) = ea(1) and e(nz+1) = eb(nz), and the equivalent entrainment
+      ent(:,:,1) = ea(:,:,1)
+      do k=2,fx%GV%ke ; ent(:,:,k) = eb(:,:,k-1) ; enddo
+      ent(:,:,fx%GV%ke+1) = eb(:,:,fx%GV%ke)
+      do k=1,fx%GV%ke ; ea(:,:,k) = ent(:,:,k) ; eb(:,:,k) = ent(:,:,k+1) ; enddo
+    endif
+    tr(:,:,:) = tr_old(:,:,:)
+    if (eulerian .and. sinking) then
+      call tracer_vertdiff_Eulerian(h, ent, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, &
+                                    sink_rate=rate*fx%US%m_to_Z*fx%US%T_to_s)
+    elseif (eulerian) then
+      call tracer_vertdiff_Eulerian(h, ent, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV)
+    elseif (sinking) then
+      call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, sink_rate=rate*fx%US%m_to_Z*fx%US%T_to_s)
+    else
+      call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV)
+    endif
+    label = "unequal entrainment" ; if (eulerian) label = "Eulerian mixing through the surface and bottom"
+    if (sinking) label = trim(label)//" with sinking"
+    if (sinking) then
+      call check_columns(error, fx, h, tr_old, tr, ea, eb, s, zero, zero, trim(label))
+    else
+      call check_columns(error, fx, h, tr_old, tr, ea, eb, -1.0, zero, zero, trim(label))
+    endif
+    do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+      h_new(i-i0,j-j0,:) = new_thickness(h(i-i0,j-j0,:), ea(i-i0,j-j0,:), eb(i-i0,j-j0,:))
+      call check_real(error, content(fx, h_new, tr, i, j), content(fx, h, tr_old, i, j), thr=1.0e-12, rel=.true., &
+                      more=trim(label)//" conserves the content with the new thicknesses")
+    enddo ; enddo
+  enddo
+  call test_fixture_end(fx)
+end subroutine test_unequal_entrainment
+
+!> Massless layers (layers 1, 3 and 5) with no mixing keep their concentrations, in both forms.  With sinking by s
+!! and no mixing, the sinking stops at the top of the massless bottom layer, which keeps its concentration, the
+!! massless top layer is emptied, and the massless layer 3 passes on the tracer of layer 2, so T_1 = 0,
+!! T_2 = h_2 T_2(old) / (h_2 + s), T_3 = T_2 and T_4 = T_4(old) + s T_2 / h_4.  With mixing, the massless layers take
+!! the concentrations of the implicit solution, which is well defined as long as the mixing is not zero.
+subroutine test_massless(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  real, allocatable :: h(:,:,:), tr(:,:,:), tr_old(:,:,:), ea(:,:,:), eb(:,:,:) ! The state [H ~> m or kg m-2], [conc]
+  real, allocatable :: ent(:,:,:) ! The mixing across interfaces [H ~> m or kg m-2]
+  real, allocatable :: zero(:,:) ! No sources [conc H ~> conc m]
+  real :: s ! The sinking distance [H ~> m or kg m-2]
+  real :: expect(5) ! The expected concentrations [conc]
+  integer :: i, j, i0, j0
+
+  call test_fixture_init(fx, "tracer_massless")
+  call set_columns(fx, h, tr, ea, eb)
+  h(:,:,1) = 0.0 ; h(:,:,3) = 0.0 ; h(:,:,5) = 0.0
+  allocate(tr_old, source=tr)
+  allocate(ent(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke+1), source=0.0)
+  allocate(zero(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  i0 = fx%G%isd - 1 ; j0 = fx%G%jsd - 1
+  call tracer_vertdiff(h, 0.0*ea, 0.0*eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV)
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    call check_real_array(error, tr(i-i0,j-j0,:), tr_old(i-i0,j-j0,:), thr=1.0e-13, &
+                          more="massless and other layers with no mixing keep their concentrations")
+  enddo ; enddo
+  tr(:,:,:) = tr_old(:,:,:)
+  call tracer_vertdiff_Eulerian(h, ent, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV)
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    call check_real_array(error, tr(i-i0,j-j0,:), tr_old(i-i0,j-j0,:), thr=1.0e-13, &
+                          more="massless layers with no Eulerian mixing keep their concentrations")
+  enddo ; enddo
+  ! Sinking with no mixing
+  tr(:,:,:) = tr_old(:,:,:)
+  s = (0.004 * dt_s) * fx%GV%m_to_H
+  call tracer_vertdiff(h, 0.0*ea, 0.0*eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, &
+                       sink_rate=0.004*fx%US%m_to_Z*fx%US%T_to_s)
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    expect(1) = 0.0
+    expect(2) = h(i-i0,j-j0,2) * tr_old(i-i0,j-j0,2) / (h(i-i0,j-j0,2) + s)
+    expect(3) = expect(2)
+    expect(4) = tr_old(i-i0,j-j0,4) + s * expect(2) / h(i-i0,j-j0,4)
+    expect(5) = tr_old(i-i0,j-j0,5)
+    call check_real_array(error, tr(i-i0,j-j0,:), expect, thr=1.0e-12, more="sinking through massless layers")
+  enddo ; enddo
+  ! Sinking with mixing
+  tr(:,:,:) = tr_old(:,:,:)
+  call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, sink_rate=0.004*fx%US%m_to_Z*fx%US%T_to_s)
+  call check_columns(error, fx, h, tr_old, tr, ea, eb, s, zero, zero, "sinking and mixing with massless layers")
+  ! With mixing, the massless layers take the concentrations of the implicit solution.
+  tr(:,:,:) = tr_old(:,:,:)
+  call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV)
+  call check_columns(error, fx, h, tr_old, tr, ea, eb, -1.0, zero, zero, "mixing with massless layers")
+  call test_fixture_end(fx)
+end subroutine test_massless
+
+!> Surface and bottom fluxes that differ between columns, in both forms and with or without conversion from a mass
+!! flux, are applied to their own columns: each column agrees with its implicit solution with its own sources.
+subroutine test_varying_fluxes(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  real, allocatable :: h(:,:,:), tr(:,:,:), tr_old(:,:,:), ea(:,:,:), eb(:,:,:) ! The state [H ~> m or kg m-2], [conc]
+  real, allocatable :: ent(:,:,:) ! The mixing across interfaces [H ~> m or kg m-2]
+  real, allocatable :: sfc(:,:), btm(:,:) ! The fluxes [conc R Z T-1 ~> conc kg m-2 s-1]
+  real, allocatable :: src_sfc(:,:), src_btm(:,:) ! The time-integrated sources [conc H ~> conc m]
+  real :: f_sfc, f_btm ! The surface and bottom fluxes of a column [conc kg m-2 s-1]
+  real :: change ! The change in the content of a column [conc m or conc kg m-2]
+  integer :: i, j, k, i0, j0, icase
+  character(len=60) :: label
+
+  call test_fixture_init(fx, "tracer_varying_fluxes")
+  call set_columns(fx, h, tr, ea, eb)
+  allocate(tr_old, source=tr)
+  allocate(ent(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke+1), source=0.0)
+  do k=2,fx%GV%ke ; ent(:,:,k) = ea(:,:,k) ; enddo
+  allocate(sfc(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  allocate(btm(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  allocate(src_sfc(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  allocate(src_btm(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  i0 = fx%G%isd - 1 ; j0 = fx%G%jsd - 1
+  do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    ! The fluxes vary differently in i and j, and the bottom flux changes sign between columns.
+    f_sfc = 2.0e-3 * (1.0 + 0.3*real(i-fx%G%isc) + 0.7*real(j-fx%G%jsc))
+    f_btm = 1.0e-3 * (0.25*real(i-fx%G%isc) - 0.4*real(j-fx%G%jsc) - 0.3)
+    sfc(i,j) = f_sfc * fx%US%kg_m2s_to_RZ_T ; btm(i,j) = f_btm * fx%US%kg_m2s_to_RZ_T
+    src_sfc(i,j) = (f_sfc * dt_s / rho_ref(fx)) / fx%GV%H_to_MKS
+    src_btm(i,j) = (f_btm * dt_s / rho_ref(fx)) / fx%GV%H_to_MKS
+  enddo ; enddo
+  do icase=1,4
+    tr(:,:,:) = tr_old(:,:,:)
+    select case (icase)
+      case (1)
+        label = "fluxes that differ between columns"
+        call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, sfc_flux=sfc, btm_flux=btm)
+      case (2)
+        label = "integrated fluxes that differ between columns"
+        call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, sfc_flux=src_sfc, btm_flux=src_btm, &
+                             convert_flux_in=.false.)
+      case (3)
+        label = "Eulerian fluxes that differ between columns"
+        call tracer_vertdiff_Eulerian(h, ent, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, sfc_flux=sfc, btm_flux=btm)
+      case (4)
+        label = "Eulerian integrated fluxes that differ between columns"
+        call tracer_vertdiff_Eulerian(h, ent, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV, sfc_flux=src_sfc, &
+                                      btm_flux=src_btm, convert_flux_in=.false.)
+    end select
+    call check_columns(error, fx, h, tr_old, tr, ea, eb, -1.0, src_sfc, src_btm, trim(label))
+    do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+      change = content(fx, h, tr, i, j) - content(fx, h, tr_old, i, j)
+      call check_real(error, change, (src_sfc(i,j) + src_btm(i,j)) * fx%GV%H_to_MKS, thr=1.0e-11, &
+                      more=trim(label)//": the content changes by the fluxes of the column")
+    enddo ; enddo
+  enddo
+  call test_fixture_end(fx)
+end subroutine test_varying_fluxes
+
 ! ----------------------------------------------------------------------------------------------------------------
 !  Boundary fluxes
+!
+!  These tests call applyTracerBoundaryFluxesInOut from a single thread, so they cannot see that, with OpenMP,
+!  IforcingDepthScale is shared between the threads although it is set in the loop over j, so that a thread can use
+!  the value of another column (#348, similar to #220 in applyBoundaryFluxesInOut).
 ! ----------------------------------------------------------------------------------------------------------------
 
 !> Set the thicknesses and concentrations of a state with thicknesses h0_m and concentrations tr0, uniform in the
@@ -772,6 +1088,72 @@ subroutine test_cfl_limit(error)
   call test_fixture_end(fx)
 end subroutine test_cfl_limit
 
+!> Rain and evaporation in the same step, with fluxes that are proportional to a factor q = 1 + 0.1 (i - isc) +
+!! 0.05 (j - jsc) of the column, as are the thicknesses q [0.5, 0, 2, 40, 200] m, so that the concentrations are the
+!! same in every column but come out wrong if a column used the fluxes of another one.  With a minimum forcing depth
+!! of 0, rain P = 0.1 q m that brings 0.2 q conc m of tracer, and evaporation E = 1.5 q m that takes out
+!! F = -7.5 q conc m, the top layer first becomes 0.6 q m thick, then takes 0.4 of the evaporation, which is more
+!! than the CFL limit of 0.4 of its thickness, so it loses 0.24 q m.  The massless layer 2 loses nothing and keeps
+!! its concentration.  Layer 3 would take all of the remaining 1.26 q m but is limited to 0.8 q m, and layer 4 takes
+!! the last 0.46 q m.  The tracer leaves with the water, so each layer loses the fraction F dh / E of the tracer.
+!! A land column is not changed.
+subroutine test_rain_and_evaporation(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(forcing) :: fl ! The fluxes of fresh water
+  real, allocatable :: h(:,:,:), tr(:,:,:) ! The state [H ~> m or kg m-2] and [conc]
+  real, allocatable :: in_flux(:,:), out_flux(:,:) ! The tracer that enters and leaves [conc H ~> conc m]
+  real, allocatable :: h_old(:,:,:) ! The thicknesses before the step [H ~> m or kg m-2]
+  real, parameter :: hq(5) = [0.5, 0.0, 2.0, 40.0, 200.0] ! The thicknesses of a column divided by q [m]
+  real, parameter :: h_exp(5) = [0.36, 0.0, 1.2, 39.54, 200.0] ! The expected thicknesses divided by q [m]
+  real :: tr_exp(5) ! The expected concentrations [conc]
+  real :: q ! The factor of the column [nondim]
+  real :: mask_save ! The land mask of the land column [nondim]
+  integer :: i, j, k, i0, j0, iland, jland
+
+  call test_fixture_init(fx, "tracer_rain_evap")
+  call set_boundary_state(fx, h, tr, fl, 0.0, 0.0)
+  allocate(in_flux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  allocate(out_flux(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    q = 1.0 + 0.1*real(i-fx%G%isc) + 0.05*real(j-fx%G%jsc)
+    do k=1,5 ; h(i,j,k) = (q * hq(k)) * fx%GV%m_to_H ; enddo
+    fl%netMassIn(i,j) = (0.1 * q) * fx%GV%m_to_H ; fl%netMassOut(i,j) = -(1.5 * q) * fx%GV%m_to_H
+    in_flux(i,j) = (0.2 * q) * fx%GV%m_to_H ; out_flux(i,j) = -(7.5 * q) * fx%GV%m_to_H
+  enddo ; enddo
+  allocate(h_old, source=h)
+  tr_exp(1) = (0.5*tr0(1) + 0.2 - 7.5*0.24/1.5) / 0.36
+  tr_exp(2) = tr0(2)
+  tr_exp(3) = (2.0*tr0(3) - 7.5*0.8/1.5) / 1.2
+  tr_exp(4) = (40.0*tr0(4) - 7.5*0.46/1.5) / 39.54
+  tr_exp(5) = tr0(5)
+  i0 = fx%G%isd - 1 ; j0 = fx%G%jsd - 1
+  iland = fx%G%isc + 1 ; jland = fx%G%jsc + 1
+  mask_save = fx%G%mask2dT(iland,jland) ; fx%G%mask2dT(iland,jland) = 0.0
+  call applyTracerBoundaryFluxesInOut(fx%G, fx%GV, tr, dt_s*fx%US%s_to_T, fl, h, 0.4, 0.0, &
+                                      in_flux_optional=in_flux, out_flux_optional=out_flux)
+  fx%G%mask2dT(iland,jland) = mask_save
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    q = 1.0 + 0.1*real(i-fx%G%isc) + 0.05*real(j-fx%G%jsc)
+    if ((i == iland) .and. (j == jland)) then
+      call check_real_array(error, h(i-i0,j-j0,:), h_old(i-i0,j-j0,:), more="a land column keeps its thicknesses")
+      call check_real_array(error, tr(i-i0,j-j0,:), tr0, more="a land column keeps its concentrations")
+      cycle
+    endif
+    do k=1,5
+      call check_real(error, h(i-i0,j-j0,k) * fx%GV%H_to_MKS, q * h_exp(k), thr=1.0e-12*q, &
+                      more="thickness after rain and evaporation")
+    enddo
+    ! The layers that lose no water (2 and 5) can change by roundoff (#349), which is why
+    ! a tolerance is used for them; test_no_fresh_water_bug checks that they do not change at all.
+    call check_real_array(error, tr(i-i0,j-j0,:), tr_exp, thr=1.0e-12, &
+                          more="concentrations after rain and evaporation")
+    call check_real(error, content(fx, h, tr, i, j), q * (sum(tr0 * hq) + 0.2 - 7.5), thr=1.0e-12, rel=.true., &
+                    more="the content changes by the tracer that comes in with the rain and leaves with evaporation")
+  enddo ; enddo
+  call test_fixture_end(fx)
+end subroutine test_rain_and_evaporation
+
 !> With update_h false the concentrations change but the thicknesses do not, and when the fluxes are not associated
 !! nothing changes.
 subroutine test_update_h(error)
@@ -801,9 +1183,13 @@ subroutine test_update_h(error)
 end subroutine test_update_h
 
 !> Evaporation of more water than there is in a column cannot be supplied, so the tracer that is to leave with it
-!! is left over and is reported as a grounding in a message, which is not checked here, as the amount that is
-!! left over is not returned.  Thicknesses stay non-negative, the tracer stays finite, and every column grounds
-!! (12 columns is more than the five that are reported individually).
+!! is left over and is reported as a grounding.  The report cannot be checked here: applyTracerBoundaryFluxesInOut
+!! returns nothing about the groundings (neither their number, nor where they are, nor the amount left over), and
+!! only writes them in WARNING messages, which a unit test cannot capture.  So a change that never reports a
+!! grounding, or reports it wrongly, passes this test.  Thicknesses stay non-negative, the tracer stays finite, and
+!! every column grounds (12 columns is more than the five that are reported individually, so the last message,
+!! about the groundings that remain, is written too; that message names the wrong file, MOM_tracer_vertical.F90,
+!! #349).
 subroutine test_grounding(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -845,5 +1231,98 @@ subroutine test_single_layer(error)
   call check_real(error, tr(fx%G%isc-i0,fx%G%jsc-j0,1), 5.0, more="a single layer is not mixed in the Eulerian form")
   call test_fixture_end(fx)
 end subroutine test_single_layer
+
+!> Water that enters through the surface without sinking (ea(1) not 0 in tracer_vertdiff, e(1) not 0 in
+!! tracer_vertdiff_Eulerian) should give the implicit solution and conserve the content with the new thicknesses,
+!! as it does with sinking (test_unequal_entrainment).  It does not: without sinking the elimination of the first
+!! layer uses d1 = h_1 b1 where it needs (h_1 + ea_1) b1 = 1 - c1 (#347).  In the example of
+!! the review, layers of 2, 2, 5, 10 and 20 m with mixing of 5, 5, 1 and 0.1 m, a uniform concentration of 35 and
+!! 1 cm of rain in ea(1) gain 0.25 conc m of tracer, where the content should stay 1365 conc m.
+subroutine test_surface_entrainment_bug(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  real, allocatable :: h(:,:,:), tr(:,:,:), tr_old(:,:,:), ea(:,:,:), eb(:,:,:) ! The state [H ~> m or kg m-2], [conc]
+  real, allocatable :: h_new(:,:,:) ! The thicknesses after the entrainment [H ~> m or kg m-2]
+  real, allocatable :: ent(:,:,:) ! The mixing across interfaces [H ~> m or kg m-2]
+  real, allocatable :: zero(:,:) ! No sources [conc H ~> conc m]
+  real, parameter :: h_rev(5) = [2.0, 2.0, 5.0, 10.0, 20.0] ! The thicknesses of the example of the review [m]
+  real, parameter :: e_rev(2:5) = [5.0, 5.0, 1.0, 0.1] ! The mixing of the example of the review [m]
+  integer :: i, j, k, i0, j0
+
+  call test_fixture_init(fx, "tracer_surface_ent_bug")
+  call set_columns(fx, h, tr, ea, eb)
+  allocate(tr_old, source=tr) ; allocate(h_new, source=h)
+  allocate(ent(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke+1), source=0.0)
+  allocate(zero(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  i0 = fx%G%isd - 1 ; j0 = fx%G%jsd - 1
+
+  ! The example of the review, in every column
+  do k=1,5 ; h(:,:,k) = h_rev(k) * fx%GV%m_to_H ; enddo
+  ea(:,:,:) = 0.0 ; eb(:,:,:) = 0.0
+  do k=2,5 ; ea(:,:,k) = e_rev(k) * fx%GV%m_to_H ; eb(:,:,k-1) = e_rev(k) * fx%GV%m_to_H ; enddo
+  ea(:,:,1) = 0.01 * fx%GV%m_to_H
+  tr(:,:,:) = 35.0 ; tr_old(:,:,:) = tr(:,:,:)
+  call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV)
+  i = fx%G%isc ; j = fx%G%jsc
+  h_new(i-i0,j-j0,:) = new_thickness(h(i-i0,j-j0,:), ea(i-i0,j-j0,:), eb(i-i0,j-j0,:))
+  call check_real(error, content(fx, h_new, tr, i, j), 35.0 * sum(h_rev), thr=1.0e-12, rel=.true., &
+                  more="1 cm of tracer-free water through the surface conserves the content (#347)")
+  call check_columns(error, fx, h, tr_old, tr, ea, eb, -1.0, zero, zero, &
+                     "1 cm of water through the surface (#347)")
+
+  ! Entrainment that differs on the two sides of each interface, with water through the surface and the bottom
+  call set_columns(fx, h, tr, ea, eb)
+  tr_old(:,:,:) = tr(:,:,:)
+  call set_unequal_entrainment(fx, ea, eb, .true.)
+  call tracer_vertdiff(h, ea, eb, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV)
+  call check_columns(error, fx, h, tr_old, tr, ea, eb, -1.0, zero, zero, &
+                     "unequal entrainment through the surface (#347)")
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    h_new(i-i0,j-j0,:) = new_thickness(h(i-i0,j-j0,:), ea(i-i0,j-j0,:), eb(i-i0,j-j0,:))
+    call check_real(error, content(fx, h_new, tr, i, j), content(fx, h, tr_old, i, j), thr=1.0e-12, rel=.true., &
+                    more="unequal entrainment through the surface conserves the content (#347)")
+  enddo ; enddo
+
+  ! The Eulerian form with mixing through the surface, which is the entrainment form with ea(k) = e(K) and
+  ! eb(k) = e(K+1).  The callers in the model set e(1) to 0, so there this is latent.
+  tr(:,:,:) = tr_old(:,:,:)
+  ent(:,:,1) = ea(:,:,1)
+  do k=2,fx%GV%ke+1 ; ent(:,:,k) = eb(:,:,k-1) ; enddo
+  do k=1,fx%GV%ke ; ea(:,:,k) = ent(:,:,k) ; eb(:,:,k) = ent(:,:,k+1) ; enddo
+  call tracer_vertdiff_Eulerian(h, ent, dt_s*fx%US%s_to_T, tr, fx%G, fx%GV)
+  call check_columns(error, fx, h, tr_old, tr, ea, eb, -1.0, zero, zero, &
+                     "Eulerian mixing through the surface (#347)")
+  call test_fixture_end(fx)
+end subroutine test_surface_entrainment_bug
+
+!> With no fresh water (netMassIn and netMassOut associated but 0), applyTracerBoundaryFluxesInOut should leave the
+!! tracer exactly as it is, as its loop for the incoming water does with a test that "avoids changing T/S by
+!! roundoff unnecessarily".  The loop for the outgoing water always recomputes (h T + 0) / h, which changes some
+!! values of a uniform tracer of 35.1 by roundoff (#349).
+subroutine test_no_fresh_water_bug(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(forcing) :: fl ! The fluxes of fresh water, which are 0
+  real, allocatable :: h(:,:,:), tr(:,:,:), ea(:,:,:), eb(:,:,:) ! The state [H ~> m or kg m-2], [conc]
+  real, allocatable :: h_old(:,:,:) ! The thicknesses before the call [H ~> m or kg m-2]
+  integer :: i, j, i0, j0, n_changed
+
+  call test_fixture_init(fx, "tracer_no_fresh_water_bug")
+  call set_columns(fx, h, tr, ea, eb)
+  tr(:,:,:) = 35.1
+  allocate(h_old, source=h)
+  allocate(fl%netMassIn(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  allocate(fl%netMassOut(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
+  i0 = fx%G%isd - 1 ; j0 = fx%G%jsd - 1
+  call applyTracerBoundaryFluxesInOut(fx%G, fx%GV, tr, dt_s*fx%US%s_to_T, fl, h, 0.8, 1.0*fx%GV%m_to_H)
+  n_changed = 0
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    call check_real_array(error, h(i-i0,j-j0,:), h_old(i-i0,j-j0,:), more="no fresh water leaves the thicknesses")
+    n_changed = n_changed + count(tr(i-i0,j-j0,:) /= 35.1)
+  enddo ; enddo
+  call check(error, n_changed, 0, more="the number of values of a uniform tracer of 35.1 that are changed by "//&
+             "roundoff with no fresh water (#349)")
+  call test_fixture_end(fx)
+end subroutine test_no_fresh_water_bug
 
 end module MOM_tracer_diabatic_tests
