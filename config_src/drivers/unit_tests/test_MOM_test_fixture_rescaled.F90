@@ -7,7 +7,7 @@
 program test_MOM_test_fixture_rescaled
 
 use MOM_test_fixture, only : set_test_diagnostics, set_test_grid_params, test_infra_end, test_infra_init
-use MOM_test_fixture_tests, only : collect_tests
+use MOM_test_fixture_tests, only : collect_tests => collect_rescaled_tests
 use MOM_testdrive_utils, only : run_unit_test_driver
 
 implicit none
