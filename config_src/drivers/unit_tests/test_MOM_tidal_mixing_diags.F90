@@ -11,7 +11,7 @@ use MOM_testdrive_utils, only : run_unit_test_driver
 
 implicit none
 
-! TKE_leewave is not requested, as posting it fails because its array only has the computational domain.
+! TKE_leewave is not requested, as posting it fails because its array only has the computational domain (#36).
 call set_test_diagnostics([character(len=60) :: 'ocean_model:Kd_itides', 'ocean_model:TKE_itidal', 'ocean_model:Nb', &
     'ocean_model:Fl_itides', 'ocean_model:Kd_lowmode', 'ocean_model:Fl_lowmode', 'ocean_model:Polzin_decay_scale', &
     'ocean_model:Polzin_decay_scale_scaled', 'ocean_model:N2_b', 'ocean_model:N2_meanz', 'ocean_model:Kd_Itidal_Work', &
