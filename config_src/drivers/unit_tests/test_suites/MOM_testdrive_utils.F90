@@ -10,7 +10,7 @@ use, intrinsic :: ieee_arithmetic, only : ieee_is_nan
 use MOM_error_handler, only : MOM_error, FATAL
 use netcdf, only : NF90_NOERR, nf90_strerror
 use testdrive, only : td_check => check, collect_interface, error_type, get_argument, run_selected
-use testdrive, only : run_testsuite, test_failed, to_string, unittest_type
+use testdrive, only : test_failed, to_string, unittest_type
 
 implicit none ; private
 
@@ -69,7 +69,16 @@ end subroutine stop_failed
 !! argument only that test is run, so that a harness such as CTest can register each test
 !! separately.  With --list the names of the tests are written to stdout, one per line.
 !! Test reports go to stdout.  If any test fails, or the named test does not exist, a summary is
-!! written to stderr and the program stops with status 1.
+!! written to stderr and the program stops with status 1.  A test that calls test-drive's skip_test()
+!! is reported as SKIPPED and does not make the program fail.
+!!
+!! When all of the tests are run, stdout is flushed before each test starts, so that if a test crashes
+!! the reports of the earlier tests and the line saying which test was running are kept, even when
+!! stdout goes to a file, which gfortran buffers.  (Through mpirun or a pipe, as in .testing/Makefile,
+!! gfortran does not buffer stdout.)  Anything that the crashing test itself writes to stdout may still
+!! be lost from a file; setting the environment variable GFORTRAN_UNBUFFERED_PRECONNECTED=y keeps it.
+!! The tests are run one at a time by name, so the names of the tests in a suite must be unique, and
+!! the program stops with status 1 if they are not.
 subroutine run_unit_test_driver(collect, program_name)
   procedure(collect_interface) :: collect !< Collects the tests in the suite
   character(len=*), intent(in) :: program_name !< The name of the driver program, used in messages
@@ -77,13 +86,26 @@ subroutine run_unit_test_driver(collect, program_name)
   type(unittest_type), allocatable :: tests(:) ! The tests in the suite
   character(len=:), allocatable :: arg ! The first command-line argument, if present
   integer :: status ! The number of failed tests, or negative if the named test does not exist
-  integer :: n ! The index of a test
+  integer :: n, m ! The indices of tests
 
   status = 0
   call get_argument(1, arg)
 
   if (.not.allocated(arg)) then
-    call run_testsuite(collect, output_unit, status, parallel=.false.)
+    call collect(tests)
+    do n=2,size(tests) ; do m=1,n-1
+      if (tests(n)%name == tests(m)%name) then
+        write(error_unit, '(a)') program_name//": there are two tests named '"//tests(n)%name//"'"
+        call stop_failed()
+      endif
+    enddo ; enddo
+    ! This writes the same line as test-drive's run_testsuite() before each test.
+    do n=1,size(tests)
+      write(output_unit, '(1x,4(1x,a))') "Starting", tests(n)%name, "...", &
+            "("//to_string(n)//"/"//to_string(size(tests))//")"
+      flush(output_unit)
+      call run_selected(collect, tests(n)%name, output_unit, status)
+    enddo
   elseif (arg == "--list") then
     call collect(tests)
     do n = 1, size(tests)
@@ -104,11 +126,13 @@ subroutine run_unit_test_driver(collect, program_name)
 end subroutine run_unit_test_driver
 
 !> Add the result of one check to the accumulated error for a test, so that a test runs all of
-!! its checks and reports every failure rather than stopping at the first one.
+!! its checks and reports every failure rather than stopping at the first one.  The status of
+!! the result becomes that of the latest check, so that a failure after a call to test-drive's
+!! skip_test() makes the test fail rather than be reported as skipped.
 subroutine collect_error(error, check_error)
   type(error_type), allocatable, intent(inout) :: error       !< Accumulated failures for the test
-  type(error_type), allocatable, intent(inout) :: check_error !< Result of the latest check,
-                                                              !! deallocated on return
+  type(error_type), allocatable, intent(inout) :: check_error !< Result of the latest check, which is
+                                                              !! a failure, deallocated on return
   ! Local variables
   type(error_type) :: passed ! A default-initialized error, used only for its success code
 
@@ -120,6 +144,7 @@ subroutine collect_error(error, check_error)
   endif
 
   error%message = error%message // new_line("a") // repeat(" ", 11) // check_error%message
+  error%stat = check_error%stat
   ! Mark this failure as handled, as otherwise test-drive stops the run when it is deallocated.
   check_error%stat = passed%stat
   deallocate(check_error)
@@ -209,7 +234,8 @@ end subroutine check_string
 
 !> Check that a real value matches the expected value to within a tolerance, which is absolute if
 !! thr is given and rel is not true, and otherwise relative to the expected value.  With no
-!! tolerance the values must agree to within default_rel_tol.  A NaN in either value fails.
+!! tolerance the values must agree to within default_rel_tol.  A NaN in either value fails, and so
+!! does an infinite expected value.
 subroutine check_float(error, actual, expected, message, more, thr, rel)
   type(error_type), allocatable, intent(inout) :: error !< Accumulated failures for the test
   real,                       intent(in) :: actual   !< The value being tested [A]
@@ -235,8 +261,9 @@ subroutine check_float(error, actual, expected, message, more, thr, rel)
   if (relative) tol = tol * abs(expected)
   diff = abs(actual - expected)
 
-  ! A NaN in either value fails, as any comparison with a NaN is false.
-  if (.not.(diff <= tol)) then
+  ! A NaN in either value fails, as any comparison with a NaN is false.  An infinite expected value
+  ! also fails, as it would give an infinite relative tolerance that any finite value would pass.
+  if (.not.((diff <= tol) .and. (abs(expected) <= huge(expected)))) then
     if (present(message)) then
       call fail(error, message, more)
     else
@@ -266,7 +293,8 @@ subroutine check_real(error, actual, expected, more, thr, rel)
 end subroutine check_real
 
 !> Check that every element of a real array matches the expected values to within an absolute
-!! tolerance.  Any NaN in either array is a failure.  The failure message gives the number of
+!! tolerance.  Any NaN in either array is a failure, and so is an infinite expected value.  Arrays of
+!! different sizes fail, and two empty arrays match.  The failure message gives the number of
 !! mismatched elements and the values at the first of them.
 subroutine check_real_array(error, actual, expected, more, thr)
   type(error_type), allocatable, intent(inout) :: error !< Accumulated failures for the test
@@ -288,7 +316,8 @@ subroutine check_real_array(error, actual, expected, more, thr)
   tol = 0.0 ; if (present(thr)) tol = thr
   n_bad = 0 ; first_bad = 0
   do n = 1, size(actual)
-    if (.not.(abs(actual(n) - expected(n)) <= tol)) then  ! This is true for a NaN in either array.
+    ! This is true for a NaN in either array, and for an infinite expected value even with an infinite tol.
+    if (.not.((abs(actual(n) - expected(n)) <= tol) .and. (abs(expected(n)) <= huge(tol)))) then
       n_bad = n_bad + 1
       if (first_bad == 0) first_bad = n
     endif
@@ -300,8 +329,9 @@ subroutine check_real_array(error, actual, expected, more, thr)
       to_string(actual(first_bad)), more)
 end subroutine check_real_array
 
-!> Check that every element of an integer array matches the expected values.  The failure message
-!! gives the number of mismatched elements and the values at the first of them.
+!> Check that every element of an integer array matches the expected values.  Arrays of different
+!! sizes fail, and two empty arrays match.  The failure message gives the number of mismatched
+!! elements and the values at the first of them.
 subroutine check_int_array(error, actual, expected, more)
   type(error_type), allocatable, intent(inout) :: error !< Accumulated failures for the test
   integer,                    intent(in) :: actual(:)   !< The values being tested
@@ -332,8 +362,11 @@ end subroutine check_int_array
 
 !> Compute the function accuracy relative to a real128-precision reference.
 !! Absolute, relative, and ULP error is computed, as well as the number of
-!! points above 0.5 and 1 ULP.  An error is raised if any point exceeds the
-!! optionally prescribed maximum ULP tolerance.
+!! points above 0.5 and 1 ULP.  An error is raised if the largest ULP error is not
+!! below the optionally prescribed maximum ULP tolerance.  A NaN in the results or
+!! the reference, or a reference that is infinite or too large for the default real
+!! kind, counts as an error of huge() ULP.  Arrays of different sizes, or with no
+!! points, are always an error.
 subroutine check_ulp_accuracy(error, x, val, ref, max_ulp_tol)
   type(error_type), allocatable, intent(inout) :: error !< All failures, if any
 
@@ -362,6 +395,12 @@ subroutine check_ulp_accuracy(error, x, val, ref, max_ulp_tol)
   integer :: i, npts
 
   npts = size(x)
+  if ((npts == 0) .or. (size(val) /= npts) .or. (size(ref) /= npts)) then
+    call fail(error, "The accuracy check needs arrays of the same size, with at least one point", &
+              "the sizes of x, val and ref are "//to_string(npts)//", "//to_string(size(val))//" and "// &
+              to_string(size(ref)))
+    return
+  endif
 
   ! Initialize statistics
   max_abs_err = 0.
@@ -405,8 +444,9 @@ subroutine check_ulp_accuracy(error, x, val, ref, max_ulp_tol)
 
     ulp_val = spacing(real(ref(i)))
     ulp_err = abs(val(i) - ref(i)) / ulp_val
-    ! A NaN result is as wrong as a result can be.
-    if (ieee_is_nan(val(i))) ulp_err = huge(1.0)
+    ! A NaN or infinite error, from either the result or the reference, is as wrong as a result can be.
+    ! This includes a reference that is too large for the default real kind, which has no spacing.
+    if (.not.(ulp_err <= huge(1.0))) ulp_err = huge(1.0)
 
     if (ulp_err > max_ulp) then
       max_ulp = ulp_err
