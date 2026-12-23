@@ -40,7 +40,7 @@ use MOM_PressureForce_tests, only : layer_mks, g_mks, dx_mks, rho_eos, S_ref_ppt
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
 use MOM_testdrive_utils, only : check, check_real, to_string, remove_file
 use MOM_tidal_forcing, only : calc_tidal_forcing
-use testdrive, only : error_type, new_unittest, unittest_type
+use testdrive, only : error_type, new_unittest, skip_test, unittest_type
 
 implicit none ; private
 
@@ -678,7 +678,9 @@ end subroutine test_sal_bpa
 !> The Stanley parameterization adds the effect of the subgrid temperature variance varT, in the second derivative of
 !! the density with temperature, to the density in the integrals with a reconstruction in the vertical.  With a
 !! variance of zero it makes no difference, and with a linear equation of state, which has no curvature, the
-!! variance makes no difference, but with a nonlinear equation of state it does.
+!! variance makes no difference, but with a nonlinear equation of state it does.  The parameterization is only
+!! implemented with the Boussinesq equations, so with the semi-Boussinesq or non-Boussinesq equations the test is
+!! skipped.
 subroutine test_stanley(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
@@ -704,9 +706,11 @@ subroutine test_stanley(error)
     endif
     bous = fx%GV%Boussinesq
     if (.not.bous) then
-      ! The Stanley parameterization is not implemented in the non-Boussinesq equations, where it is a fatal error.
+      ! The Stanley parameterization is not implemented in the non-Boussinesq equations, where it is a fatal error,
+      ! so the test is reported as skipped.  This is the first case, so no check has been made yet.
       call finish_pf(fx, st)
-      cycle
+      call skip_test(error, "The Stanley parameterization needs the Boussinesq equations.")
+      return
     endif
     allocate(st%tv%varT(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)
     if (n == 3) st%tv%varT(:,:,:) = 0.5 * fx%US%degC_to_C**2
