@@ -33,9 +33,11 @@ subroutine collect_tests(tests)
     new_unittest("frequencies match published speeds", test_freq_published), &
     new_unittest("S2 and K2 frequency relations", test_freq_s2), &
     new_unittest("frequencies satisfy Doodson identities", test_freq_identities), &
+    new_unittest("frequencies from the longitude rates", test_freq_astro), &
     new_unittest("longitudes at 1900-01-01 epoch", test_long_epoch), &
     new_unittest("longitudes at J2000 vs Meeus", test_long_meeus), &
     new_unittest("longitude daily rates", test_long_rates), &
+    new_unittest("longitude quadratic terms over 1799-2000", test_long_quadratic), &
     new_unittest("longitudes are reduced modulo 2pi", test_long_reduced), &
     new_unittest("eq_phase Doodson combinations", test_eq_phase_doodson), &
     new_unittest("eq_phase at zero longitudes", test_eq_phase_zero), &
@@ -44,7 +46,7 @@ subroutine collect_tests(tests)
     new_unittest("nodal u at N=0, 90, 180, 270", test_nodal_u), &
     new_unittest("nodal f and u are 2pi periodic", test_nodal_periodic), &
     new_unittest("nodal solar and shared constituents", test_nodal_shared), &
-    new_unittest("nodal M2 vs Schureman inclination formula", test_nodal_schureman) ]
+    new_unittest("nodal f and u vs Schureman formulas", test_nodal_schureman) ]
 end subroutine collect_tests
 
 !> Wrap an angle difference onto (-pi, pi]
@@ -64,9 +66,10 @@ subroutine test_freq_published(error)
   pub = [ 28.9841042, 30.0, 28.4397295, 30.0821373, 15.0410686, 13.9430356, 14.9589314, 13.3986609, &
           1.0980331, 0.5443747 ]
   do n = 1, NC
-    ! The code carries 5 to 7 significant digits (resolution up to 1e-10 rad/s), so the tolerance is
-    ! 1e-10 rad s-1, i.e. about 7e-7 deg/hr
-    call check_real(error, tidal_frequency(names(n)), pub(n) * (DEG / 3600.0), thr=1.0e-10, &
+    ! The code values differ from these speeds by at most 2.3e-11 rad s-1 (K2), then 1.5e-11 (MF) and
+    ! 1.2e-11 (K1), and by less than 5e-12 for the others, so the tolerance is 2.5e-11 rad s-1, i.e. about
+    ! 5.2e-6 deg/hr or 0.045 degrees of phase per year.
+    call check_real(error, tidal_frequency(names(n)), pub(n) * (DEG / 3600.0), thr=2.5e-11, &
                     more="tidal_frequency("//names(n)//")")
   enddo
 end subroutine test_freq_published
@@ -74,17 +77,20 @@ end subroutine test_freq_published
 !> S2 is exactly one cycle per half solar day.
 subroutine test_freq_s2(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
-  ! Code value is 1.4544410e-4, the rounded value of 2 pi / 43200 s (resolution 1e-11).
-  call check_real(error, tidal_frequency("S2"), 2.0 * PI / 43200.0, thr=1.0e-10, more="S2 vs 2pi/43200")
-  call check_real(error, tidal_frequency("K2"), 2.0 * tidal_frequency("K1"), thr=1.0e-10, more="K2 = 2 K1")
+  ! Code value is 1.4544410e-4, the rounded value of 2 pi / 43200 s (resolution 1e-11, difference 4.3e-12).
+  call check_real(error, tidal_frequency("S2"), 2.0 * PI / 43200.0, thr=6.0e-12, more="S2 vs 2pi/43200")
+  ! The code values of K2 and K1 have the same digits, so K2 = 2 K1 holds to roundoff.
+  call check_real(error, tidal_frequency("K2"), 2.0 * tidal_frequency("K1"), thr=1.0e-18, more="K2 = 2 K1")
 end subroutine test_freq_s2
 
 !> Combinations of constituents following from their Doodson numbers.
 subroutine test_freq_identities(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   real :: M2, N2, K1, O1, Q1, MM ! Frequencies [rad s-1]
-  real :: tol ! Tolerance [rad s-1] allowing for rounding of each term to 1e-10 or better
-  tol = 1.5e-10
+  real :: tol ! Tolerance [rad s-1] allowing for the rounding of the code values: MF and MM are given to 1e-10
+              ! (the others to 1e-11), so identities with them can be off by half of that, 5e-11, plus the
+              ! rounding of the other terms.  The largest difference is 4e-11 (MF = 2 K1 - M2).
+  tol = 6.0e-11
   M2 = tidal_frequency("M2") ; N2 = tidal_frequency("N2") ; K1 = tidal_frequency("K1")
   O1 = tidal_frequency("O1") ; Q1 = tidal_frequency("Q1") ; MM = tidal_frequency("MM")
   ! N2 = M2 - (s - p) = M2 - MM; Q1 = O1 - MM
@@ -97,6 +103,31 @@ subroutine test_freq_identities(error)
   ! MF = 2 s = (S2 - M2) + 2 h = 2 K1 - M2, since S2 - M2 = 2 (s - h) and K1 = 15 + h deg/hr
   call check_real(error, tidal_frequency("MF"), 2.0 * K1 - M2, thr=tol, more="MF = 2 K1 - M2")
 end subroutine test_freq_identities
+
+!> The frequencies equal the Doodson combinations of the rates of the longitudes in astro_longitudes_init, which
+!! ties the two sets of constants in the source together.
+subroutine test_freq_astro(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  real :: w  ! Rate of the hour angle of the mean sun, one cycle per solar day [rad s-1]
+  real :: s, h, p ! Rates of the mean longitudes of the moon, sun and lunar perigee [rad s-1]
+  real :: e(NC) ! Expected frequencies [rad s-1]
+  real :: cent  ! One Julian century [s]
+  integer :: n
+  cent = 36525.0 * 86400.0
+  w = 2.0 * PI / 86400.0
+  ! The linear coefficients of astro_longitudes_init (Kowalik and Luick Eq. I.71), in degrees per Julian century.
+  ! The quadratic terms change these rates by less than 1e-17 rad s-1 within two centuries of 1900.
+  s = 481267.8906 * DEG / cent ; h = 36000.7689 * DEG / cent ; p = 4069.0340 * DEG / cent
+  ! Doodson numbers, matching the combinations in eq_phase plus species times w:
+  ! M2 2(w-s+h), S2 2w, N2 2w-3s+2h+p, K2 2w+2h, K1 w+h, O1 w-2s+h, P1 w-h, Q1 w-3s+h+p, MF 2s, MM s-p
+  e = [ 2.0 * ((w - s) + h), 2.0 * w, ((2.0 * w - 3.0 * s) + 2.0 * h) + p, 2.0 * (w + h), &
+        w + h, (w - 2.0 * s) + h, w - h, ((w - 3.0 * s) + h) + p, 2.0 * s, s - p ]
+  do n = 1, NC
+    ! These differ from the code values by at most 2.3e-11 rad s-1 (K2), as do the published speeds.
+    call check_real(error, tidal_frequency(names(n)), e(n), thr=2.5e-11, &
+                    more="tidal_frequency("//names(n)//") vs longitude rates")
+  enddo
+end subroutine test_freq_astro
 
 !> Longitudes at the 1900-01-01 epoch equal the constant terms of the Schureman polynomials.
 subroutine test_long_epoch(error)
@@ -137,8 +168,9 @@ subroutine test_long_rates(error)
   call astro_longitudes_init(set_date(1990, 3, 1, 0, 0, 0), l0)
   call astro_longitudes_init(set_date(1990, 3, 2, 0, 0, 0), l1)
   ! Linear rates over one day [deg day-1], from the Schureman coefficients per Julian century / 36525:
-  ! s 13.1763965, h 0.9856473, p 0.1114041, N -0.0529539. The quadratic terms contribute < 1e-9 deg/day
-  ! at T ~ 0.9; the tolerance of 1e-6 deg also covers the rounding of the rates above.
+  ! s 13.1763965, h 0.9856473, p 0.1114041, N -0.0529539. At T = 0.9 the quadratic terms add 2 c T / 36525 deg/day,
+  ! which is 5.1e-7 for p (c = -0.0103), 1.0e-7 for N, 5.4e-8 for s and 1.5e-8 for h; with the rounding of the
+  ! rates above (at most 2.3e-7 for s) the largest difference is 5.3e-7 deg (p), within the tolerance of 1e-6 deg.
   tol = 1.0e-6 * DEG
   call check_real(error, wrap(l1%s - l0%s), 13.1763965 * DEG, thr=tol, more="s daily rate")
   call check_real(error, wrap(l1%h - l0%h), 0.9856473 * DEG, thr=tol, more="h daily rate")
@@ -151,6 +183,29 @@ subroutine test_long_rates(error)
   call check_real(error, wrap(l1%h - l0%h), (365.0 * 0.9856473 - 360.0) * DEG, thr=1.0e-4 * DEG, &
                   more="h over 365 days")
 end subroutine test_long_rates
+
+!> The second difference of the longitudes over three dates one Julian century apart, centred on the 1900 epoch,
+!! isolates their quadratic terms: f(1) - 2 f(0) + f(-1) = 2 c for f(T) = a + b T + c T**2.  This also uses a
+!! date before 1900, as the model does with TIDE_USE_EQ_PHASE and no TIDE_REF_DATE (0001-01-01).
+subroutine test_long_quadratic(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(astro_longitudes) :: lm, l0, lp ! Longitudes at T = -1, 0 and 1 Julian centuries
+  real :: tol ! Tolerance [rad]
+  call set_calendar_type(GREGORIAN)
+  ! 1799-12-31, 1900-01-01 and 2000-01-02 are 36525 days apart.
+  call astro_longitudes_init(set_date(1799, 12, 31, 0, 0, 0), lm)
+  call astro_longitudes_init(set_date(1900, 1, 1, 0, 0, 0), l0)
+  call astro_longitudes_init(set_date(2000, 1, 2, 0, 0, 0), lp)
+  ! Quadratic coefficients as coded from Kowalik and Luick Eq. I.71 [degrees century-2]: s +0.0011, h +3.031e-4,
+  ! p -0.0103 and N +0.0021; the signs agree with Schureman (1958) Table 1 (+9.09", +1.089", -37.24" and +7.58").
+  ! Roundoff in the reduction of angles of up to 5e5 degrees is about 1e-10 degrees.
+  tol = 1.0e-9 * DEG
+  call check_real(error, wrap((lp%s - l0%s) - (l0%s - lm%s)), 2.0 * 0.0011 * DEG, thr=tol, more="s second difference")
+  call check_real(error, wrap((lp%h - l0%h) - (l0%h - lm%h)), 2.0 * 3.031e-4 * DEG, thr=tol, &
+                  more="h second difference")
+  call check_real(error, wrap((lp%p - l0%p) - (l0%p - lm%p)), -2.0 * 0.0103 * DEG, thr=tol, more="p second difference")
+  call check_real(error, wrap((lp%N - l0%N) - (l0%N - lm%N)), 2.0 * 0.0021 * DEG, thr=tol, more="N second difference")
+end subroutine test_long_quadratic
 
 !> All longitudes are reduced to magnitude below 2 pi (s, h, p are in [0, 2 pi) for dates after 1900).  The node
 !! longitude N decreases with time and, because of Fortran mod semantics, becomes negative after about 1913;
@@ -295,22 +350,75 @@ subroutine test_nodal_shared(error)
   enddo
 end subroutine test_nodal_shared
 
-!> The linear fit for M2 reproduces Schureman's f = cos^4(I/2) / 0.9154 within the accuracy of the fit.
+!> The amplitude factors f and phase corrections u of Schureman (1958) for the lunar constituents, as functions of
+!! the node longitude N.  The fits in Table I.6 of Kowalik and Luick, which the source uses, approximate these.
+subroutine schureman_fu(constit, N, f, u)
+  character(len=2), intent(in)  :: constit !< Tidal constituent: M2, O1, MF, MM, K1 or K2
+  real,             intent(in)  :: N       !< Longitude of the ascending node of the moon [rad]
+  real,             intent(out) :: f       !< Amplitude factor [nondim]
+  real,             intent(out) :: u       !< Phase correction [rad]
+  ! Local variables
+  real :: om, inc ! Obliquity of the ecliptic and inclination of the lunar orbit to the ecliptic [rad]
+  real :: I_lun   ! Inclination of the lunar orbit to the equator [rad]
+  real :: a, b    ! Half sums and differences of angles, (N - xi + nu) / 2 and (N - xi - nu) / 2 [rad]
+  real :: nu, xi  ! Right ascension of the lunar intersection and longitude in the moon's orbit of it [rad]
+  om = 23.452 * DEG ; inc = 5.145 * DEG ! Schureman (1958) obliquity and lunar orbit inclination
+  ! Schureman (1958) eq. 191 and 78: cos I = cos(om) cos(inc) - sin(om) sin(inc) cos(N)
+  I_lun = acos((cos(om) * cos(inc)) - (sin(om) * sin(inc) * cos(N)))
+  ! Napier's analogies for the spherical triangle of the equator, ecliptic and lunar orbit give nu and xi
+  a = atan2(cos(0.5 * (om - inc)) * sin(0.5 * N), cos(0.5 * (om + inc)) * cos(0.5 * N))
+  b = atan2(sin(0.5 * (om - inc)) * sin(0.5 * N), sin(0.5 * (om + inc)) * cos(0.5 * N))
+  nu = a - b ; xi = N - (a + b)
+  ! Schureman (1958) Table 2, with his formulas 227 and 235 for f of K1 and K2
+  select case (constit)
+    case ("M2")
+      f = cos(0.5 * I_lun)**4 / 0.9154 ; u = 2.0 * (xi - nu)
+    case ("O1")
+      f = (sin(I_lun) * cos(0.5 * I_lun)**2) / 0.3800 ; u = 2.0 * xi - nu
+    case ("MF")
+      f = sin(I_lun)**2 / 0.1578 ; u = -2.0 * xi
+    case ("MM")
+      f = (2.0 / 3.0 - sin(I_lun)**2) / 0.5021 ; u = 0.0
+    case ("K1")
+      f = sqrt((0.8965 * sin(2.0 * I_lun)**2 + 0.6001 * sin(2.0 * I_lun) * cos(nu)) + 0.1006)
+      u = -atan2(sin(2.0 * I_lun) * sin(nu), sin(2.0 * I_lun) * cos(nu) + 0.3347)
+    case ("K2")
+      f = sqrt((19.0444 * sin(I_lun)**4 + 2.7702 * sin(I_lun)**2 * cos(2.0 * nu)) + 0.0981)
+      u = -atan2(sin(I_lun)**2 * sin(2.0 * nu), sin(I_lun)**2 * cos(2.0 * nu) + 0.0727)
+    case default
+      f = 1.0 ; u = 0.0
+  end select
+end subroutine schureman_fu
+
+!> The fits used for the nodal terms agree with Schureman's formulas over a full cycle of N, to within the
+!! accuracy of the fits.  The phase corrections reach 24 degrees, so this confirms the signs and sizes of all
+!! the coefficients.  N2 and Q1 share the terms of M2 and O1 (test_nodal_shared).
 subroutine test_nodal_schureman(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
-  real :: om, inc, N, I_lun, f, u, f_sch ! Obliquity, lunar orbit inclination [rad], node [rad],
-                                          ! lunar inclination to equator [rad], and factors
-  integer :: k
-  om = 23.452 * DEG ; inc = 5.145 * DEG ! Schureman (1958) obliquity and lunar orbit inclination
-  do k = 0, 11
-    N = real(k) * (PI / 6.0)
-    ! Schureman (1958) eq. 191 and 78: cos I = cos(om) cos(inc) - sin(om) sin(inc) cos(N)
-    I_lun = acos((cos(om) * cos(inc)) - (sin(om) * sin(inc) * cos(N)))
-    f_sch = cos(0.5 * I_lun)**4 / 0.9154
-    call nodal_fu("M2", N, f, u)
-    ! The linear-in-cos(N) fit in Table I.6 differs from the exact formula by up to ~1e-3
-    call check_real(error, f, f_sch, thr=2.0e-3, more="M2 f vs Schureman at N [deg] = "//char(48 + k / 10) &
-                    //char(48 + mod(k, 10)) //"*30")
+  integer, parameter :: NS = 6 ! The number of constituents compared
+  character(len=2), parameter :: cn(NS) = [ "M2", "O1", "MF", "MM", "K1", "K2" ] ! Constituent names
+  real :: tol_f(NS) ! Tolerances for f [nondim]
+  real :: tol_u(NS) ! Tolerances for u [degrees]
+  real :: f, u, f_sch, u_sch ! Nodal factors [nondim] and phases [rad] from the source and from Schureman
+  real :: df_max, du_max ! Largest differences of f [nondim] and of u [rad] over the cycle
+  real :: N ! Node longitude [rad]
+  integer :: n_c, k
+  ! The largest differences over a 1-degree grid of N are, for f, 0.00083 (M2), 0.0163 (O1), 0.00515 (MF),
+  ! 0.00147 (MM), 0.00929 (K1) and 0.00926 (K2), and for u 0.041, 1.504, 3.023, 0, 0.714 and 0.689 degrees.
+  ! These are the errors of the one-term fits in the table; the tolerances are a little above them.
+  tol_f = [ 0.0009, 0.017, 0.0055, 0.0016, 0.0097, 0.0097 ]
+  tol_u = [ 0.045, 1.55, 3.1, 0.0, 0.75, 0.72 ]
+  do n_c = 1, NS
+    df_max = 0.0 ; du_max = 0.0
+    do k = 0, 359
+      N = real(k) * DEG
+      call nodal_fu(cn(n_c), N, f, u)
+      call schureman_fu(cn(n_c), N, f_sch, u_sch)
+      df_max = max(df_max, abs(f - f_sch))
+      du_max = max(du_max, abs(wrap(u - u_sch)))
+    enddo
+    call check_real(error, df_max, 0.0, thr=tol_f(n_c), more="max |f - f_Schureman| over N for "//cn(n_c))
+    call check_real(error, du_max / DEG, 0.0, thr=tol_u(n_c), more="max |u - u_Schureman| [deg] over N for "//cn(n_c))
   enddo
 end subroutine test_nodal_schureman
 
