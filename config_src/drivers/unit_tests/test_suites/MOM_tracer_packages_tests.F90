@@ -20,7 +20,6 @@ module MOM_tracer_packages_tests
 
 use MOM_CFC_cap, only : get_solubility, comp_CFC_schmidt
 use MOM_error_handler, only : MOM_error, FATAL
-use MOM_opacity, only : optics_type
 use MOM_ALE_sponge, only : apply_ALE_sponge
 use MOM_init_test_files, only : write_lonlatz_file
 use MOM_interpolate, only : time_interp_external_init
@@ -32,8 +31,8 @@ use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_
 use MOM_testdrive_utils, only : check, check_real, check_real_array, remove_file
 use MOM_tracer_pkg_utils, only : pkg_type, pkg_setup, pkg_end, pkg_step, pkg_surface, pkg_check, pkg_reinit, pkg_forcing
 use MOM_tracer_pkg_utils, only : pkg_get, pkg_put, pkg_stocks, pkg_inventory
+use MOM_tracer_pkg_utils, only : evap_CFL => pkg_evap_CFL, min_forcing_m => pkg_min_forcing_m
 use MOM_tracer_diabatic, only : applyTracerBoundaryFluxesInOut, tracer_vertdiff
-use MOM_tracer_flow_control, only : call_tracer_column_fns
 use MOM_variables, only : thermo_var_ptrs
 use testdrive, only : error_type, new_unittest, unittest_type
 
@@ -42,8 +41,6 @@ implicit none ; private
 public :: collect_tests, collect_known_bug_tests, write_ic_file, check_ic
 
 real, parameter :: pi = 4.0*atan(1.0) !< The ratio of the circumference of a circle to its diameter [nondim]
-real, parameter :: evap_CFL = 0.2 !< The evap_CFL_limit that column_step passes with the surface fluxes [nondim]
-real, parameter :: min_forcing_m = 1.0 !< The minimum_forcing_depth that column_step passes [m]
 !> The atmospheric mole fractions of the CFCs in the file of write_cfc_file at its first time, 0001-01-01, in the
 !! order CFC11 north, CFC11 south, CFC12 north and CFC12 south [pico mol/mol]
 real, parameter :: cfc_atm_t0(4) = [2.0, 1.0, 4.0, 3.0]
@@ -336,31 +333,8 @@ subroutine test_advection_test(error)
   call pkg_end(p)
 end subroutine test_advection_test
 
-!> Apply the column physics of every selected package once through the dispatcher, for a time step of one day, as
-!! pkg_step does but with the thicknesses after the step in h_new.  The thicknesses before the step are in p%h, and
-!! the entrainment in p%ea and p%eb.  If evap is true the arguments that make the packages apply the water fluxes
-!! in p%fluxes are given.
-subroutine column_step(p, h_new, evap)
-  type(pkg_type), target, intent(inout) :: p     !< The setup, whose tracers are updated
-  real,                   intent(in)    :: h_new(p%fx%G%isd:,p%fx%G%jsd:,:) !< The layer thicknesses after the
-                                                 !! step [H ~> m or kg m-2]
-  logical,                intent(in)    :: evap  !< If true, pass the arguments that select the water fluxes
-  ! Local variables
-  type(optics_type), pointer :: optics => NULL() ! No optics are needed by these packages
-
-  associate (G => p%fx%G, GV => p%fx%GV, US => p%fx%US)
-    if (evap) then
-      call call_tracer_column_fns(p%h, h_new, p%ea, p%eb, p%fluxes, p%mld, p%dt, G, GV, US, p%tv, optics, p%CS, &
-                                  .false., evap_CFL_limit=evap_CFL, minimum_forcing_depth=min_forcing_m*GV%m_to_H)
-    else
-      call call_tracer_column_fns(p%h, h_new, p%ea, p%eb, p%fluxes, p%mld, p%dt, G, GV, US, p%tv, optics, p%CS, &
-                                  .false.)
-    endif
-  end associate
-end subroutine column_step
-
 !> The tracer after the mixing that every package applies, found by calling the routines of MOM_tracer_diabatic
-!! directly on a copy: the water fluxes in p%fluxes with the limits that column_step passes, if evap is true, with
+!! directly on a copy: the water fluxes in p%fluxes with the limits that pkg_step passes, if evap is true, with
 !! the tracer that leaves with the water if out_flux is present, and then the entrainment in p%ea and p%eb with the
 !! thicknesses in p%h changed by the water fluxes, and the surface flux if sfc_flux is present.
 subroutine mix_copy(p, tr, evap, sfc_flux, out_flux)
@@ -597,7 +571,7 @@ subroutine test_column_fns(error)
           call pkg_put(p, trim(name), init(:,:,:,m))
         enddo
         call pkg_forcing(p)
-        call column_step(p, h_new, evap)
+        call pkg_step(p, evap=evap, h_new=h_new)
 
         do m=1,p%tr_Reg%ntr
           name = p%tr_Reg%Tr(m)%name
@@ -656,6 +630,11 @@ end subroutine test_column_fns
 !!   the 1000 m of the bottom (z*), divided by the maximum depth of 1000 m.
 !! - The pseudo-salt tracer is the salinity, which differs between cells and layers, so the difference between them,
 !!   its stock, is zero, and when the salinity is changed it is minus the mass-weighted integral of the change.
+!! The point at 350 km east and 100 km north is land, where the NeverWorld2 tracers are zero, and where the change of
+!! the salinity is left out of the stock, as it is of the integral of pkg_inventory.  With these uneven layers and
+!! this land point the stock also checks that pkg_inventory weights each layer by its own thickness and by the mask.
+!! The thicknesses differ between the columns, so they are set after pkg_setup, which gives the same thicknesses to
+!! every column, and the packages are initialized again (there is no sponge).
 subroutine test_uneven_layers(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(pkg_type), target :: p
@@ -667,14 +646,16 @@ subroutine test_uneven_layers(error)
   real :: e_top, e_bot ! The heights of the top and the bottom of a sheet [m]
   real :: z_top ! The height of the top of a layer [m]
   real :: x ! The extra thickness of the top layer [m]
-  integer :: i, j, k, m, n
+  integer :: i, j, k, m, n, il, jl
   character(len=8) :: name
 
   call pkg_setup(p, "pkg_uneven", [character(len=60) :: 'USE_DOME_TRACER = True', &
                  'DOME_TRACER_SHEET_SPACING = 200.0', 'USE_NW2_TRACERS = True', 'NW2_TRACER_GROUPS = 1', &
-                 'USE_PSEUDO_SALT_TRACER = True'])
+                 'USE_PSEUDO_SALT_TRACER = True'], land_point=[4, 3])
   associate (G => p%fx%G, GV => p%fx%GV, US => p%fx%US)
     call check_real(error, G%bathyT(G%isc,G%jsc)*US%Z_to_m, 1000.0, more="depth of the bottom", thr=1.0e-9)
+    il = G%isc + 3 ; jl = G%jsc + 2
+    call check_real(error, G%mask2dT(il,jl), 0.0, more="the land point", thr=0.0)
     do j=G%jsd,G%jed ; do i=G%isd,G%ied
       x = 5.0 * real(min(max(i - G%isc, 0), 3) + 4*min(max(j - G%jsc, 0), 2))
       dz(:) = [350.0 + x, 70.0, 0.0, 460.0, 120.0]
@@ -712,10 +693,11 @@ subroutine test_uneven_layers(error)
     do k=1,GV%ke ; do j=G%jsc,G%jec ; do i=G%isc,G%iec
       expected(i,j,k) = nw2_target(p, 3, p%h, i, j, k)
     enddo ; enddo ; enddo
-    call pkg_check(error, p, pkg_get(p, "tracer03"), expected, thr=1.0e-12, &
-                   more="the third NeverWorld2 tracer is minus the stretched depth")
     call check_real(error, expected(G%iec,G%jec,1), -(1000.0/1055.0)*(0.5*405.0)/1000.0, thr=1.0e-12, &
                     more="the stretched depth of the middle of the top layer of the deepest column")
+    expected(il,jl,:) = 0.0
+    call pkg_check(error, p, pkg_get(p, "tracer03"), expected, thr=1.0e-12, &
+                   more="the third NeverWorld2 tracer is minus the stretched depth, and zero on land")
 
     expected(:,:,:) = p%tv%S(:,:,:)*US%S_to_ppt
     call pkg_check(error, p, pkg_get(p, "pseudo_salt"), expected, thr=1.0e-12, &
@@ -861,10 +843,10 @@ subroutine test_ISOMIP(error)
   call pkg_end(p)
 end subroutine test_ISOMIP
 
-!> The RGC tracer registers with an ALE sponge that damps it to zero in the eastern 400 km of the domain, where the
-!! restoring rate is one per day.  After a step of one day the tracer is divided by 1 + 1 = 2 there, and it is as it
-!! was elsewhere.  The sponge and LENSPONGE both cover the whole domain, which is 400 km wide, as the target of the
-!! RGC tracer is undefined outside of LENSPONGE (#365).
+!> The RGC tracer registers with an ALE sponge that damps it to zero in the eastern 200 km of the domain, the two
+!! eastern columns, where the restoring rate is one per day.  After a step of one day the tracer is divided by
+!! 1 + 1 = 2 there, and it is as it was in the two western columns.  LENSPONGE covers the whole domain, which is
+!! 400 km wide, as the target of the RGC tracer is undefined outside of LENSPONGE (#365).
 subroutine test_RGC_ALE(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(pkg_type), target :: p
@@ -873,7 +855,7 @@ subroutine test_RGC_ALE(error)
 
   call pkg_setup(p, "pkg_RGC_ALE", [character(len=60) :: 'SPONGE = True', 'USE_RGC_TRACER = True', &
                  'CONT_SHELF_LENGTH = 160.0', 'LENSPONGE = 400.0'], ALE_sponge_rate=1.0/86400.0, &
-                 ALE_sponge_east_km=400.0)
+                 ALE_sponge_east_km=200.0)
   call check(error, associated(p%ALE_sponge), more="the ALE sponge is set up")
   if (associated(p%ALE_sponge)) call check(error, p%ALE_sponge%fldno, 1, more="the RGC tracer is damped by the sponge")
   tr = pkg_get(p, "tr_RGC1") ; tr(:,:,:) = 0.8 ; call pkg_put(p, "tr_RGC1", tr)
@@ -881,11 +863,11 @@ subroutine test_RGC_ALE(error)
     call apply_ALE_sponge(p%h, p%tv, p%dt, p%fx%G, p%fx%GV, p%fx%US, p%ALE_sponge, p%day)
   allocate(expected, mold=tr) ; expected(:,:,:) = 0.8
   do k=1,p%fx%GV%ke ; do j=p%fx%G%jsd,p%fx%G%jed ; do i=p%fx%G%isd,p%fx%G%ied
-    if ((p%fx%G%geoLonT(i,j) >= (p%fx%G%len_lon - 400.0)) .and. (p%fx%G%geoLonT(i,j) <= p%fx%G%len_lon)) &
+    if ((p%fx%G%geoLonT(i,j) >= (p%fx%G%len_lon - 200.0)) .and. (p%fx%G%geoLonT(i,j) <= p%fx%G%len_lon)) &
       expected(i,j,k) = 0.4
   enddo ; enddo ; enddo
-  call check(error, any(abs(expected(p%fx%G%isc:p%fx%G%iec,p%fx%G%jsc:p%fx%G%jec,:) - 0.4) < 1.0e-12), .true., &
-             more="the sponge is in the domain")
+  call check(error, count(abs(expected(p%fx%G%isc:p%fx%G%iec,p%fx%G%jsc:p%fx%G%jec,1) - 0.4) < 1.0e-12), 6, &
+             more="the sponge is in the two eastern columns of the domain")
   call pkg_check(error, p, pkg_get(p, "tr_RGC1"), expected, more="the RGC tracer is damped in the ALE sponge", &
                  thr=1.0e-12)
   call pkg_end(p)
@@ -1232,11 +1214,12 @@ end function int_str
 
 !> The tracers of the example, DOME and RGC packages that are meant to be restored by a sponge register with it, and
 !! the sponge restores each to the target of its package.  With a sponge that covers the whole domain and
-!! restores a tracer with the inverse of a day, over a time step of a day, and with the layers at the heights that
-!! the sponge restores to, so that the thicknesses are left alone, the tracer is changed to the mean of the tracer and
-!! the target.  The target of the example tracer is one in the layers below the middle layer, in the columns that are
-!! north of the middle of the domain, and zero elsewhere, the target of the DOME tracer is zero, and the target of
-!! the RGC tracer is zero in the sponge, which here is the whole domain.  LENSPONGE is the width of the domain: the RGC
+!! restores a tracer with the inverse of a day, over a time step of a day, and with uneven layers, 350, 70, 10, 450
+!! and 120 m thick, which pkg_setup also gives to the sponge as the heights that it restores the interfaces to, so
+!! that the thicknesses are left alone, the tracer is changed to the mean of the tracer and the target.  The target
+!! of the example tracer is one in the layers below the middle layer, in the columns that are north of the middle of
+!! the domain, and zero elsewhere, the target of the DOME tracer is zero, and the target of the RGC tracer is zero in
+!! the sponge, which here is the whole domain.  LENSPONGE is the width of the domain: the RGC
 !! package only sets the target within LENSPONGE of the eastern edge and leaves it undefined elsewhere, so a sponge
 !! that extends further west would restore the tracer to whatever is in memory there (#365).
 subroutine test_sponge(error)
@@ -1248,7 +1231,9 @@ subroutine test_sponge(error)
   integer :: i, j, k
 
   call pkg_setup(p, "pkg_sponge", [character(len=60) :: 'SPONGE = True', 'USE_USER_TRACER_EXAMPLE = True', &
-                 'USE_DOME_TRACER = True', 'USE_RGC_TRACER = True', 'LENSPONGE = 400.0'], sponge_rate=1.0/86400.0)
+                 'USE_DOME_TRACER = True', 'USE_RGC_TRACER = True', 'LENSPONGE = 400.0'], sponge_rate=1.0/86400.0, &
+                 h_layer=[350.0, 70.0, 10.0, 450.0, 120.0])
+  call check_real(error, p%h(p%fx%G%isc,p%fx%G%jsc,3)*p%fx%GV%H_to_m, 10.0, more="the thin layer", thr=1.0e-9)
   allocate(h, mold=p%h) ; allocate(ea, mold=p%h) ; allocate(eb, mold=p%h)
   h(:,:,:) = p%h(:,:,:) ; ea(:,:,:) = 0.0 ; eb(:,:,:) = 0.0
 

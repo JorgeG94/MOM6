@@ -12,8 +12,8 @@
 !! what a package does by design: the ideal age tracer ages by the time step below the surface and is reset to its
 !! young value at the surface, the dye is set to one in its source region, and the oil is injected at its source and
 !! decays.  The stocks that the dispatcher returns are the integrals of the tracers, weighted by the mass of water.
-!! Tests that need entrainment, surface fluxes or thicknesses that change in the step call the column physics of
-!! the dispatcher themselves, through column_step.
+!! Tests that need entrainment, surface fluxes or thicknesses that change in the step set them in the setup and give
+!! the thicknesses after the step to pkg_step.
 !!
 !! collect_known_bug_tests has the tests that check the correct behavior of the ideal age tracers with the real
 !! depth of the boundary layer, where the source has two bugs (#350 and #351).
@@ -22,15 +22,15 @@ module MOM_tracer_flow_control_tests
 
 use ideal_age_example, only : count_BL_layers
 use MOM_init_test_files, only : write_lonlatz_file
-use MOM_opacity, only : optics_type
 use MOM_test_fixture, only : save_shared_grid
 use MOM_testdrive_utils, only : check, check_real, check_real_array, remove_file
 use MOM_tracer_diabatic, only : applyTracerBoundaryFluxesInOut, tracer_vertdiff
 use MOM_tracer_flow_control, only : call_tracer_register, call_tracer_set_forcing, extract_tracer_flow_member
-use MOM_tracer_flow_control, only : tracer_flow_control_CS, call_tracer_column_fns
+use MOM_tracer_flow_control, only : tracer_flow_control_CS
 use MOM_tracer_pkg_utils, only : pkg_type, pkg_setup, pkg_end, pkg_step, pkg_surface, pkg_check, pkg_reinit
 use MOM_tracer_pkg_utils, only : pkg_get, pkg_put, pkg_stocks, pkg_inventory
-use MOM_time_manager, only : set_time
+use MOM_tracer_pkg_utils, only : evap_CFL => pkg_evap_CFL, min_forcing_m => pkg_min_forcing_m
+use MOM_time_manager, only : set_time, get_time
 use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
@@ -38,8 +38,6 @@ implicit none ; private
 public :: collect_tests, collect_known_bug_tests
 
 real, parameter :: sec_per_yr = 365.0*86400.0 !< The length of the year that the packages use [s]
-real, parameter :: evap_CFL = 0.2 !< The evap_CFL_limit that column_step passes with the surface fluxes [nondim]
-real, parameter :: min_forcing_m = 1.0 !< The minimum_forcing_depth that column_step passes [m]
 
 contains
 
@@ -87,33 +85,8 @@ subroutine collect_known_bug_tests(tests)
                  test_bl_bottom_bug) ]
 end subroutine collect_known_bug_tests
 
-!> Apply the column physics of every selected package once through the dispatcher, for a time step of one day, as
-!! pkg_step does but with the thicknesses after the step in h_new.  The thicknesses before the step are in p%h, and
-!! the entrainment in p%ea and p%eb.  If evap is true the arguments that make the packages apply the surface fluxes
-!! in p%fluxes are given.
-subroutine column_step(p, h_new, evap, h_BL)
-  type(pkg_type), target, intent(inout) :: p     !< The setup, whose tracers are updated
-  real,                   intent(in)    :: h_new(p%fx%G%isd:,p%fx%G%jsd:,:) !< The layer thicknesses after the
-                                                 !! step [H ~> m or kg m-2]
-  logical,                intent(in)    :: evap  !< If true, pass the arguments that select the surface fluxes
-  real, pointer, optional, intent(in)   :: h_BL(:,:) !< The boundary layer thickness [H ~> m or kg m-2]
-  ! Local variables
-  type(optics_type), pointer :: optics => NULL() ! No optics are needed by these packages
-
-  associate (G => p%fx%G, GV => p%fx%GV, US => p%fx%US)
-    if (evap) then
-      call call_tracer_column_fns(p%h, h_new, p%ea, p%eb, p%fluxes, p%mld, p%dt, G, GV, US, p%tv, optics, p%CS, &
-                                  .false., evap_CFL_limit=evap_CFL, minimum_forcing_depth=min_forcing_m*GV%m_to_H, &
-                                  h_BL=h_BL)
-    else
-      call call_tracer_column_fns(p%h, h_new, p%ea, p%eb, p%fluxes, p%mld, p%dt, G, GV, US, p%tv, optics, p%CS, &
-                                  .false., h_BL=h_BL)
-    endif
-  end associate
-end subroutine column_step
-
 !> The tracer after the mixing that every package applies, found by calling the routines of MOM_tracer_diabatic
-!! directly on a copy: the surface fluxes in p%fluxes with the limits that column_step passes, if evap is true,
+!! directly on a copy: the surface fluxes in p%fluxes with the limits that pkg_step passes, if evap is true,
 !! and then the entrainment in p%ea and p%eb with the thicknesses in p%h.
 subroutine mix_copy(p, tr, evap)
   type(pkg_type), intent(in)    :: p    !< The setup
@@ -436,12 +409,17 @@ end subroutine test_ideal_age_nkml
 !!   its start year of 10, and is conserved below it;
 !! - the dated age does not age before its start year of 40, but ages like the age after 50 years;
 !! - the boundary layer residence time ages by the time step in the surface layer and is zero below it.
+!! 80 and 140 years into the run, beyond the 68 years whose seconds fit in an integer, the model time is the right
+!! day and the vintage in the surface layer is 1e-20 exp((80 - 10)/30) and 1e-20 exp((140 - 10)/30).
 subroutine test_ideal_age_variants(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(pkg_type), target :: p
   real, allocatable :: tr(:,:,:), expected(:,:,:) ! A tracer and its expected value [years]
   real :: step_yr ! The time step [years]
-  integer :: i, j
+  real :: years ! The time since the start of the run [years]
+  integer :: i, j, n
+  integer :: days, secs ! The days and seconds of the model time
+  character(len=8) :: yr_str ! The number of years, as text
   character(len=60) :: params(6)
 
   params = [character(len=60) :: 'USE_IDEAL_AGE_TRACER = True', 'DO_IDEAL_VINTAGE = True', &
@@ -479,6 +457,20 @@ subroutine test_ideal_age_variants(error)
   expected(:,:,:) = 0.0 ; expected(:,:,2:) = step_yr
   call pkg_check(error, p, tr, expected, more="the dated age ages after its start year", thr=1.0e-15)
   call pkg_end(p)
+
+  do n=1,2
+    years = 80.0 ; if (n == 2) years = 140.0
+    write(yr_str, '(I0)') nint(years)
+    call pkg_setup(p, "flow_age_late", params, time_sec=years*sec_per_yr)
+    call get_time(p%day, secs, days)
+    call check(error, days, 365*nint(years), more="the day of the model time, "//trim(yr_str)//" years into the run")
+    call check(error, secs, 0, more="the seconds of the model time, "//trim(yr_str)//" years into the run")
+    call pkg_step(p)
+    tr = pkg_get(p, "vintage")
+    call check_real(error, tr(p%fx%G%isc,p%fx%G%jsc,1), 1.0e-20 * exp((years - 10.0)/30.0), rel=.true., &
+                    thr=1.0e-12, more="the young value of the vintage "//trim(yr_str)//" years into the run")
+    call pkg_end(p)
+  enddo
 
   ! The same with the real depth of the boundary layer, 300 m or 1.5 layers.  The age and the residence time follow
   ! the rule of test_ideal_age_real_bl.  With this option the vintage and the dated age before its start year are
@@ -738,7 +730,7 @@ subroutine test_dye_limits(error)
     suffix = "" ; if (evap) suffix = ", with the arguments of the surface fluxes"
     expected(:,:,:) = 0.25
     call pkg_put(p, "dye001", expected) ; call pkg_put(p, "dye002", expected)
-    call column_step(p, h_new, evap)
+    call pkg_step(p, evap=evap, h_new=h_new)
     dye = pkg_get(p, "dye001")
     expected(:,:,:) = 0.25 ; expected(i+1,j,2:4) = 1.0
     call pkg_check(error, p, dye, expected, thr=1.0e-12, more="the first dye is set in the layers of the region " // &
@@ -896,7 +888,7 @@ subroutine test_oil_rate_corner_end(error)
     oil = pkg_get(p, "oil_02")
     allocate(expected, mold=oil) ; expected(:,:,:) = 1.0
     call pkg_put(p, "oil_02", expected)
-    call column_step(p, h_new, .false.)
+    call pkg_step(p, h_new=h_new)
 
     oil = pkg_get(p, "oil_01")
     expected(:,:,:) = 0.0
@@ -1031,7 +1023,7 @@ subroutine test_column_fns_all(error)
         enddo ; enddo ; enddo
         call pkg_put(p, trim(p%tr_Reg%Tr(m)%name), init(:,:,:,m))
       enddo
-      call column_step(p, h_new, evap)
+      call pkg_step(p, evap=evap, h_new=h_new)
 
       do m=1,p%tr_Reg%ntr
         name = p%tr_Reg%Tr(m)%name
