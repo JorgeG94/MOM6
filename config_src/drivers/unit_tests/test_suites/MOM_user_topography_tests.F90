@@ -39,7 +39,7 @@ use sloshing_initialization, only : sloshing_initialize_topography
 
 implicit none ; private
 
-public :: collect_tests
+public :: collect_tests, collect_known_bug_tests
 
 real, parameter :: pi = 4.0*atan(1.0) !< The ratio of the circumference of a circle to its diameter [nondim]
 
@@ -53,20 +53,40 @@ subroutine collect_tests(tests)
     new_unittest("ISOMIP 3-d bedrock formula and bounds", test_isomip_3d), &
     new_unittest("ISOMIP 2-d bedrock is uniform across the channel", test_isomip_2d), &
     new_unittest("ISOMIP depths are limited by the maximum and minimum depths", test_isomip_limits), &
+    new_unittest("ISOMIP trough, walls and lengths that are not the defaults", test_isomip_params), &
     new_unittest("Kelvin wave coasts cut by the rotated lines", test_kelvin), &
     new_unittest("DOME shelf, slope and inflow channel", test_dome), &
+    new_unittest("DOME slope, shelf depth and inflow width that are not the defaults", test_dome_params), &
     new_unittest("DOME2d shelf, slope and basin", test_dome2d), &
     new_unittest("dumbbell reservoirs and channel, with and without rotation", test_dumbbell), &
+    new_unittest("DOME and dumbbell depths do not depend on the axis units", test_axis_units_m), &
     new_unittest("Phillips ridge and mountain", test_phillips), &
     new_unittest("seamount depth is symmetric and follows a Gaussian", test_seamount), &
     new_unittest("dense water sections of the domain", test_dense_water), &
     new_unittest("benchmark basin depth formula and limits", test_benchmark), &
     new_unittest("Neverworld walls, continents and roughness", test_neverworld), &
+    new_unittest("Neverworld South America, ridges, Scotia Arc and walls", test_neverworld_features), &
     new_unittest("sloshing and shelfwave depths", test_sloshing_shelfwave), &
+    new_unittest("depths do not depend on the origin of the axes", test_origin), &
     new_unittest("basin builder coast functions", test_bbuilder_coasts), &
     new_unittest("basin builder ridge functions", test_bbuilder_ridges), &
-    new_unittest("basin builder combines pieces by taking the shallowest", test_bbuilder_combine) ]
+    new_unittest("basin builder at points off the axes, the ends and the rings", test_bbuilder_general), &
+    new_unittest("basin builder combines pieces by taking the shallowest", test_bbuilder_combine), &
+    new_unittest("basin builder keeps the shallowest with each function second", test_bbuilder_second_piece), &
+    new_unittest("basin builder through TOPO_CONFIG: land and full depth", test_bbuilder_model) ]
 end subroutine collect_tests
+
+!> Collect the tests that check the correct behavior where the code has a known bug, and so fail on purpose until it
+!! is fixed: #405, the basin builder reads its shelf depths and ridge heights in m and divides
+!! them by a maximum depth in [Z ~> m], so that its topography is wrong when depths are rescaled.  These tests pass
+!! without rescaling, and are run by a driver that uses the standard rescaling.
+subroutine collect_known_bug_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ &
+    new_unittest("basin builder through TOPO_CONFIG: shelf depth and ridge height (#405)", &
+                 test_bbuilder_model_depths) ]
+end subroutine collect_known_bug_tests
 
 !> Set up the parameters of a test and build the horizontal grid from them, in the same way as initializing the
 !! model.
@@ -112,26 +132,71 @@ subroutine check_depths(error, D, dG, want, tol, label)
   enddo ; enddo
 end subroutine check_depths
 
+!> Move the first cells of the computational domain, counted along the rows, to the given positions, so that a
+!! routine can be evaluated at chosen points.
+subroutine place_points(dG, x, y)
+  type(dyn_horgrid_type), intent(inout) :: dG  !< The horizontal grid whose cell positions are changed
+  real,                   intent(in)    :: x(:) !< The x positions in the axis units of the grid [km]
+  real,                   intent(in)    :: y(:) !< The y positions in the axis units of the grid [km]
+  integer :: n
+
+  do n=1,size(x)
+    dG%geoLonT(dG%isc+mod(n-1,4), dG%jsc+(n-1)/4) = x(n)
+    dG%geoLatT(dG%isc+mod(n-1,4), dG%jsc+(n-1)/4) = y(n)
+  enddo
+end subroutine place_points
+
+!> Check the depths at the points that place_points moved the first cells to against expected values [m]
+subroutine check_points(error, D, dG, want, tol, label)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  type(dyn_horgrid_type),        intent(in) :: dG   !< The horizontal grid
+  real, dimension(dG%isd:dG%ied,dG%jsd:dG%jed), &
+                                 intent(in) :: D    !< The depths that were set [m] (as the unscaled value)
+  real,                          intent(in) :: want(:) !< The expected depths at the points [m]
+  real,                          intent(in) :: tol  !< The relative tolerance, applied to the larger of the
+                                                    !! expected depth and 1 m [nondim]
+  character(len=*),              intent(in) :: label !< The configuration, for failure messages
+  character(len=12) :: num ! The number of the point
+  integer :: n
+
+  do n=1,size(want)
+    write(num, '(i0)') n
+    call check_real(error, D(dG%isc+mod(n-1,4), dG%jsc+(n-1)/4), want(n), thr=tol*max(1.0, abs(want(n))), &
+                    more=trim(label)//": depth [m] at point "//trim(num))
+  enddo
+end subroutine check_points
+
 !> Return the ISOMIP bedrock depth from its polynomial in the along-flow position and the logistic trough
-!! shape across the channel, for the default parameters [m]
-real function isomip_depth(lon_km, lat_km, bmax, is_2D, max_depth, min_depth)
+!! shape across the channel, for the default parameters or those given [m]
+real function isomip_depth(lon_km, lat_km, bmax, is_2D, max_depth, min_depth, dc, fc, wc, ly, xbar)
   real,    intent(in) :: lon_km !< The longitude [km]
   real,    intent(in) :: lat_km !< The latitude [km]
   real,    intent(in) :: bmax   !< The maximum depth of the bedrock [m]
   logical, intent(in) :: is_2D  !< If true, use the 2-d setup
   real,    intent(in) :: max_depth !< The maximum depth of the ocean [m]
   real,    intent(in) :: min_depth !< The minimum depth of the ocean [m]
+  real, optional, intent(in) :: dc   !< The trough depth, 500 m by default [m]
+  real, optional, intent(in) :: fc   !< The side wall width, 4 km by default [m]
+  real, optional, intent(in) :: wc   !< The trough half-width, 24 km by default [m]
+  real, optional, intent(in) :: ly   !< The domain width, 80 km by default [m]
+  real, optional, intent(in) :: xbar !< The along-flow length scale, 300 km by default [m]
   real :: x, bx, by ! The normalized along-flow position [nondim] and the along- and across-flow
                     ! contributions to the bathymetry [m]
-  real, parameter :: dc = 500.0, fc = 4.0e3, wc = 24.0e3, ly = 80.0e3 ! Trough depth [m], side wall scale [m],
-                                                                      ! trough half-width [m], domain width [m]
+  real :: dc_, fc_, wc_, ly_, xbar_ ! The trough depth [m], side wall scale [m], trough half-width [m],
+                                    ! domain width [m] and along-flow length scale [m] that are used
 
-  x = lon_km*1.0e3 / 300.0e3
+  dc_ = 500.0 ; if (present(dc)) dc_ = dc
+  fc_ = 4.0e3 ; if (present(fc)) fc_ = fc
+  wc_ = 24.0e3 ; if (present(wc)) wc_ = wc
+  ly_ = 80.0e3 ; if (present(ly)) ly_ = ly
+  xbar_ = 300.0e3 ; if (present(xbar)) xbar_ = xbar
+  x = lon_km*1.0e3 / xbar_
   bx = -150.0 - 728.8*x**2 + 343.91*x**4 - 50.57*x**6
   if (is_2D) then
-    by = 2.0*dc / (1.0 + exp(2.0*wc/fc))
+    by = 2.0*dc_ / (1.0 + exp(2.0*wc_/fc_))
   else
-    by = dc / (1.0 + exp(-2.0*(lat_km*1.0e3 - 0.5*ly - wc)/fc)) + dc / (1.0 + exp(2.0*(lat_km*1.0e3 - 0.5*ly + wc)/fc))
+    by = dc_ / (1.0 + exp(-2.0*(lat_km*1.0e3 - 0.5*ly_ - wc_)/fc_)) + &
+         dc_ / (1.0 + exp(2.0*(lat_km*1.0e3 - 0.5*ly_ + wc_)/fc_))
   endif
   isomip_depth = min(-(bx + by), bmax)
   if (isomip_depth > max_depth) isomip_depth = max_depth
@@ -220,6 +285,74 @@ subroutine test_isomip_limits(error)
   call end_case(fx, dG)
 end subroutine test_isomip_limits
 
+!> The trough depth and half-width, the side wall width, the domain width and the along-flow length scale of ISOMIP
+!! are set to values that are not their defaults: 300 m, 20 km, 8 km, 90 km and 400 km.  With LENLAT = 80 km the rows
+!! are at y = 13.3, 40 and 66.7 km, so that the first and last are on the side walls, which are at
+!! 45 +- 20 km, and the middle one is in the trough.  The bedrock limit is raised to 2000 m so that it is not active.
+!! At x = 50 km and y = 40 km, by hand, xtil = 1/8 and bx = -150 - 728.8/64 + 343.91/4096 - 50.57/262144 = -161.30 m,
+!! and the trough term is 300 / (1 + exp(-2 (40 - 45 - 20) / 8)) + 300 / (1 + exp(2 (40 - 45 + 20) / 8)) =
+!! 300 / (1 + exp(6.25)) + 300 / (1 + exp(3.75)) = 0.578 + 6.893 = 7.471 m, so the depth is 153.83 m.
+!! The 2-d setup is limited by the maximum and minimum depths in the same way as the 3-d setup.
+subroutine test_isomip_params(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(dyn_horgrid_type), pointer :: dG ! The horizontal grid
+  real, allocatable :: D(:,:) ! The depth [Z ~> m]
+  real :: want(4,3) ! The expected depths [m]
+  integer :: i, j
+
+  call begin_case(fx, "user_topo_isomip_par", [character(len=60) :: 'LENLAT = 80.0', &
+                  'ISOMIP_TROUGH_DEPTH = 300.0', 'ISOMIP_TROUGH_WIDTH = 20.0e3', 'ISOMIP_SIDE_WIDTH = 8.0e3', &
+                  'ISOMIP_DOMAIN_WIDTH = 90.0e3', 'ISOMIP_BEDROCK_LENGTH = 400.0e3', 'ISOMIP_MAX_BEDROCK = 2000.0'], dG)
+  allocate(D(dG%isd:dG%ied, dG%jsd:dG%jed), source=-1.0)
+  call ISOMIP_initialize_topography(D, dG, fx%PF, dG%max_depth, fx%US)
+  do j=1,3 ; do i=1,4
+    want(i,j) = isomip_depth(dG%geoLonT(dG%isc+i-1, dG%jsc+j-1), dG%geoLatT(dG%isc+i-1, dG%jsc+j-1), &
+                             2000.0, .false., 1000.0, 0.0, dc=300.0, fc=8.0e3, wc=20.0e3, ly=90.0e3, xbar=400.0e3)
+  enddo ; enddo
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-11, "ISOMIP parameters")
+  call check_real(error, D(dG%isc,dG%jsc+1)*fx%US%Z_to_m, 153.83, thr=0.01, &
+                  more="ISOMIP parameters: depth at x=50 km, y=40 km by hand [m]")
+  call check_real(error, dG%geoLatT(dG%isc,dG%jsc+1), 40.0, thr=1.0e-12, more="ISOMIP parameters: the middle row [km]")
+  call end_case(fx, dG)
+
+  ! In the 2-d setup the trough term is 2 dc / (1 + exp(2 wc / fc)), here 200 / (1 + exp(1)) = 53.79 m with a trough
+  ! depth of 100 m, a half-width of 4 km and a side wall width of 8 km.  At x = 50 km the bedrock length of 400 km
+  ! gives bx = -161.30 m as above, so the depth is 107.51 m.
+  call begin_case(fx, "user_topo_isomip2d_par", [character(len=60) :: 'ISOMIP_2D = True', &
+                  'ISOMIP_TROUGH_DEPTH = 100.0', 'ISOMIP_TROUGH_WIDTH = 4.0e3', 'ISOMIP_SIDE_WIDTH = 8.0e3', &
+                  'ISOMIP_BEDROCK_LENGTH = 400.0e3'], dG)
+  D(:,:) = -1.0
+  call ISOMIP_initialize_topography(D, dG, fx%PF, dG%max_depth, fx%US)
+  do j=1,3 ; do i=1,4
+    want(i,j) = isomip_depth(dG%geoLonT(dG%isc+i-1, dG%jsc+j-1), 0.0, 720.0, .true., 1000.0, 0.0, &
+                             dc=100.0, fc=8.0e3, wc=4.0e3, xbar=400.0e3)
+  enddo ; enddo
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-11, "ISOMIP 2d parameters")
+  call check_real(error, D(dG%isc,dG%jsc)*fx%US%Z_to_m, 107.51, thr=0.01, &
+                  more="ISOMIP 2d parameters: depth at x=50 km by hand [m]")
+  call end_case(fx, dG)
+
+  ! The 2-d setup with a minimum depth of 400 m and a maximum depth of 600 m: the bedrock depths are about 170, 312,
+  ! 507 and 632 m at x = 50, 150, 250 and 350 km, so the first two are set to half of the minimum depth, the third is
+  ! kept and the last is capped.
+  call begin_case(fx, "user_topo_isomip2d_lim", [character(len=60) :: 'ISOMIP_2D = True', &
+                  'MINIMUM_DEPTH = 400.0'], dG)
+  D(:,:) = -1.0
+  call ISOMIP_initialize_topography(D, dG, fx%PF, 600.0*fx%US%m_to_Z, fx%US)
+  do j=1,3 ; do i=1,4
+    want(i,j) = isomip_depth(dG%geoLonT(dG%isc+i-1, dG%jsc+j-1), 0.0, 720.0, .true., 600.0, 400.0)
+  enddo ; enddo
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-11, "ISOMIP 2d limits")
+  do j=1,3
+    want(:,j) = [200.0, 200.0, want(3,j), 600.0]
+  enddo
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-11, "ISOMIP 2d limits by hand")
+  call check_real(error, D(dG%isc+2,dG%jsc)*fx%US%Z_to_m, 507.2, thr=0.1, &
+                  more="ISOMIP 2d limits: depth at x=250 km by hand, between the limits [m]")
+  call end_case(fx, dG)
+end subroutine test_isomip_params
+
 !> The Kelvin wave domain has two land wedges, cut by lines that leave the south and north walls at the
 !! ROTATED_COAST_ANGLE.  With a 30 degree angle and no offset across the domain, a cell is land on the southern
 !! side if it is east of x = 100 km and y / (x - 100 km) < tan(30 deg) = 0.577, which includes (250,50)
@@ -248,6 +381,21 @@ subroutine test_kelvin(error)
   call Kelvin_initialize_topography(D, dG, fx%PF, dG%max_depth, fx%US)
   want(:,:) = 1000.0
   call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "Kelvin default")
+  call end_case(fx, dG)
+
+  ! With both offsets set, the southern line leaves the point (20 km, -50 km), so a cell is land if x > 20 km and
+  ! (y + 50 km) / (x - 20 km) < tan(35 deg) = 0.700: this is (250,50) at 0.435, (350,50) at 0.303 and (350,150) at
+  ! 0.606, and not (150,50) at 0.769 or (250,150) at 0.870.  The northern line leaves (380 km, 350 km) and gives the
+  ! mirror image, with land at (150,250), (50,250) and (50,150).  With either offset at 0 or at its default, or with
+  ! the two offsets exchanged, some of these cells change.
+  call begin_case(fx, "user_topo_kelvin_off", [character(len=60) :: 'ROTATED_COAST_ANGLE = 35.0', &
+                  'ROTATED_COAST_OFFSET_1 = 20.0', 'ROTATED_COAST_OFFSET_2 = 50.0', 'MINIMUM_DEPTH = 10.0'], dG)
+  D(:,:) = -1.0
+  call Kelvin_initialize_topography(D, dG, fx%PF, dG%max_depth, fx%US)
+  want(:,:) = 1000.0
+  want(3:4,1) = 5.0 ; want(4,2) = 5.0 ! Southern wedge
+  want(1:2,3) = 5.0 ; want(1,2) = 5.0 ! Northern wedge
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "Kelvin with offsets")
   call end_case(fx, dG)
 end subroutine test_kelvin
 
@@ -279,6 +427,51 @@ subroutine test_dome(error)
   call end_case(fx, dG)
 end subroutine test_dome
 
+!> DOME with a slope, a shelf depth and an inflow width that are not the defaults, and with shelf depths that are
+!! deeper than the maximum depth or shallower than the minimum depth.
+subroutine test_dome_params(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(dyn_horgrid_type), pointer :: dG ! The horizontal grid
+  real, allocatable :: D(:,:) ! The depth [Z ~> m]
+  real :: want(4,3) ! The expected depths [m]
+
+  ! A slope of 0.005 from a 300 m shelf gives 300 m + 0.005 * 50 km = 550 m at y = 50 km, and the 200 km wide inflow
+  ! channel from x = 100 km includes the cells at x = 150 and 250 km.
+  call begin_case(fx, "user_topo_dome_par", [character(len=60) :: 'DOME_SHELF_EDGE_LAT = 100.0', &
+                  'DOME_INFLOW_LON = 100.0', 'DOME_INFLOW_WIDTH = 200.0', 'DOME_TOPOG_SLOPE = 0.005', &
+                  'DOME_SHELF_DEPTH = 300.0', 'MINIMUM_DEPTH = 10.0'], dG)
+  allocate(D(dG%isd:dG%ied, dG%jsd:dG%jed), source=-1.0)
+  call DOME_initialize_topography(D, dG, fx%PF, 2000.0*fx%US%m_to_Z, fx%US)
+  want(:,1) = 550.0
+  want(:,2:3) = 5.0
+  want(2:3,2:3) = 300.0
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "DOME parameters")
+  call end_case(fx, dG)
+
+  ! A 1200 m shelf is deeper than the maximum depth of 1000 m, so the inflow channel and the slope are at 1000 m.
+  call begin_case(fx, "user_topo_dome_deep", [character(len=60) :: 'DOME_SHELF_EDGE_LAT = 100.0', &
+                  'DOME_INFLOW_LON = 100.0', 'DOME_SHELF_DEPTH = 1200.0', 'MINIMUM_DEPTH = 10.0'], dG)
+  D(:,:) = -1.0
+  call DOME_initialize_topography(D, dG, fx%PF, 1000.0*fx%US%m_to_Z, fx%US)
+  want(:,1) = 1000.0
+  want(:,2:3) = 5.0
+  want(2,2:3) = 1000.0
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "DOME shelf deeper than the maximum depth")
+  call end_case(fx, dG)
+
+  ! An 8 m shelf is shallower than the minimum depth of 10 m, so the inflow channel is land at half of the minimum
+  ! depth, while the slope south of the edge is 8 m + 0.01 * 50 km = 508 m.
+  call begin_case(fx, "user_topo_dome_shallow", [character(len=60) :: 'DOME_SHELF_EDGE_LAT = 100.0', &
+                  'DOME_INFLOW_LON = 100.0', 'DOME_SHELF_DEPTH = 8.0', 'MINIMUM_DEPTH = 10.0'], dG)
+  D(:,:) = -1.0
+  call DOME_initialize_topography(D, dG, fx%PF, 2000.0*fx%US%m_to_Z, fx%US)
+  want(:,1) = 508.0
+  want(:,2:3) = 5.0
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "DOME shelf shallower than the minimum depth")
+  call end_case(fx, dG)
+end subroutine test_dome_params
+
 !> The 2-d DOME topography has a flat shelf of depth 0.2 of the maximum out to a fraction of 0.1 of the domain,
 !! a linear slope to the full depth at 1 - 0.3 = 0.7 of the domain, and a flat basin beyond.  The cell centers are
 !! at x/L = 0.125, 0.375, 0.625 and 0.875, so the depths are max * (0.2 + 0.8 (x - 0.1) / 0.6) = 0.2333,
@@ -300,14 +493,14 @@ subroutine test_dome2d(error)
   call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "DOME2d")
   call end_case(fx, dG)
 
-  ! A shelf that is 60% of the domain and 50% as deep, with a basin from 0.8 on, puts the first three
-  ! cells on the flat shelf (x <= 0.6) or on the slope.
+  ! A shelf that is 50% of the domain and 50% as deep, with a basin from 0.8 on, puts the first two cells on the
+  ! flat shelf (x <= 0.5), the third on the slope and the fourth in the basin.
   call begin_case(fx, "user_topo_dome2d_b", [character(len=60) :: 'DOME2D_SHELF_WIDTH = 0.5', &
                   'DOME2D_BASIN_WIDTH = 0.2', 'DOME2D_SHELF_DEPTH = 0.5'], dG)
   D(:,:) = -1.0
   call DOME2d_initialize_topography(D, dG, fx%PF, dG%max_depth)
-  ! x = 0.125 and 0.375 are on the shelf, x = 0.625 is on the slope (0.5 to 0.8) 1/6 of the way down, and 0.875 in
-  ! the basin.
+  ! x = 0.125 and 0.375 are on the shelf, x = 0.625 is on the slope (0.5 to 0.8) 0.125 / 0.3 = 5/12 of the way down,
+  ! and 0.875 is in the basin.
   do j=1,3
     want(:,j) = [500.0, 500.0, 500.0 + 500.0*0.125/0.3, 1000.0]
   enddo
@@ -346,7 +539,87 @@ subroutine test_dumbbell(error)
   want(1,2) = 0.0 ; want(4,2) = 0.0
   call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "dumbbell rotated")
   call end_case(fx, dG)
+
+  ! The cells at x = +-50 km are 50 km on either side of the edge of the channel at 0.25 DUMBBELL_LEN: inside it
+  ! with DUMBBELL_LEN = 220 km (50 / 220 = 0.227) and outside of it with 180 km (50 / 180 = 0.278).
+  call begin_case(fx, "user_topo_dumbbell_220", [character(len=60) :: 'WESTLON = -200.0', 'SOUTHLAT = -150.0', &
+                  'DUMBBELL_LEN = 220.0'], dG)
+  D(:,:) = -1.0
+  call dumbbell_initialize_topography(D, dG, fx%PF, dG%max_depth)
+  want(:,:) = 1000.0
+  want(2:3,1) = 0.0 ; want(2:3,3) = 0.0
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "dumbbell, length 220 km")
+  call end_case(fx, dG)
+  call begin_case(fx, "user_topo_dumbbell_180", [character(len=60) :: 'WESTLON = -200.0', 'SOUTHLAT = -150.0', &
+                  'DUMBBELL_LEN = 180.0'], dG)
+  D(:,:) = -1.0
+  call dumbbell_initialize_topography(D, dG, fx%PF, dG%max_depth)
+  want(:,:) = 1000.0
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "dumbbell, length 180 km")
+  call end_case(fx, dG)
+
+  ! With DUMBBELL_FRACTION = 0.8 the channel is open for |y| / L_y < 0.4, which includes y = +-100 km (1/3).
+  call begin_case(fx, "user_topo_dumbbell_frac", [character(len=60) :: 'WESTLON = -200.0', 'SOUTHLAT = -150.0', &
+                  'DUMBBELL_LEN = 220.0', 'DUMBBELL_FRACTION = 0.8'], dG)
+  D(:,:) = -1.0
+  call dumbbell_initialize_topography(D, dG, fx%PF, dG%max_depth)
+  want(:,:) = 1000.0
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "dumbbell, fraction 0.8")
+  call end_case(fx, dG)
+
+  ! Rotated with DUMBBELL_FRACTION = 0.2, the channel at y = 0 is closed for |x| / L_x >= 0.1, which includes all of its
+  ! cells (|x| / L_x = 0.125 and 0.375).
+  call begin_case(fx, "user_topo_dumbbell_rfrac", [character(len=60) :: 'WESTLON = -200.0', 'SOUTHLAT = -150.0', &
+                  'DUMBBELL_LEN = 300.0', 'DUMBBELL_ROTATION = True', 'DUMBBELL_FRACTION = 0.2'], dG)
+  D(:,:) = -1.0
+  call dumbbell_initialize_topography(D, dG, fx%PF, dG%max_depth)
+  want(:,:) = 1000.0
+  want(:,2) = 0.0
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "dumbbell rotated, fraction 0.2")
+  call end_case(fx, dG)
 end subroutine test_dumbbell
+
+!> DOME and the dumbbell convert their lengths to the axis units when AXIS_UNITS = "m", so the same setup with axes in
+!! meters gives the same depths as with axes in km (the cases of test_dome and test_dumbbell).  DUMBBELL_LEN is still
+!! given in km, although it is logged with the units of the axes (#406).
+subroutine test_axis_units_m(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(dyn_horgrid_type), pointer :: dG ! The horizontal grid
+  real, allocatable :: D(:,:) ! The depth [Z ~> m]
+  real :: want(4,3) ! The expected depths [m]
+
+  call begin_case(fx, "user_topo_dome_m", [character(len=60) :: 'AXIS_UNITS = "m"', 'LENLON = 400.0e3', &
+                  'LENLAT = 300.0e3', 'DOME_SHELF_EDGE_LAT = 100.0', 'DOME_INFLOW_LON = 100.0', &
+                  'DOME_INFLOW_WIDTH = 100.0', 'MINIMUM_DEPTH = 10.0'], dG)
+  call check_real(error, dG%geoLatT(dG%isc,dG%jsc+1), 150.0e3, thr=1.0e-12*150.0e3, more="DOME in m: the axes are in m")
+  allocate(D(dG%isd:dG%ied, dG%jsd:dG%jed), source=-1.0)
+  call DOME_initialize_topography(D, dG, fx%PF, 2000.0*fx%US%m_to_Z, fx%US)
+  want(:,1) = 1100.0
+  want(:,2:3) = 5.0
+  want(2,2:3) = 600.0
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "DOME with axes in m")
+  call end_case(fx, dG)
+
+  call begin_case(fx, "user_topo_dumbbell_m", [character(len=60) :: 'AXIS_UNITS = "m"', 'LENLON = 400.0e3', &
+                  'LENLAT = 300.0e3', 'WESTLON = -200.0e3', 'SOUTHLAT = -150.0e3', 'DUMBBELL_LEN = 400.0'], dG)
+  D(:,:) = -1.0
+  call dumbbell_initialize_topography(D, dG, fx%PF, dG%max_depth)
+  want(:,:) = 1000.0
+  want(2:3,1) = 0.0 ; want(2:3,3) = 0.0
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "dumbbell with axes in m")
+  call end_case(fx, dG)
+
+  call begin_case(fx, "user_topo_dumbbell_rot_m", [character(len=60) :: 'AXIS_UNITS = "m"', 'LENLON = 400.0e3', &
+                  'LENLAT = 300.0e3', 'WESTLON = -200.0e3', 'SOUTHLAT = -150.0e3', 'DUMBBELL_LEN = 300.0', &
+                  'DUMBBELL_ROTATION = True'], dG)
+  D(:,:) = -1.0
+  call dumbbell_initialize_topography(D, dG, fx%PF, dG%max_depth)
+  want(:,:) = 1000.0
+  want(1,2) = 0.0 ; want(4,2) = 0.0
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "dumbbell rotated with axes in m")
+  call end_case(fx, dG)
+end subroutine test_axis_units_m
 
 !> The Phillips topography is the maximum depth minus a ridge of height HTOP and a mountain of height
 !! 2/3 HTOP.  Here the domain is 400 x 300 km, so the ridge spans x1 = 40 to x2 = 140 km, with the Drake-like gap
@@ -420,6 +693,17 @@ subroutine test_seamount(error)
                     thr=1.0e-9, more="seamount: Gaussian ridge with default height 0.5 and Lx = 100 km")
   enddo
   call end_case(fx, dG)
+
+  ! A zero length scale in x makes the seamount a ridge that is uniform in x, here with Ly = 150 / 300 = 0.5.
+  call begin_case(fx, "user_topo_seamount_x0", [character(len=60) :: 'SEAMOUNT_X_LENGTH_SCALE = 0.0', &
+                  'SEAMOUNT_Y_LENGTH_SCALE = 150.0'], dG)
+  D(:,:) = -1.0
+  call seamount_initialize_topography(D, dG, fx%PF, dG%max_depth)
+  do j=1,3
+    want(:,j) = 1000.0*(1.0 - 0.5*exp(-((y(j)/0.5)**2)))
+  enddo
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-11, "seamount with a zero x length scale")
+  call end_case(fx, dG)
 end subroutine test_seamount
 
 !> The dense water domain is made of five sections, whose widths are DENSE_WATER_DOMAIN_PARAMS as fractions
@@ -464,8 +748,9 @@ end subroutine test_dense_water
 
 !> The benchmark basin depth is -2 H_max (y (1 + 0.6 cos(4 pi x)) + 0.75 exp(-6 y) + 0.05 cos(10 pi x) - 0.7), limited
 !! to H_max (700 m here, so that the scale factor is 1400 m), and set to zero where it is below the minimum depth,
-!! where x and y are the fractions of the domain.  At the middle of the basin y = 1/2 and x = 3/8 the cosine of
-!! 4 pi x is zero, so the unlimited depth is -1400 (0.5 + 0.75 exp(-3) + 0.05 cos(3.75 pi) - 0.7).
+!! where x and y are the fractions of the domain.  The limit to H_max is never active, as the formula reaches at
+!! most 0.992 H_max anywhere in the domain, so no test can exercise it.  At the middle of the basin y = 1/2 and
+!! x = 3/8 the cosine of 4 pi x is zero, so the unlimited depth is -1400 (0.5 + 0.75 exp(-3) + 0.05 cos(3.75 pi) - 0.7).
 subroutine test_benchmark(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -558,6 +843,60 @@ subroutine test_neverworld(error)
   call end_case(fx, dG)
 end subroutine test_neverworld
 
+!> The features of Neverworld at points where only one or two of them are not zero, with spike(x, L) =
+!! 1 - sin(pi min(|x/L|, 0.5)) and cosbell(x, L) = (1 + cos(pi min(|x/L|, 1))) / 2.  With s = spike(L/4, L) =
+!! 1 - sin(pi/4), the fractions of the maximum depth that are taken away are:
+!!  - at (0.95, 0.45), South America 1.2 spike(x - 1, 0.2) = 1.2 s and the Drake Passage ridge
+!!    0.1 cosbell(x - 1, 0.1) = 0.05;
+!!  - at (0.95, 0.20), the ridge alone, 0.05, as South America is multiplied by spike(y - 0.3, 0.2) = 0;
+!!  - at (0.16, 0.18), the crest of the Scotia Arc East, 0.5, and at (0.185, 0.115) on its flank,
+!!    0.5 cosbell(0.025, 0.05) cosbell(0.065, 0.13)**0.4 = 0.25 * 0.5**0.4;
+!!  - at (0.30, 0.03) and (0.30, 0.97), halfway into the southern and northern walls, 1.1 s;
+!!  - at (0.97, 0.09), the Antarctic Peninsula 1.2 spike(x - 1, 0.12) spike(y - 0.06, 0.12) = 1.2 s**2 and the ridge
+!!    0.1 cosbell(0.03, 0.1) = 0.05 (1 + cos(0.3 pi));
+!!  - at (0.08, 0.10), the crest of the Scotia Arc South, 0.4, and the ridge, 0.05 (1 + cos(0.8 pi));
+!!  - at (0.09, 0.26), the crest of the Scotia Arc North, 0.4, the ridge, 0.05 (1 + cos(0.9 pi)), and South America
+!!    1.2 spike(0.09, 0.2) spike(-0.04, 0.2) = 1.2 (1 - sin(0.45 pi)) (1 - sin(0.2 pi)).
+!! The amplitude of the continents NL_CONTINENT_AMP scales all of these but the walls.
+subroutine test_neverworld_features(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(dyn_horgrid_type), pointer :: dG ! The horizontal grid
+  real, allocatable :: D(:,:) ! The depth [Z ~> m]
+  real :: xs(9), ys(9) ! The positions as fractions of the domain [nondim]
+  real :: frac(9)  ! The fractions of the maximum depth that are taken away [nondim]
+  real :: s        ! The spike function at a quarter of its width [nondim]
+  real :: amp      ! The amplitude of the continents [nondim]
+  real :: want(9)  ! The expected depths [m]
+  integer :: m
+
+  s = 1.0 - sin(0.25*pi)
+  xs = [0.95, 0.95, 0.16, 0.185, 0.30, 0.30, 0.97, 0.08, 0.09]
+  ys = [0.45, 0.20, 0.18, 0.115, 0.03, 0.97, 0.09, 0.10, 0.26]
+  frac = [1.2*s + 0.05, 0.05, 0.5, 0.25*0.5**0.4, 1.1*s, 1.1*s, 1.2*s**2 + 0.05*(1.0 + cos(0.3*pi)), &
+          0.4 + 0.05*(1.0 + cos(0.8*pi)), &
+          0.4 + 0.05*(1.0 + cos(0.9*pi)) + 1.2*(1.0 - sin(0.45*pi))*(1.0 - sin(0.2*pi))]
+  do m=1,2
+    amp = 1.0 ; if (m == 2) amp = 0.5
+    if (m == 1) then
+      call begin_case(fx, "user_topo_never_f", [character(len=60) :: 'NL_ROUGHNESS_AMP = 0.0'], dG)
+    else
+      call begin_case(fx, "user_topo_never_f2", [character(len=60) :: 'NL_ROUGHNESS_AMP = 0.0', &
+                      'NL_CONTINENT_AMP = 0.5'], dG)
+    endif
+    allocate(D(dG%isd:dG%ied, dG%jsd:dG%jed), source=-1.0)
+    call place_points(dG, dG%west_lon + xs*dG%len_lon, dG%south_lat + ys*dG%len_lat)
+    call Neverworld_initialize_topography(D, dG, fx%PF, dG%max_depth)
+    want = 1000.0*(1.0 - amp*frac)
+    ! The walls do not depend on the amplitude of the continents.
+    want(5:6) = 1000.0*(1.0 - frac(5:6))
+    call check_points(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "Neverworld features, NL_CONTINENT_AMP = "// &
+                      trim(merge("1.0", "0.5", m == 1)))
+    deallocate(D)
+    call end_case(fx, dG)
+  enddo
+end subroutine test_neverworld_features
+
 !> The sloshing topography is flat, and the shelfwave depth is the minimum depth times exp(2 y / Ly), with y
 !! measured from the southern boundary: at y = 50, 150 and 250 km with Ly = 100 km these are exp(1), exp(3) and
 !! exp(5) times the minimum depth.
@@ -582,10 +921,88 @@ subroutine test_sloshing_shelfwave(error)
   enddo
   call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-11, "shelfwave")
   call end_case(fx, dG)
+
+  ! A zero length scale in y makes the shelfwave depth uniform, at the minimum depth.
+  call begin_case(fx, "user_topo_shelfwave_y0", [character(len=60) :: 'SHELFWAVE_Y_LENGTH_SCALE = 0.0', &
+                  'MINIMUM_DEPTH = 20.0'], dG)
+  D(:,:) = -1.0
+  call shelfwave_initialize_topography(D, dG, fx%PF, dG%max_depth, fx%US)
+  want(:,:) = 20.0
+  call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, "shelfwave with a zero y length scale")
+  call end_case(fx, dG)
 end subroutine test_sloshing_shelfwave
 
+!> Set the depths with one of the eight routines whose topography is placed relative to the origin of the axes:
+!! 1 DOME2d, 2 dense water, 3 seamount, 4 benchmark, 5 Neverworld, 6 Phillips, 7 shelfwave and 8 Kelvin.
+subroutine topography_by_number(n, D, dG, fx)
+  integer,                 intent(in)    :: n  !< The number of the routine
+  type(dyn_horgrid_type),  pointer       :: dG !< The horizontal grid
+  real, dimension(dG%isd:dG%ied,dG%jsd:dG%jed), &
+                           intent(out)   :: D  !< The depth [Z ~> m]
+  type(test_fixture_type), intent(inout) :: fx !< The model setup
+
+  select case (n)
+    case (1) ; call DOME2d_initialize_topography(D, dG, fx%PF, dG%max_depth)
+    case (2) ; call dense_water_initialize_topography(D, dG, fx%PF, dG%max_depth)
+    case (3) ; call seamount_initialize_topography(D, dG, fx%PF, dG%max_depth)
+    case (4) ; call benchmark_initialize_topography(D, dG, fx%PF, dG%max_depth, fx%US)
+    case (5) ; call Neverworld_initialize_topography(D, dG, fx%PF, dG%max_depth)
+    case (6) ; call Phillips_initialize_topography(D, dG, fx%PF, dG%max_depth, fx%US)
+    case (7) ; call shelfwave_initialize_topography(D, dG, fx%PF, dG%max_depth, fx%US)
+    case (8) ; call Kelvin_initialize_topography(D, dG, fx%PF, dG%max_depth, fx%US)
+  end select
+end subroutine topography_by_number
+
+!> The topography of DOME2d, dense water, seamount, benchmark, Neverworld, Phillips, shelfwave and Kelvin is placed
+!! relative to the western and southern edges of the domain, so moving the origin of the axes to WESTLON = 130 km and
+!! SOUTHLAT = -70 km does not change the depths.  The parameters of each routine are chosen so that its depths vary
+!! from cell to cell in the directions that it depends on.
+subroutine test_origin(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(dyn_horgrid_type), pointer :: dG ! The horizontal grid
+  real, allocatable :: D(:,:) ! The depth [Z ~> m]
+  real :: want(4,3) ! The depths with the origin at zero [m]
+  character(len=60) :: lines(4) ! The parameters of a routine
+  character(len=12), parameter :: names(8) = [ character(len=12) :: "DOME2d", "dense water", "seamount", &
+      "benchmark", "Neverworld", "Phillips", "shelfwave", "Kelvin" ] ! The names of the routines
+  integer :: n
+
+  do n=1,8
+    lines(:) = '! No other parameters'
+    select case (n)
+      case (2) ; lines(1) = 'DENSE_WATER_DOMAIN_PARAMS = 0.1, 0.2, 0.3, 0.2, 0.2'
+      case (3) ; lines(1) = 'SEAMOUNT_X_LENGTH_SCALE = 200.0' ; lines(2) = 'SEAMOUNT_Y_LENGTH_SCALE = 150.0'
+      case (6) ; lines(1) = 'PHILLIPS_HTOP = 200.0'
+      case (7) ; lines(1) = 'SHELFWAVE_Y_LENGTH_SCALE = 100.0' ; lines(2) = 'MINIMUM_DEPTH = 20.0'
+      case (8) ; lines(1) = 'ROTATED_COAST_ANGLE = 35.0' ; lines(2) = 'ROTATED_COAST_OFFSET_1 = 20.0'
+                 lines(3) = 'ROTATED_COAST_OFFSET_2 = 50.0' ; lines(4) = 'MINIMUM_DEPTH = 10.0'
+    end select
+    call begin_case(fx, "user_topo_origin0", lines, dG)
+    allocate(D(dG%isd:dG%ied, dG%jsd:dG%jed), source=-1.0)
+    call topography_by_number(n, D, dG, fx)
+    want(:,:) = D(dG%isc:dG%iec,dG%jsc:dG%jec)*fx%US%Z_to_m
+    call check(error, maxval(want) > minval(want) + 1.0, &
+               more=trim(names(n))//": the depths vary across the domain, so that a shift would be seen")
+    call end_case(fx, dG)
+
+    call begin_case(fx, "user_topo_origin1", [character(len=60) :: lines, 'WESTLON = 130.0', 'SOUTHLAT = -70.0'], dG)
+    D(:,:) = -1.0
+    call topography_by_number(n, D, dG, fx)
+    call check_real(error, dG%geoLonT(dG%isc,dG%jsc), 180.0, thr=1.0e-12*180.0, &
+                    more=trim(names(n))//": the first cell is at x = 180 km with the origin moved")
+    call check_depths(error, D*fx%US%Z_to_m, dG, want, 1.0e-12, trim(names(n))//" with the origin moved")
+    deallocate(D)
+    call end_case(fx, dG)
+  enddo
+end subroutine test_origin
+
 !> Set up a basin builder case with one piece, whose parameters are given as the text after the "=" of its
-!! BBUILDER_001_PARS parameter, and return the depths [Z ~> m] on the grid, with a maximum depth of 1000.
+!! BBUILDER_001_PARS parameter, and return the depths on the grid, with a maximum depth of 1000.  The basin builder
+!! reads the shelf depths and ridge heights in m and takes them as being in the units of the maximum depth, so the
+!! maximum depth is given in m here and the depths are in m whatever the rescaling of depths.  The model passes a
+!! maximum depth in [Z ~> m] instead, which is wrong when depths are rescaled (#405); that is
+!! tested through the model in test_bbuilder_model and test_bbuilder_model_depths.
 subroutine one_piece(fx, name, func, pars, dG, D)
   type(test_fixture_type), intent(inout) :: fx      !< The model setup
   character(len=*),        intent(in)    :: name    !< The name of the test
@@ -726,6 +1143,102 @@ subroutine test_bbuilder_ridges(error)
   call end_case(fx, dG)
 end subroutine test_bbuilder_ridges
 
+!> Set up a basin builder case with one piece, as in one_piece, move the first cells to the given points and return the
+!! depths in m, with a maximum depth of 1000.
+subroutine one_piece_at(fx, name, func, pars, x, y, dG, D)
+  type(test_fixture_type), intent(inout) :: fx      !< The model setup
+  character(len=*),        intent(in)    :: name    !< The name of the test
+  character(len=*),        intent(in)    :: func    !< The basin builder function
+  character(len=*),        intent(in)    :: pars    !< The parameter list for the function
+  real,                    intent(in)    :: x(:)    !< The x positions of the points [km]
+  real,                    intent(in)    :: y(:)    !< The y positions of the points [km]
+  type(dyn_horgrid_type),  pointer       :: dG      !< The horizontal grid that is built
+  real, allocatable,       intent(out)   :: D(:,:)  !< The depth [m]
+
+  call begin_case(fx, name, ([character(len=100) :: 'BBUILDER_N = 1', 'BBUILDER_001_FUNC = "'//func//'"', &
+                  'BBUILDER_001_PARS = '//pars]), dG)
+  allocate(D(dG%isd:dG%ied, dG%jsd:dG%jed), source=-1.0)
+  call place_points(dG, x, y)
+  call basin_builder_topography(D, dG, fx%PF, 1000.0)
+end subroutine one_piece_at
+
+!> The basin builder at points that are off the axes of its lines and circles, beyond the ends of its lines, inside
+!! its rings, and in the land part of its coasts, so that the distances are Euclidean distances and the ends of the
+!! lines, the side of a ring and the land fraction of the coastal profile all matter.  The coastal profile with a
+!! footprint of 100 km and a 200 m shelf is 0 up to 12.5 km from the coast, 100 m at 18.75 km, 200 m at 50 km, 600 m
+!! at 75 km on the slope, where the S-curve is 1/2, and 1000 m beyond 100 km.
+subroutine test_bbuilder_general(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(dyn_horgrid_type), pointer :: dG ! The horizontal grid
+  real, allocatable :: D(:,:) ! The depth [m]
+  real :: ax, ay ! The components of the unit normal to the angled coast [nondim]
+  real :: dist(7) ! Distances from the angled coast [km]
+
+  ! A conic N-S ridge from y = 100 to 200 km at x = 150 km, with a 200 km footprint: (210,280) is 60 km east and 80 km
+  ! north of the end, so 100 km from it, where the cone is 1/2 (with max(|dx|,|dy|) or |dx| + |dy| it would be 80 or
+  ! 140 km); (150,250) and (150,50) are 50 km beyond the ends, where the cone is 3/4; and (250,150) is 100 km to the
+  ! side.  The same ridge given from its northern end to its southern end gives the same depths.
+  call one_piece_at(fx, "user_topo_bb_g_nsc", "NS_CONIC_RIDGE", "150.0, 100.0, 200.0, 200.0, 400.0", &
+                    [210.0, 150.0, 150.0, 250.0], [280.0, 250.0, 50.0, 150.0], dG, D)
+  call check_points(error, D, dG, [800.0, 700.0, 700.0, 800.0], 1.0e-12, "basin builder NS_CONIC_RIDGE ends")
+  call end_case(fx, dG)
+  call one_piece_at(fx, "user_topo_bb_g_nsc_r", "NS_CONIC_RIDGE", "150.0, 200.0, 100.0, 200.0, 400.0", &
+                    [210.0, 150.0, 150.0, 250.0], [280.0, 250.0, 50.0, 150.0], dG, D)
+  call check_points(error, D, dG, [800.0, 700.0, 700.0, 800.0], 1.0e-12, "basin builder NS_CONIC_RIDGE reversed")
+  call end_case(fx, dG)
+
+  ! The S-curve ridge is 1 - 0.4 (1 - 5/32) at 50 km beyond its end (a quarter of the footprint) and 1 - 0.4 / 2 at
+  ! 100 km from its end.
+  call one_piece_at(fx, "user_topo_bb_g_nss", "NS_SCURVE_RIDGE", "150.0, 100.0, 200.0, 200.0, 400.0", &
+                    [150.0, 210.0, 90.0], [250.0, 280.0, 20.0], dG, D)
+  call check_points(error, D, dG, [662.5, 800.0, 800.0], 1.0e-12, "basin builder NS_SCURVE_RIDGE ends")
+  call end_case(fx, dG)
+
+  ! A N-S coast at x = 50 km from y = 100 to 200 km: (95,260) and (95,40) are 45 km east and 60 km beyond the ends,
+  ! 75 km from them; (60,150) and (68.75,150) are 10 km and 18.75 km from the coast, in the land part and halfway up
+  ! the beach.
+  call one_piece_at(fx, "user_topo_bb_g_ns", "NS_COAST", "50.0, 100.0, 200.0, 100.0, 200.0", &
+                    [95.0, 95.0, 60.0, 68.75], [260.0, 40.0, 150.0, 150.0], dG, D)
+  call check_points(error, D, dG, [600.0, 600.0, 0.0, 100.0], 1.0e-12, "basin builder NS_COAST off the axes")
+  call end_case(fx, dG)
+
+  ! An E-W coast at y = 150 km from x = 100 to 300 km, with the same distances as above.
+  call one_piece_at(fx, "user_topo_bb_g_ew", "EW_COAST", "150.0, 100.0, 300.0, 100.0, 200.0", &
+                    [345.0, 55.0, 200.0, 200.0], [210.0, 90.0, 160.0, 131.25], dG, D)
+  call check_points(error, D, dG, [600.0, 600.0, 0.0, 100.0], 1.0e-12, "basin builder EW_COAST off the axes")
+  call end_case(fx, dG)
+
+  ! An angled coast that crosses the x axis at 400 km and the y axis at 200 km, on the line x / 400 + y / 200 = 1,
+  ! whose unit normal toward the ocean is (1, 2) / sqrt(5).  The points are on the normal through (200,100) at
+  ! distances of 0, 10, 18.75, 50, 75, -30 and 120 km, and on the normal through (360,20) at 75 km.  With the two
+  ! intersections exchanged, (200,100) would be 44.7 km from the coast.
+  ax = 1.0/sqrt(5.0) ; ay = 2.0/sqrt(5.0)
+  dist = [0.0, 10.0, 18.75, 50.0, 75.0, -30.0, 120.0]
+  call one_piece_at(fx, "user_topo_bb_g_ac", "ANGLED_COAST", "400.0, 200.0, 100.0, 200.0", &
+                    [200.0 + ax*dist, 360.0 + ax*75.0], [100.0 + ay*dist, 20.0 + ay*75.0], dG, D)
+  call check_points(error, D, dG, [0.0, 0.0, 100.0, 200.0, 600.0, 0.0, 1000.0, 600.0], 1.0e-11, &
+                    "basin builder ANGLED_COAST with unequal intersections")
+  call end_case(fx, dG)
+
+  ! A conic ring of radius 50 km around (200,150) with a 50 km footprint, clipped at 0.4: (254,222) is 90 km from the
+  ! center and (206,158) is 10 km from it, both 40 km off the ring, where the cone is 0.2; (230,190) is on the ring
+  ! off the axes, and the center is 50 km off the ring.  With max(|dx|,|dy|) for the distance, these would be 22 km
+  ! and 42 km off the ring.
+  call one_piece_at(fx, "user_topo_bb_g_cc", "CIRC_CONIC_RIDGE", "200.0, 150.0, 50.0, 50.0, 400.0", &
+                    [254.0, 206.0, 230.0, 200.0], [222.0, 158.0, 190.0, 150.0], dG, D)
+  call check_points(error, D, dG, [800.0, 800.0, 600.0, 1000.0], 1.0e-12, "basin builder CIRC_CONIC_RIDGE off the axes")
+  call end_case(fx, dG)
+
+  ! The same ring with an S-curve profile: 40 km off the ring, inside or outside it, the height is 1 - scurve(0.8) =
+  ! 1 - 0.896 = 0.104 of 400 m, and at (218,174), 30 km from the center and 20 km off the ring, it is
+  ! 1 - scurve(0.4) = 1 - 0.352 = 0.648 of 400 m.
+  call one_piece_at(fx, "user_topo_bb_g_cs", "CIRC_SCURVE_RIDGE", "200.0, 150.0, 50.0, 50.0, 400.0", &
+                    [254.0, 206.0, 218.0, 230.0], [222.0, 158.0, 174.0, 190.0], dG, D)
+  call check_points(error, D, dG, [958.4, 958.4, 740.8, 600.0], 1.0e-12, "basin builder CIRC_SCURVE_RIDGE off the axes")
+  call end_case(fx, dG)
+end subroutine test_bbuilder_general
+
 !> When there is more than one piece, each cell takes the shallowest of the pieces.  Here an N-S ridge and an E-W coast
 !! are combined, and an unknown function name is a fatal error that is not exercised here.
 subroutine test_bbuilder_combine(error)
@@ -739,7 +1252,7 @@ subroutine test_bbuilder_combine(error)
                   'BBUILDER_001_FUNC = "ns_conic_ridge"', 'BBUILDER_001_PARS = 150.0, 0.0, 300.0, 200.0, 400.0', &
                   'BBUILDER_002_FUNC = "EW_COAST"', 'BBUILDER_002_PARS = 150.0, 100.0, 300.0, 100.0, 200.0'], dG)
   allocate(D(dG%isd:dG%ied, dG%jsd:dG%jed), source=-1.0)
-  call basin_builder_topography(D, dG, fx%PF, 1000.0)
+  call basin_builder_topography(D, dG, fx%PF, 1000.0) ! The maximum depth is in m, as in one_piece.
   want(:,:) = 1000.0
   want(1,:) = 800.0 ; want(3,:) = 800.0 ; want(2,:) = 600.0 ! The ridge, from piece 1
   want(2:3,2) = 0.0 ! The coast of piece 2 is on y = 150 km between x = 100 and 300 km, so the cells at x = 150, 250 km
@@ -748,5 +1261,88 @@ subroutine test_bbuilder_combine(error)
   call check_depths(error, D, dG, want, 1.0e-11, "basin builder two pieces")
   call end_case(fx, dG)
 end subroutine test_bbuilder_combine
+
+!> Each function as the second of two pieces, with a conic N-S ridge at x = 350 km as the first piece, so that the
+!! depths of the ridge (1000, 1000, 800 and 600 m at x = 50, 150, 250 and 350 km) are kept where the second piece is
+!! deeper.  The second pieces are on the western side of the domain:
+!!  - a N-S coast at x = 50 km with a 100 km footprint: land at x = 50 km and the full depth from x = 150 km;
+!!  - an angled coast on x / 200 + y / 100 = 1 with a 10 km footprint: land at (50,50), which is behind it, and the
+!!    full depth at the other cells, which are more than 10 km in front of it;
+!!  - an S-curve N-S ridge at x = 50 km, with depths 600, 800 and 1000 m at 0, 100 and 200 km from it;
+!!  - conic and S-curve rings of radius 100 km around (50,150) with a 40 km footprint: 600 m at (150,150), (50,50) and
+!!    (50,250), which are on the ring, and the full depth at the other cells, which are at least 41 km off it.
+subroutine test_bbuilder_second_piece(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(dyn_horgrid_type), pointer :: dG ! The horizontal grid
+  real, allocatable :: D(:,:) ! The depth [Z ~> m]
+  real :: want(4,3) ! The expected depths [m]
+  character(len=40), parameter :: funcs(5) = [character(len=40) :: 'NS_COAST', 'ANGLED_COAST', 'NS_SCURVE_RIDGE', &
+                                   'CIRC_CONIC_RIDGE', 'CIRC_SCURVE_RIDGE'] ! The second pieces
+  character(len=60), parameter :: pars(5) = [character(len=60) :: '50.0, 0.0, 300.0, 100.0, 200.0', &
+      '200.0, 100.0, 10.0, 200.0', '50.0, 0.0, 300.0, 200.0, 400.0', '50.0, 150.0, 100.0, 40.0, 400.0', &
+      '50.0, 150.0, 100.0, 40.0, 400.0'] ! The parameters of the second pieces
+  integer :: n, j
+
+  do n=1,5
+    call begin_case(fx, "user_topo_bb_second", [character(len=100) :: 'BBUILDER_N = 2', &
+                    'BBUILDER_001_FUNC = "NS_CONIC_RIDGE"', 'BBUILDER_001_PARS = 350.0, 0.0, 300.0, 200.0, 400.0', &
+                    'BBUILDER_002_FUNC = "'//trim(funcs(n))//'"', 'BBUILDER_002_PARS = '//trim(pars(n))], dG)
+    allocate(D(dG%isd:dG%ied, dG%jsd:dG%jed), source=-1.0)
+    call basin_builder_topography(D, dG, fx%PF, 1000.0)
+    do j=1,3 ; want(:,j) = [1000.0, 1000.0, 800.0, 600.0] ; enddo
+    select case (n)
+      case (1) ; want(1,:) = 0.0
+      case (2) ; want(1,1) = 0.0
+      case (3) ; want(1,:) = 600.0 ; want(2,:) = 800.0
+      case (4:5) ; want(2,2) = 600.0 ; want(1,1) = 600.0 ; want(1,3) = 600.0
+    end select
+    call check_depths(error, D, dG, want, 1.0e-12, "basin builder with "//trim(funcs(n))//" second")
+    deallocate(D)
+    call end_case(fx, dG)
+  enddo
+end subroutine test_bbuilder_second_piece
+
+!> The basin builder as the model calls it, with TOPO_CONFIG = "bbuilder" and the maximum depth in [Z ~> m], for a N-S
+!! coast at x = 350 km with a 100 km footprint.  The cell on the coast is land and the cells 100 km or more from it are
+!! at the maximum depth whatever the shelf depth, so this does not depend on #405, while the
+!! depths on the shelf and on a ridge are checked by test_bbuilder_model_depths.
+subroutine test_bbuilder_model(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(dyn_horgrid_type), pointer :: dG ! The horizontal grid
+  real :: want(4,3) ! The expected depths [m]
+
+  call begin_case(fx, "user_topo_bb_model", [character(len=100) :: 'TOPO_CONFIG = "bbuilder"', 'BBUILDER_N = 1', &
+                  'BBUILDER_001_FUNC = "NS_COAST"', 'BBUILDER_001_PARS = 350.0, 0.0, 300.0, 100.0, 200.0'], dG)
+  want(:,:) = 1000.0
+  want(4,:) = 0.0
+  call check_depths(error, dG%bathyT*fx%US%Z_to_m, dG, want, 1.0e-11, "basin builder through TOPO_CONFIG")
+  call check_real(error, dG%max_depth*fx%US%Z_to_m, 1000.0, thr=1.0e-9, &
+                  more="basin builder through TOPO_CONFIG: the maximum depth [m]")
+  call end_case(fx, dG)
+end subroutine test_bbuilder_model
+
+!> The basin builder as the model calls it, with TOPO_CONFIG = "bbuilder", a conic N-S ridge 400 m high at
+!! x = 150 km with a 200 km footprint, and a N-S coast at x = 400 km with a 100 km footprint and a 200 m shelf.  The
+!! depths are 800, 600 and 800 m on the ridge and 200 m on the shelf, 50 km from the coast.  This fails when depths
+!! are rescaled, as the shelf depth and ridge height are read in m and divided by the maximum depth in
+!! [Z ~> m] (#405): with Z_RESCALE_POWER = 11 the ridge becomes land and the shelf is at the
+!! maximum depth.
+subroutine test_bbuilder_model_depths(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(dyn_horgrid_type), pointer :: dG ! The horizontal grid
+  real :: want(4,3) ! The expected depths [m]
+  integer :: j
+
+  call begin_case(fx, "user_topo_bb_model2", [character(len=100) :: 'TOPO_CONFIG = "bbuilder"', 'BBUILDER_N = 2', &
+                  'BBUILDER_001_FUNC = "NS_CONIC_RIDGE"', 'BBUILDER_001_PARS = 150.0, 0.0, 300.0, 200.0, 400.0', &
+                  'BBUILDER_002_FUNC = "NS_COAST"', 'BBUILDER_002_PARS = 400.0, 0.0, 300.0, 100.0, 200.0'], dG)
+  do j=1,3 ; want(:,j) = [800.0, 600.0, 800.0, 200.0] ; enddo
+  call check_depths(error, dG%bathyT*fx%US%Z_to_m, dG, want, 1.0e-11, &
+                    "basin builder through TOPO_CONFIG (#405)")
+  call end_case(fx, dG)
+end subroutine test_bbuilder_model_depths
 
 end module MOM_user_topography_tests
