@@ -60,7 +60,7 @@ public :: collect_restart_tests, integration_end
 public :: collect_rk2b_obc_tests, collect_rk2b_opts_tests, collect_waves_pgf_tests, collect_nonbous_obc_tests
 public :: collect_unsplit_obc_tests
 public :: collect_ale_opts_tests, collect_nonbous_opts_tests, collect_rotated_obc_tests, collect_resolved_tests
-public :: collect_obc_ssh_tests
+public :: collect_obc_ssh_tests, collect_rotated_melt_tests
 
 !> The description of a run of the model
 type :: run_spec
@@ -251,6 +251,15 @@ subroutine collect_rotated_tests(tests)
 
   tests = [ new_unittest("ALE model with rotated index map and homogenized forcing", test_rotated) ]
 end subroutine collect_rotated_tests
+
+!> Collect the test of the melt potential of an ALE model with ePBL and a rotated index map, which fails until
+!! #407 is fixed
+subroutine collect_rotated_melt_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("melt potential of an ALE model with ePBL and a rotated index map (#407)", &
+                         test_rotated_melt) ]
+end subroutine collect_rotated_melt_tests
 
 !> Collect the tests of a non-Boussinesq ALE model
 subroutine collect_nonbous_tests(tests)
@@ -616,6 +625,37 @@ subroutine test_rotated(error)
 
   call check_state(error, res, spec, "rotated")
 end subroutine test_rotated
+
+!> The rotated ALE model of test_rotated with an ePBL mixed layer, so that the melt potential of the warm surface
+!! water is positive, as it is in the ALE model with ePBL of test_ale that is not rotated.  This fails until
+!! #407 is fixed: with ROTATE_INDEX, extract_surface_state (MOM.F90) allocates the surface state
+!! on the rotated grid without the melt potential, so the melt potential is neither computed nor rotated back, and
+!! the surface state of the driver keeps its zeros.
+subroutine test_rotated_melt(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(run_spec) :: spec ! The run to make
+  type(run_result) :: res ! The results of the run
+
+  spec%name = "rotated_melt"
+  spec%params = [character(len=120) :: &
+    'SPLIT = True', 'USE_POROUS_BARRIER = False', 'NIGLOBAL = 8', 'NJGLOBAL = 6', 'NK = 5', &
+    'NIHALO = 4', 'NJHALO = 4', 'DT = 1800.0', 'ROTATE_INDEX = True', 'INDEX_TURNS = 1', &
+    'HOMOGENIZE_FORCINGS = True', 'UPDATE_USTAR = True', &
+    'USE_REGRIDDING = True', 'COORD_CONFIG = "ALE"', 'REGRIDDING_COORDINATE_MODE = "Z*"', &
+    'THICKNESS_CONFIG = "uniform"', 'TS_CONFIG = "linear"', &
+    'T_TOP = 20.0', 'T_RANGE = 10.0', 'S_TOP = 35.0', 'S_RANGE = 1.0', 'MAXIMUM_DEPTH = 1000.0', &
+    'KV = 1.0E-04', 'HBBL = 10.0', 'HMIX_FIXED = 0.5', 'KD = 2.0E-05', 'C_P = 3925.0', 'MAXVEL = 10.0', &
+    'HFREEZE = 20.0', 'ENERGETICS_SFC_PBL = True']
+  spec%dt = 1800.0 ; spec%dt_forcing = 3600.0 ; spec%n_rest = 2 ; spec%n_forced = 3
+  ! The melt potential is checked below, with its value in the message.
+  spec%use_temp = .true. ; spec%check_melt = .false. ; spec%rotated = .true.
+  spec%taux = 0.1 ; spec%heat = -50.0
+  call run_model(spec, res)
+
+  call check_state(error, res, spec, "rotated_melt")
+  call check(error, res%melt_pot_min > 0.0, more="rotated_melt: the melt potential of a warm ocean is positive, "// &
+             "but its smallest value is "//to_string(res%melt_pot_min)//" J m-2 (#407)")
+end subroutine test_rotated_melt
 
 !> A non-Boussinesq ALE model.  The momentum balance and the stocks are in mass units.
 subroutine test_nonbous(error)
