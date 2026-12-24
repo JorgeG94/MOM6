@@ -4,7 +4,8 @@
 
 !> Tests for the vertical regridding control module, MOM_regridding: reading the target coordinate from
 !! a parameter file, the accessors of the target coordinate, and the 3-d grid generation for the z*,
-!! sigma, rho, HyCOM1, Hybgen and adaptive coordinates.
+!! sigma, rho, HyCOM1 and adaptive coordinates.  The Hybgen grid generation is tested in
+!! MOM_hybgen_regrid_driver_tests.
 !!
 !! The tests use the shared grid of the test fixture, which is flat and 1000 m deep, with a linear
 !! equation of state, rho = 1000 - 0.2 T + 0.8 S, where one is needed.  All comparisons are made in
@@ -13,7 +14,7 @@
 !! by an amount that varies across the domain.
 module MOM_regridding_tests
 
-use MOM_EOS, only : EOS_type, EOS_init, calculate_density
+use MOM_EOS, only : EOS_type, EOS_init
 use MOM_regridding, only : regridding_CS, initialize_regridding, end_regridding, regridding_main
 use MOM_regridding, only : set_regrid_params, get_regrid_size, getCoordinateResolution
 use MOM_regridding, only : getCoordinateInterfaces, getCoordinateUnits, getCoordinateShortName
@@ -23,10 +24,8 @@ use MOM_regridding, only : set_h_neglect, set_dz_neglect, check_grid_column
 use MOM_regridding, only : inflate_vanished_layers_old, convective_adjustment
 use MOM_regridding, only : set_target_densities, set_target_densities_from_GV
 use MOM_regridding, only : get_zlike_CS, get_sigma_CS, get_rho_CS, setCoordinateResolution
-use MOM_regridding, only : set_target_densities_from_GV
 use netcdf, only : nf90_create, nf90_open, nf90_redef, nf90_enddef, nf90_def_dim, nf90_def_var, nf90_put_var
 use netcdf, only : nf90_close, NF90_CLOBBER, NF90_WRITE, NF90_DOUBLE, NF90_NOERR
-use MOM_hybgen_regrid, only : hybgen_regrid_CS
 use MOM_grid, only : ocean_grid_type
 use MOM_io, only : MOM_netCDF_file, MOM_infra_file, MOM_field, vardesc, var_desc
 use MOM_io, only : create_MOM_file, MOM_write_field, SINGLE_FILE
@@ -38,7 +37,7 @@ use coord_sigma, only : build_sigma_column, sigma_CS
 use coord_rho, only : build_rho_column, rho_CS
 use coord_zlike, only : zlike_CS
 use testdrive, only : error_type, new_unittest, unittest_type, to_string
-use MOM_testdrive_utils, only : check, check_real, check_real_array, fail
+use MOM_testdrive_utils, only : check, check_real, check_real_array
 
 implicit none ; private
 
@@ -48,8 +47,14 @@ character(len=*), parameter :: mdl = "MOM_regridding_tests" !< The module name u
 real, parameter :: depth_m = 1000.0 !< The depth of the flat bottom of the shared grid [m]
 !> The fractions of the column occupied by each of the five layers of the model state [nondim]
 real, parameter :: layer_frac(5) = [0.1, 0.3, 0.2, 0.25, 0.15]
+!> The fractions of the column occupied by each layer in a second state, whose interfaces are above those of the z*
+!! target grid, so that they move down when it is regridded, where those of layer_frac move up [nondim]
+real, parameter :: layer_frac_down(5) = [0.05, 0.1, 0.2, 0.3, 0.35]
 !> A non-uniform target resolution for the five layers, summing to the depth of the grid [m]
 character(len=*), parameter :: res_param = 'ALE_RESOLUTION = 100., 150., 250., 300., 200.'
+!> The parameter lines that set the non-uniform target resolution from res_param
+character(len=*), parameter :: zstar_params(2) = &
+    [character(len=len(res_param)) :: 'ALE_COORDINATE_CONFIG = "PARAM"', res_param]
 
 contains
 
@@ -101,14 +106,18 @@ real function column_total_m(G, i, j)
 end function column_total_m
 
 !> Allocate and fill the layer thicknesses, which are the same fractions of every column
-subroutine set_layers(fx, h)
+subroutine set_layers(fx, h, frac)
   type(test_fixture_type),       intent(in)  :: fx !< The test fixture
   real, allocatable,             intent(out) :: h(:,:,:) !< Layer thicknesses [H ~> m or kg m-2]
+  real,                optional, intent(in)  :: frac(:) !< The fractions of the column in each layer, layer_frac
+                                                        !! by default [nondim]
+  real :: f(5) ! The fractions of the column in each layer [nondim]
   integer :: i, j, k ! Grid indices
 
+  f(:) = layer_frac(:) ; if (present(frac)) f(:) = frac(:)
   allocate(h(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke))
   do k = 1, fx%GV%ke ; do j = fx%G%jsd, fx%G%jed ; do i = fx%G%isd, fx%G%ied
-    h(i,j,k) = column_total_m(fx%G, i, j) * layer_frac(k) * fx%GV%m_to_H
+    h(i,j,k) = column_total_m(fx%G, i, j) * f(k) * fx%GV%m_to_H
   enddo ; enddo ; enddo
 end subroutine set_layers
 
@@ -226,9 +235,9 @@ subroutine check_config(error, name, mode, config, expected, extra)
   type(regridding_CS) :: CS ! The regridding control structure
 
   if (present(extra)) then
-    call init_regrid(fx, CS, name, mode, [character(len=100) :: 'ALE_COORDINATE_CONFIG = "'//config//'"', extra])
+    call init_regrid(fx, CS, name, mode, ([character(len=100) :: 'ALE_COORDINATE_CONFIG = "'//config//'"', extra]))
   else
-    call init_regrid(fx, CS, name, mode, [character(len=100) :: 'ALE_COORDINATE_CONFIG = "'//config//'"'])
+    call init_regrid(fx, CS, name, mode, ([character(len=100) :: 'ALE_COORDINATE_CONFIG = "'//config//'"']))
   endif
   call check(error, get_regrid_size(CS), size(expected), more=config//": number of layers")
   if (get_regrid_size(CS) == size(expected)) &
@@ -280,7 +289,7 @@ subroutine test_zstar_main(error)
   real, parameter :: res(5) = [100., 150., 250., 300., 200.] ! The target resolution [m]
   integer :: i, j, k ! Grid indices
 
-  call init_regrid(fx, CS, "zstar_main", "ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "zstar_main", "ZSTAR", zstar_params)
   call check_real_array(error, getCoordinateResolution(CS, undo_scaling=.true.), res, &
                         more="resolution that was set in the parameter file", thr=1.0e-9)
   call check_real_array(error, getCoordinateInterfaces(CS, undo_scaling=.true.), &
@@ -324,7 +333,7 @@ subroutine test_zstar_other_nk(error)
   nk_target = [4, 7]
   do n = 1, 2
     call init_regrid(fx, CS, "zstar_nk"//to_string(nk_target(n)), "ZSTAR", &
-                     [character(len=60) :: 'ALE_COORDINATE_CONFIG = "UNIFORM:'//to_string(nk_target(n))//'"'])
+                     ([character(len=60) :: 'ALE_COORDINATE_CONFIG = "UNIFORM:'//to_string(nk_target(n))//'"']))
     call check(error, get_regrid_size(CS), nk_target(n), more="number of layers of the target grid")
     call set_layers(fx, h)
     call regrid_state(fx, CS, remapCS, h, tv, h_new, dzI)
@@ -386,7 +395,7 @@ subroutine test_zstar_time_filter(error)
   real, allocatable :: h1(:,:,:), dz1(:,:,:) ! Thicknesses and interface motion, filtered [H ~> m or kg m-2]
   integer :: i, j, k ! Grid indices
 
-  call init_regrid(fx, CS, "zstar_filter", "ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "zstar_filter", "ZSTAR", zstar_params)
   call set_layers(fx, h)
   call regrid_state(fx, CS, remapCS, h, tv, h0, dz0)
 
@@ -438,9 +447,19 @@ subroutine test_zstar_time_filter(error)
     call check(error, abs(dz1(i,j,k)) >= 0.5*abs(dz0(i,j,k)) - 1.0e-12*fx%GV%m_to_H, .true., &
                more="a cubic filter moves at least the share allowed in deep water")
   enddo ; enddo ; enddo
-  ! The second interface, which is 100 m below the surface in the column at rest and moves to 100 m, is shallow
-  call check_real(error, dz1(fx%G%isc,fx%G%jsc,2), dz0(fx%G%isc,fx%G%jsc,2), &
-                  more="an interface above the shallow end of the filter moves all the way", thr=1.0e-9*fx%GV%m_to_H)
+  deallocate(h1, dz1)
+
+  ! Interface 3 moves from 0.4 to 0.25 of the column (about 380 m to 250 m here), so with the shallow end of the
+  ! filter at 450 m it is above the filter for the whole move and goes all the way.  (Interface 2 is at 0.1 of the
+  ! column on both grids, so it does not move at all.)
+  call set_regrid_params(CS, old_grid_weight=0.5, depth_of_time_filter_shallow=450.0*fx%GV%m_to_H, &
+                         depth_of_time_filter_deep=700.0*fx%GV%m_to_H)
+  call regrid_state(fx, CS, remapCS, h, tv, h1, dz1)
+  do j = fx%G%jsc, fx%G%jec ; do i = fx%G%isc, fx%G%iec
+    call check(error, abs(dz0(i,j,3)) > 1.0*fx%GV%m_to_H, .true., more="interface 3 moves in the regridding")
+    call check_real(error, dz1(i,j,3), dz0(i,j,3), thr=1.0e-9*fx%GV%m_to_H, &
+                    more="an interface above the shallow end of the filter moves all the way")
+  enddo ; enddo
   deallocate(h, h0, dz0, h1, dz1)
   call end_regridding(CS)
   call test_fixture_end(fx)
@@ -460,7 +479,7 @@ subroutine test_zstar_shelf(error)
   integer :: is, js ! The indices of the column under the shelf
   integer :: i, j, k ! Grid indices
 
-  call init_regrid(fx, CS, "zstar_shelf", "ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "zstar_shelf", "ZSTAR", zstar_params)
   call set_layers(fx, h)
   allocate(frac(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.0)
   is = fx%G%isc ; js = fx%G%jsc + 2 ! This column is 960 m thick, so the ice base is at -40 m.
@@ -494,7 +513,7 @@ subroutine test_sigma(error)
   real :: zi(6) ! The interface heights of a column at rest [H ~> m or kg m-2]
   integer :: i, j, k ! Grid indices
 
-  call init_regrid(fx, CS, "sigma_main", "SIGMA", ['ALE_COORDINATE_CONFIG = "PARAM"', &
+  call init_regrid(fx, CS, "sigma_main", "SIGMA", [character(len=40) :: 'ALE_COORDINATE_CONFIG = "PARAM"', &
                                                    'ALE_RESOLUTION = 0.3, 0.1, 0.1, 0.2, 0.3'])
   call check_real_array(error, getCoordinateResolution(CS, undo_scaling=.true.), frac, &
                         more="sigma fractions from the parameter file", thr=1.0e-12)
@@ -533,7 +552,7 @@ subroutine test_sigma_shelf_zstar(error)
   character(len=20) :: short_name ! The short name of the coordinate
   integer :: i, j, k ! Grid indices
 
-  call init_regrid(fx, CS, "sigma_shelf_zstar", "SIGMA_SHELF_ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "sigma_shelf_zstar", "SIGMA_SHELF_ZSTAR", zstar_params)
   call check(error, trim(getCoordinateUnits(CS)), "meter/fraction", more="units of the sigma-shelf-z* coordinate")
   ! The character length of the short name of this coordinate is only 20, so the end of it is cut off.
   short_name = getCoordinateShortName(CS)
@@ -560,13 +579,18 @@ subroutine test_static_thickness(error)
   real :: dz(5) ! The static thicknesses [m]
   real :: m_to_Z ! A unit conversion factor [Z m-1 ~> 1]
 
-  call init_regrid(fx, CS, "static_zstar", "ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "static_zstar", "ZSTAR", zstar_params)
   m_to_Z = fx%US%m_to_Z
-  ! The layers are stretched by 1 + ssh/depth = 1.01 and the last one is cut where it reaches the sea floor, 990 m
-  ! below the surface at 10 m, leaving 1000 - 818 = 182 m.
+  ! The layers are stretched by 1 + ssh/depth = 1.01, and the stretched layers 101, 151.5, 252.5, 303 and 202 m add
+  ! up to the 1010 m water column, so the clip at the sea floor should only act on round-off.  This check is expected
+  ! to fail: it demonstrates a bug.  getStaticThickness starts its z* loop at z = ssh (MOM_regridding.F90 L3025) and
+  ! clips each layer with dz = min(dz, depth - z), adding positive dz downward, so a positive SSH shortens the space
+  ! for the column and the last layer is cut to 1000 - 818 = 182 m, giving a 990 m column.  The SIGMA branch uses
+  ! depth + ssh, and z = -ssh would give 202 m here.  The only caller in the model (MOM_ALE.F90 L1853) passes
+  ! ssh = 0, so model answers are not affected.
   dz = getStaticThickness(CS, 10.0*m_to_Z, 1000.0*m_to_Z) * fx%US%Z_to_m
-  call check_real_array(error, dz, [101.0, 151.5, 252.5, 303.0, 182.0], &
-                        more="z* static thickness with the surface above rest, cut at the sea floor", thr=1.0e-9)
+  call check_real_array(error, dz, [101.0, 151.5, 252.5, 303.0, 202.0], &
+                        more="z* static thickness with the surface above rest fills the water column", thr=1.0e-9)
   dz = getStaticThickness(CS, -200.0*m_to_Z, 1000.0*m_to_Z) * fx%US%Z_to_m
   call check_real_array(error, dz, 0.8*[100., 150., 250., 300., 200.], &
                         more="z* static thickness with the surface below rest", thr=1.0e-9)
@@ -578,7 +602,7 @@ subroutine test_static_thickness(error)
   call end_regridding(CS)
   call test_fixture_end(fx)
 
-  call init_regrid(fx, CS, "static_sigma", "SIGMA", ['ALE_COORDINATE_CONFIG = "PARAM"', &
+  call init_regrid(fx, CS, "static_sigma", "SIGMA", [character(len=40) :: 'ALE_COORDINATE_CONFIG = "PARAM"', &
                                                      'ALE_RESOLUTION = 0.3, 0.1, 0.1, 0.2, 0.3'])
   dz = getStaticThickness(CS, 10.0*m_to_Z, 1000.0*m_to_Z) * fx%US%Z_to_m
   call check_real_array(error, dz, 1010.0*[0.3, 0.1, 0.1, 0.2, 0.3], more="sigma static thickness", thr=1.0e-9)
@@ -656,7 +680,7 @@ subroutine test_zstar_specific_volume(error)
   real, allocatable :: h(:,:,:), h_new(:,:,:), dzI(:,:,:) ! Thicknesses and interface motion [H ~> m or kg m-2]
   real, allocatable :: h_spv(:,:,:), dzI_spv(:,:,:) ! The same, with specific volume [H ~> m or kg m-2]
 
-  call init_regrid(fx, CS, "zstar_spv", "ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "zstar_spv", "ZSTAR", zstar_params)
   call set_layers(fx, h)
   call regrid_state(fx, CS, remapCS, h, tv, h_new, dzI)
   allocate(tv_spv%SpV_avg(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 5), source=1.0/fx%GV%Rho0)
@@ -871,11 +895,12 @@ subroutine test_hycom1(error)
   call test_fixture_end(fx)
 
   do n = 1, 2
-    ! The column thickness changes in the regridding in the first case, which keeps the original bug, and
-    ! cannot in the second, where the thickness is conserved exactly.
-    call init_regrid(fx, CS, "hycom1_main"//to_string(n), "HYCOM1", [character(len=100) :: &
+    ! The first case keeps the original bug, with which the column thickness can change in the regridding.  In
+    ! the second the top and bottom interfaces do not move and the column thickness is conserved, which is
+    ! checked below beyond the checks that every regridding passes.
+    call init_regrid(fx, CS, "hycom1_main"//to_string(n), "HYCOM1", ([character(len=100) :: &
                      'EQN_OF_STATE = "LINEAR"', 'ALE_COORDINATE_CONFIG = "HYBRID:./hycom1_regrid_test.nc,rho,dz"', &
-                     'HYCOM1_REGRID_CONSERVATION_BUG = '//merge("True ", "False", n==1)])
+                     'HYCOM1_REGRID_CONSERVATION_BUG = '//merge("True ", "False", n==1)]))
     call check(error, get_regrid_size(CS), 5, more="HyCOM1 layers")
     call check_real_array(error, getCoordinateInterfaces(CS, undo_scaling=.true.), &
                           [0., 100., 250., 500., 800., 1000.], more="HyCOM1 nominal interfaces", thr=1.0e-9)
@@ -889,6 +914,12 @@ subroutine test_hycom1(error)
     call regrid_state(fx, CS, remapCS, h, tv, h_new, dzI)
     call check_columns(error, "HyCOM1", fx, h, h_new, dzI)
     if (n == 2) then
+      do j = fx%G%jsc, fx%G%jec ; do i = fx%G%isc, fx%G%iec
+        call check_real(error, dzI(i,j,1), 0.0, thr=0.0, more="HyCOM1 without the bug: the surface does not move")
+        call check_real(error, dzI(i,j,6), 0.0, thr=0.0, more="HyCOM1 without the bug: the bottom does not move")
+        call check_real(error, sum(h_new(i,j,:)), sum(h(i,j,:)), thr=4.0*epsilon(1.0)*sum(h(i,j,:)), &
+                        more="HyCOM1 without the bug: the column thickness is conserved to a few ulps")
+      enddo ; enddo
       ! When there is an ice shelf the grid is built down from the base of the ice, but the same properties hold
       allocate(frac(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=0.5)
       call regrid_state(fx, CS, remapCS, h, tv, h_shelf, dzI_shelf, frac_shelf_h=frac)
@@ -966,8 +997,8 @@ subroutine test_hycom1_3d(error)
   config_1d(2) = 'ALE_COORDINATE_CONFIG = "HYBRID:./hycom1_1d_test.nc,rho,FNC1:2,1000.0,1.0,0.01"'
   config_3d(2) = 'ALE_COORDINATE_CONFIG = "HYBRID_3D:./hycom1_3d_test.nc,rho3d,FNC1:2,1000.0,1.0,0.01"'
   do n = 1, 2
-    call init_regrid(fx, CS, "hycom1_1d"//to_string(n), "HYCOM1", [character(len=100) :: &
-                     'EQN_OF_STATE = "LINEAR"', 'HYCOM1_REGRID_CONSERVATION_BUG = False', config_1d(n)])
+    call init_regrid(fx, CS, "hycom1_1d"//to_string(n), "HYCOM1", ([character(len=100) :: &
+                     'EQN_OF_STATE = "LINEAR"', 'HYCOM1_REGRID_CONSERVATION_BUG = False', config_1d(n)]))
     call set_layers(fx, h)
     call set_linear_state(fx, h, EOS, tv)
     call initialize_remapping(remapCS, "PLM", answer_date=99991231)
@@ -975,8 +1006,8 @@ subroutine test_hycom1_3d(error)
     call end_regridding(CS)
     call test_fixture_end(fx)
 
-    call init_regrid(fx, CS, "hycom1_3d"//to_string(n), "HYCOM1", [character(len=100) :: &
-                     'EQN_OF_STATE = "LINEAR"', 'HYCOM1_REGRID_CONSERVATION_BUG = False', config_3d(n)])
+    call init_regrid(fx, CS, "hycom1_3d"//to_string(n), "HYCOM1", ([character(len=100) :: &
+                     'EQN_OF_STATE = "LINEAR"', 'HYCOM1_REGRID_CONSERVATION_BUG = False', config_3d(n)]))
     call check_real_array(error, getCoordinateResolution(CS, undo_scaling=.true.), &
                           res_nominal(:,n), &
                           more="nominal 1-d resolution of the 3-d coordinate", thr=1.0e-9)
@@ -1017,9 +1048,9 @@ subroutine test_hycom1_shallow(error)
   shallow(1) = 'SHALLOW_ALE_RESOLUTION = 250., 250., 250., 250., 250.'
   shallow(2) = 'SHALLOW_ALE_RESOLUTION = 50., 50., 50., 50., 50.'
   do n = 1, 2
-    call init_regrid(fx, CS, "hycom1_shallow"//to_string(n), "HYCOM1", [character(len=100) :: &
+    call init_regrid(fx, CS, "hycom1_shallow"//to_string(n), "HYCOM1", ([character(len=100) :: &
                      'EQN_OF_STATE = "LINEAR"', 'HYCOM1_REGRID_CONSERVATION_BUG = False', &
-                     'ALE_COORDINATE_CONFIG = "HYBRID:./hycom1_shallow_test.nc,rho,dz"', trim(shallow(n))])
+                     'ALE_COORDINATE_CONFIG = "HYBRID:./hycom1_shallow_test.nc,rho,dz"', trim(shallow(n))]))
     call set_layers(fx, h)
     call set_linear_state(fx, h, EOS, tv)
     call initialize_remapping(remapCS, "PLM", answer_date=99991231)
@@ -1085,12 +1116,12 @@ subroutine round_trip(error, mode, file, res_line)
   type(test_fixture_type) :: fx ! The test fixture
   type(regridding_CS) :: CS, CS2 ! The regridding control structures that are written and read
 
-  call init_regrid(fx, CS, "round_trip_write_"//mode, mode, [character(len=60) :: 'ALE_COORDINATE_CONFIG = "PARAM"', &
-                   res_line])
+  call init_regrid(fx, CS, "round_trip_write_"//mode, mode, ([character(len=60) :: 'ALE_COORDINATE_CONFIG = "PARAM"', &
+                   res_line]))
   call write_regrid_file(CS, fx%GV, "./"//file)
   call test_fixture_end(fx)
   call init_regrid(fx, CS2, "round_trip_read_"//mode, mode, &
-                   [character(len=60) :: 'ALE_COORDINATE_CONFIG = "FILE:./'//file//',ds"'])
+                   ([character(len=60) :: 'ALE_COORDINATE_CONFIG = "FILE:./'//file//',ds"']))
   call check(error, get_regrid_size(CS2), get_regrid_size(CS), more=mode//": layers read from the file")
   call check_real_array(error, getCoordinateResolution(CS2, undo_scaling=.true.), &
                         getCoordinateResolution(CS, undo_scaling=.true.), &
@@ -1134,10 +1165,10 @@ subroutine test_max_depths(error)
   z_lim(:,1) = [80., 200., 400., 700.] ; z_lim(:,2) = [2., 103., 303., 602.] ; z_lim(:,3) = z_lim(:,1)
   z_lim(:,4) = z_lim(:,1)
   do n = 1, 4
-    call init_regrid(fx, CS, "max_depths"//to_string(n), "HYCOM1", [character(len=90) :: &
+    call init_regrid(fx, CS, "max_depths"//to_string(n), "HYCOM1", ([character(len=90) :: &
                      'EQN_OF_STATE = "LINEAR"', 'ALE_COORDINATE_CONFIG = "HYBRID:./max_depths_test.nc,rho,dz"', &
                      'MAXIMUM_INTERFACE_DEPTHS = 0., 80., 200., 400., 700., 1000.', &
-                     'HYCOM1_REGRID_CONSERVATION_BUG = False', trim(depth_cfg(n))])
+                     'HYCOM1_REGRID_CONSERVATION_BUG = False', trim(depth_cfg(n))]))
     call set_layers(fx, h)
     call set_linear_state(fx, h, EOS, tv)
     call initialize_remapping(remapCS, "PLM", answer_date=99991231)
@@ -1168,10 +1199,10 @@ subroutine test_max_depths(error)
   h_lim(:,1) = [220., 220., 220., 220., 1000.] ; h_lim(:,2) = h_lim(:,1) ; h_lim(:,3) = [100., 150., 200., 250., 300.]
   h_lim(:,4) = h_lim(:,1)
   do n = 1, 4
-    call init_regrid(fx, CS, "max_thickness"//to_string(n), "HYCOM1", [character(len=90) :: &
+    call init_regrid(fx, CS, "max_thickness"//to_string(n), "HYCOM1", ([character(len=90) :: &
                      'EQN_OF_STATE = "LINEAR"', 'ALE_COORDINATE_CONFIG = "HYBRID:./max_depths_test.nc,rho,dz"', &
                      'MAX_LAYER_THICKNESS = 220., 220., 220., 220., 1000.', &
-                     'HYCOM1_REGRID_CONSERVATION_BUG = False', trim(thick_cfg(n))])
+                     'HYCOM1_REGRID_CONSERVATION_BUG = False', trim(thick_cfg(n))]))
     call set_layers(fx, h)
     call set_linear_state(fx, h, EOS, tv)
     call initialize_remapping(remapCS, "PLM", answer_date=99991231)
@@ -1318,7 +1349,8 @@ subroutine test_convective_adjustment(error)
   integer :: i, j, k ! Grid indices
 
   call test_fixture_init(fx, "convective", [character(len=40) :: 'EQN_OF_STATE = "LINEAR"'])
-  allocate(h(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 5))
+  ! set_linear_state reads h, so it is set before the call, although the values are replaced below.
+  allocate(h(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 5), source=100.0*fx%GV%m_to_H)
   call set_linear_state(fx, h, EOS, tv)
   ! The salinity makes the density 1000 + 0.8 S, so the layers are unstable, and the temperature and
   ! the thickness label the layers.
@@ -1420,20 +1452,20 @@ subroutine test_woa_tables(error)
   integer :: n ! A table index
 
   do n=1,3
-    call test_fixture_init(fx, "woa_shallow"//to_string(n), [character(len=60) :: &
-                           'ALE_COORDINATE_CONFIG = "'//trim(cfg(n))//'"'])
+    call test_fixture_init(fx, "woa_shallow"//to_string(n), ([character(len=60) :: &
+                           'ALE_COORDINATE_CONFIG = "'//trim(cfg(n))//'"']))
     call initialize_regridding(CS, fx%G, fx%GV, fx%US, 1000.0*fx%US%m_to_Z, fx%PF, mdl, "ZSTAR", "", "")
     r_shallow = getCoordinateResolution(CS, undo_scaling=.true.)
     call end_regridding(CS)
     call test_fixture_end(fx)
-    call test_fixture_init(fx, "woa_deep"//to_string(n), [character(len=60) :: &
-                           'ALE_COORDINATE_CONFIG = "'//trim(cfg(n))//'"'])
+    call test_fixture_init(fx, "woa_deep"//to_string(n), ([character(len=60) :: &
+                           'ALE_COORDINATE_CONFIG = "'//trim(cfg(n))//'"']))
     call initialize_regridding(CS, fx%G, fx%GV, fx%US, 9500.0*fx%US%m_to_Z, fx%PF, mdl, "ZSTAR", "", "")
     r_deep = getCoordinateResolution(CS, undo_scaling=.true.)
     call end_regridding(CS)
     call test_fixture_end(fx)
-    call test_fixture_init(fx, "woa_ten"//to_string(n), [character(len=60) :: &
-                           'ALE_COORDINATE_CONFIG = "'//trim(cfg(n))//':10"'])
+    call test_fixture_init(fx, "woa_ten"//to_string(n), ([character(len=60) :: &
+                           'ALE_COORDINATE_CONFIG = "'//trim(cfg(n))//':10"']))
     call initialize_regridding(CS, fx%G, fx%GV, fx%US, 9500.0*fx%US%m_to_Z, fx%PF, mdl, "ZSTAR", "", "")
     r_ten = getCoordinateResolution(CS, undo_scaling=.true.)
     call end_regridding(CS)
@@ -1518,9 +1550,9 @@ subroutine test_hycom1_map(error)
   call set_layers(fx, h)
   call test_fixture_end(fx)
   do n=1,3
-    call init_regrid(fx, CS, "hycom1_map_ref"//to_string(n), "HYCOM1", [character(len=100) :: &
+    call init_regrid(fx, CS, "hycom1_map_ref"//to_string(n), "HYCOM1", ([character(len=100) :: &
                      'EQN_OF_STATE = "LINEAR"', 'HYCOM1_REGRID_CONSERVATION_BUG = False', &
-                     'ALE_COORDINATE_CONFIG = "HYBRID:./hycom1_map_ref'//to_string(n)//'.nc,rho,dz"'])
+                     'ALE_COORDINATE_CONFIG = "HYBRID:./hycom1_map_ref'//to_string(n)//'.nc,rho,dz"']))
     call set_linear_state(fx, h, EOS, tv)
     call initialize_remapping(remapCS, "PLM", answer_date=99991231)
     call regrid_state(fx, CS, remapCS, h, tv, h_new, dzI_ref)
@@ -1573,32 +1605,46 @@ subroutine test_filter_sweep(error)
   real, parameter :: zd(8) = [350., 350., 700., 460., 0., 500., 2000., 420.] ! Deep ends of the filter [m]
   real, parameter :: wold(8) = [0.5, 0.5, 0.5, 0.3, 0.5, 0.5, 0.9, 0.2] ! The weights of the old grid [nondim]
   real :: lo, hi ! The smallest and the largest motion that the filter allows [m]
-  integer :: i, j, k, n ! Grid indices and a case number
+  real :: sgn(2) ! The sign of the full motion of interface 3 with each layer profile [nondim]
+  integer :: i, j, k, n, p ! Grid indices, a case number and a layer profile
 
-  call init_regrid(fx, CS, "filter_sweep", "ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
-  call set_layers(fx, h)
+  ! With layer_frac interfaces 3 to 5 move up and with layer_frac_down they move down, so that both directions of
+  ! the motion in filtered_grid_motion are tested.
+  do p=1,2
+  call init_regrid(fx, CS, "filter_sweep"//to_string(p), "ZSTAR", zstar_params)
+  ! The filter settings of the previous profile are kept in CS through end_regridding and initialize_regridding,
+  ! so the reference motion is found with explicitly no weight on the old grid, which is the full motion.
+  call set_regrid_params(CS, old_grid_weight=0.0)
+  if (p == 1) then ; call set_layers(fx, h) ; else ; call set_layers(fx, h, layer_frac_down) ; endif
   call regrid_state(fx, CS, remapCS, h, tv, h0, dz0)
+  sgn(p) = sign(1.0, dz0(fx%G%isc,fx%G%jsc,3))
   do n=1,8
     call set_regrid_params(CS, old_grid_weight=wold(n), depth_of_time_filter_shallow=zs(n)*fx%GV%m_to_H, &
                            depth_of_time_filter_deep=zd(n)*fx%GV%m_to_H)
     call regrid_state(fx, CS, remapCS, h, tv, h1, dz1)
-    call check_columns(error, "filter case "//to_string(n), fx, h, h1, dz1)
+    call check_columns(error, "filter case "//to_string(n)//", profile "//to_string(p), fx, h, h1, dz1)
     do j = fx%G%jsc, fx%G%jec ; do i = fx%G%isc, fx%G%iec ; do k = 2, 5
       ! The motion is a fraction of the full motion that is between the weight of the new grid and one
       lo = (1.0 - wold(n)) * abs(dz0(i,j,k)) * fx%GV%H_to_m
       hi = abs(dz0(i,j,k)) * fx%GV%H_to_m
       call check(error, abs(dz1(i,j,k))*fx%GV%H_to_m >= lo - 1.0e-9, .true., &
-                 more="filtered motion is at least the share of the new grid, case "//to_string(n))
+                 more="filtered motion is at least the share of the new grid, case "//to_string(n)// &
+                      ", profile "//to_string(p))
       call check(error, abs(dz1(i,j,k))*fx%GV%H_to_m <= hi + 1.0e-9, .true., &
-                 more="filtered motion is no more than the full motion, case "//to_string(n))
+                 more="filtered motion is no more than the full motion, case "//to_string(n)// &
+                      ", profile "//to_string(p))
       call check(error, dz1(i,j,k) * dz0(i,j,k) >= 0.0, .true., &
-                 more="filtered motion has the sign of the full motion, case "//to_string(n))
+                 more="filtered motion has the sign of the full motion, case "//to_string(n)// &
+                      ", profile "//to_string(p))
     enddo ; enddo ; enddo
     deallocate(h1, dz1)
   enddo
   deallocate(h, h0, dz0)
   call end_regridding(CS)
   call test_fixture_end(fx)
+  enddo
+  call check(error, sgn(1)*sgn(2) < 0.0, .true., &
+             more="the two layer profiles move interface 3 in opposite directions")
 end subroutine test_filter_sweep
 
 !> The setters of the target resolution, the target densities and the maximum depths.  A resolution that is set without
@@ -1617,7 +1663,7 @@ subroutine test_setters(error)
   real :: dz_new(5) ! A new resolution [Z ~> m]
   integer :: n ! A case index
 
-  call init_regrid(fx, CS, "setters_zstar", "ZSTAR", ['ALE_COORDINATE_CONFIG = "PARAM"', res_param])
+  call init_regrid(fx, CS, "setters_zstar", "ZSTAR", zstar_params)
   dz_new = fx%US%m_to_Z * [300., 100., 200., 250., 150.]
   call setCoordinateResolution(dz_new, CS)
   call check_real_array(error, getCoordinateResolution(CS, undo_scaling=.true.), [300., 100., 200., 250., 150.], &

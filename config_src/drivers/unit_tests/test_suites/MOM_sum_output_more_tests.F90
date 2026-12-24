@@ -4,12 +4,17 @@
 
 !> Further tests of the integrated diagnostics of MOM_sum_output: the list of depths that is used for the available
 !! potential energy (created from a variable bottom depth, written to a file, read back, and updated when its
-!! checksums are missing or do not match), the headers, the time units and the dates of the text file, the
+!! checksums are missing or do not match), the minimum increment between its depths, land cells, cells of equal
+!! depth and of different areas, the headers, the time units, the dates and the numbers of the text file, the
 !! truncation count, restarting from an earlier run, and the budgets for the less common kinds of net input.
 !!
 !! The expected values are found here from the definitions of the quantities, in MKS units, for a Boussinesq,
 !! semi-Boussinesq or non-Boussinesq vertical grid, as set by the driver.  Each test reads the netCDF version of the
 !! file of diagnostics, which is in MKS units, so the tests can also run with rescaled units.
+!!
+!! The FATAL stops of write_energy are not tested, as they end the program.  Its message for an excessive energy does
+!! not include the values it computes, and it uses the control structure before checking that it is associated
+!! (#327).
 module MOM_sum_output_more_tests
 
 use MOM_forcing_type, only : forcing
@@ -27,7 +32,7 @@ use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
 
-public :: collect_tests
+public :: collect_tests, collect_restart_values_tests
 
 character(len=*), parameter :: dl_file = "sum_output_depth_list.nc" !< The file of the list of depths
 
@@ -40,6 +45,8 @@ subroutine collect_tests(testsuite)
   testsuite = [ &
       new_unittest("totals with a variable depth and the list of depths", test_depth_list), &
       new_unittest("list of depths with missing or different checksums", test_depth_list_checksums), &
+      new_unittest("list of depths with a minimum increment between its depths", test_depth_list_min_inc), &
+      new_unittest("totals with a land cell, cells of equal depth and areas that vary", test_land_and_areas), &
       new_unittest("time units, dates and truncations in the text file", test_text_file), &
       new_unittest("time unit of a day and a large step in the text file with thermodynamics", test_text_thermo), &
       new_unittest("large times in the text file", test_text_large_times), &
@@ -48,8 +55,18 @@ subroutine collect_tests(testsuite)
       ]
 end subroutine collect_tests
 
+!> Collect the test of the values that a restarted run appends to the netCDF file of an earlier run, which fails
+!! until the bug #326 is fixed: reopen_MOM_file leaves the conversion factors of the fields undefined.
+subroutine collect_restart_values_tests(testsuite)
+  type(unittest_type), allocatable, intent(out) :: testsuite(:) !< The tests
+
+  testsuite = [ new_unittest("values of both records of a file that a restarted run appends to", test_restart_values) ]
+end subroutine collect_restart_values_tests
+
 !> The depth of the bottom of a cell [m] for the flat depth (mode 0) of the shared grid, a variable depth with distinct
-!! depths in every cell (mode 1), or that depth plus 100 m (mode 2).
+!! depths in every cell (mode 1), that depth plus 100 m (mode 2), or the depth of mode 1 with the depth of the second
+!! cell of the first row (985 m) in the first cell of the second row as well (mode 3), which is used with the deepest
+!! cell (1000 m) as land.
 real function depth_m(fx, i, j, mode)
   type(test_fixture_type), intent(in) :: fx !< The fixture
   integer, intent(in) :: i !< The zonal index
@@ -59,6 +76,7 @@ real function depth_m(fx, i, j, mode)
   depth_m = 1000.0
   if (mode >= 1) depth_m = 1000.0 - 15.0*real(i - fx%G%isc) - 40.0*real(j - fx%G%jsc)
   if (mode == 2) depth_m = depth_m + 100.0
+  if ((mode == 3) .and. (i == fx%G%isc) .and. (j == fx%G%jsc+1)) depth_m = 985.0
 end function depth_m
 
 !> Set the bathymetry of the shared grid to a depth, in the grid arrays.  The depths of the 12 cells are distinct,
@@ -73,8 +91,39 @@ subroutine set_bathy(fx, mode)
   enddo ; enddo
 end subroutine set_bathy
 
-!> Set up a fixture, its state and a module in internal units, for a bathymetry that is set first
-subroutine prep(fx, name, params, h, u, v, CS, tfc, ntrunc, bathy_mode, start_time)
+!> Make the deepest cell of mode 3 land and give the cells areas that vary, keeping the mask and the areas of the
+!! shared grid (with their reciprocals) in saved so that they can be restored.  The area of a cell is that of the
+!! shared grid times 1 + 0.25 di + 0.1 dj, which is different in every cell.
+subroutine set_land_and_areas(fx, saved)
+  type(test_fixture_type), intent(inout) :: fx !< The fixture
+  real, allocatable, intent(inout) :: saved(:,:,:) !< The mask [nondim], areas [L2 ~> m2] and inverse areas
+                                                   !! [L-2 ~> m-2] of the shared grid
+  integer :: i, j
+
+  if (allocated(saved)) deallocate(saved)
+  allocate(saved(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,3))
+  saved(:,:,1) = fx%G%mask2dT(:,:) ; saved(:,:,2) = fx%G%areaT(:,:) ; saved(:,:,3) = fx%G%IareaT(:,:)
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    fx%G%areaT(i,j) = saved(i,j,2) * (1.0 + (0.25*real(i - fx%G%isc) + 0.1*real(j - fx%G%jsc)))
+    fx%G%IareaT(i,j) = 1.0 / fx%G%areaT(i,j)
+  enddo ; enddo
+  fx%G%mask2dT(fx%G%isc,fx%G%jsc) = 0.0 ; fx%G%IareaT(fx%G%isc,fx%G%jsc) = 0.0
+end subroutine set_land_and_areas
+
+!> Restore the mask and the areas of the shared grid that set_land_and_areas changed, and release the copy
+subroutine restore_land_and_areas(fx, saved)
+  type(test_fixture_type), intent(inout) :: fx !< The fixture
+  real, allocatable, intent(inout) :: saved(:,:,:) !< The mask [nondim], areas [L2 ~> m2] and inverse areas
+                                                   !! [L-2 ~> m-2] of the shared grid
+
+  fx%G%mask2dT(:,:) = saved(:,:,1) ; fx%G%areaT(:,:) = saved(:,:,2) ; fx%G%IareaT(:,:) = saved(:,:,3)
+  deallocate(saved)
+end subroutine restore_land_and_areas
+
+!> Set up a fixture, its state and a module in internal units, for a bathymetry that is set first.  For the
+!! bathymetry of mode 3 the deepest cell is land and the areas vary, and the mask and areas of the shared grid are
+!! kept in saved, which must then be present.
+subroutine prep(fx, name, params, h, u, v, CS, tfc, ntrunc, bathy_mode, start_time, saved)
   type(test_fixture_type), intent(inout) :: fx !< The fixture
   character(len=*),        intent(in)    :: name !< The name of the test, which is also the name of the file
   character(len=*),        intent(in)    :: params(:) !< Lines of MOM_input text for this test
@@ -86,9 +135,11 @@ subroutine prep(fx, name, params, h, u, v, CS, tfc, ntrunc, bathy_mode, start_ti
   integer, target,         intent(inout) :: ntrunc !< The number of truncations of the velocity
   integer,                 intent(in)    :: bathy_mode !< The kind of depth
   integer,                 intent(in)    :: start_time !< The start time of the run [s]
+  real, allocatable, optional, intent(inout) :: saved(:,:,:) !< The mask [nondim], areas [L2 ~> m2] and inverse
+                                                   !! areas [L-2 ~> m-2] of the shared grid, kept for mode 3
   integer :: i, j, k
 
-  call test_fixture_init(fx, name, [character(len=60) :: 'DT = 600.', 'ENERGYFILE = '//name, params])
+  call test_fixture_init(fx, name, ([character(len=60) :: 'DT = 600.', 'ENERGYFILE = '//name, params]))
   allocate(u(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)
   allocate(v(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,fx%GV%ke), source=0.0)
   allocate(h(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)
@@ -104,6 +155,10 @@ subroutine prep(fx, name, params, h, u, v, CS, tfc, ntrunc, bathy_mode, start_ti
     enddo ; enddo
   enddo
   call set_bathy(fx, bathy_mode)
+  if (bathy_mode == 3) then
+    if (.not.present(saved)) error stop "prep: the bathymetry of mode 3 needs the argument saved"
+    call set_land_and_areas(fx, saved)
+  endif
   nullify(CS) ; allocate(tfc)
   call MOM_sum_output_init(fx%G, fx%GV, fx%US, fx%PF, "./", ntrunc, set_time(start_time), CS)
 end subroutine prep
@@ -119,12 +174,13 @@ subroutine open_stats(name, ncid, ierr)
 end subroutine open_stats
 
 !> Check one variable in the file of a run against expected values, with the name of the run in the label
-subroutine chk_t(error, ncid, tag, name, w)
+subroutine chk_t(error, ncid, tag, name, w, use)
   type(error_type), allocatable, intent(inout) :: error !< All failures, if any
   integer,          intent(in) :: ncid !< The netCDF file
   character(len=*), intent(in) :: tag !< The run, for the labels
   character(len=*), intent(in) :: name !< The name of the variable
   real,             intent(in) :: w(:) !< The expected values [a]
+  logical, optional, intent(in) :: use(:) !< If present, only the values for which this is true are checked
   real, allocatable :: values(:) ! The values in the file [a]
   integer :: n ! The number of values in the file
 
@@ -135,6 +191,9 @@ subroutine chk_t(error, ncid, tag, name, w)
   endif
   call check(error, n, size(w), more=trim(tag)//": number of values of "//trim(name))
   if (n /= size(w)) return
+  if (present(use)) then
+    where (.not.use(:)) values(:) = w(:)
+  endif
   ! The tolerance is relative to the largest expected value, as the budgets are differences of terms of
   ! similar size, and it is 1e-6 because the depth of the fluid (H0) is found from a list of depths with a
   ! resolution of about 1e-7 of the depth.
@@ -142,21 +201,25 @@ subroutine chk_t(error, ncid, tag, name, w)
              more=trim(tag)//": every value of "//trim(name)//" is as expected")
 end subroutine chk_t
 
-!> The expected totals of the state of the tests, for the bathymetry of a mode and the reduced gravities gp [m s-2].
+!> The expected totals of the state of the tests with the thicknesses times hfac, for the bathymetry of a mode, the
+!! reduced gravities gp [m s-2] and the layer densities rl [kg m-3].
 !!
-!! The mass of a cell is Rho0 times f_h times its area in every kind of vertical grid, and the kinetic energy of a
-!! layer is a quarter of that mass times the sum of the squares of the velocities at its four faces.  The thickness
-!! of the fluid of a layer is f_h in a Boussinesq model and its mass per unit area over the layer density
-!! otherwise, so the depth of the fluid below an interface is known.  The zero of the potential energy of an interface
-!! is the depth Z0 at which the volume of the ocean below it is the volume of the fluid below the interface, which
-!! is found by bisection.  The available potential energy of an interface is half of the area times the
-!! (reference) density times the reduced gravity times the difference of the squares of the height of the fluid
-!! above Z0 and of the depth that Z0 is below the bottom, and the mean of the densities of the layers on either
-!! side of the interface is used in a model with no reference density.
-subroutine expect(fx, mode, gp, mass_lay, ke_lay, pe, Z0, saltT, heatT)
+!! The open area of a cell is its area times its mask, so a land cell does not count.  The mass of a cell is Rho0
+!! times its thickness times its open area in every kind of vertical grid, and the kinetic energy of a layer is a
+!! quarter of that mass times the sum of the squares of the velocities at its four faces.  The thickness of the fluid
+!! of a layer is its thickness in a Boussinesq model and its mass per unit area over the layer density otherwise, so the
+!! depth of the fluid below an interface is known.  The zero of the potential energy of an interface is the depth Z0 at
+!! which the open volume of the ocean below it is the volume of the fluid below the interface, which is found by
+!! bisection.  The available potential energy of an interface is half of the open area times the (reference)
+!! density times the reduced gravity times the difference of the squares of the height of the fluid above Z0 and of
+!! the depth that Z0 is below the bottom, and the mean of the densities of the layers on either side of the interface
+!! is used in a model with no reference density.
+subroutine expect(fx, mode, gp, rl, hfac, mass_lay, ke_lay, pe, Z0, saltT, heatT)
   type(test_fixture_type), intent(in) :: fx !< The fixture
   integer, intent(in)  :: mode !< The kind of depth
   real,    intent(in)  :: gp(:) !< The reduced gravities of the interfaces [m s-2]
+  real,    intent(in)  :: rl(:) !< The layer densities [kg m-3]
+  real,    intent(in)  :: hfac !< The factor by which the thicknesses of f_h are multiplied [nondim]
   real,    intent(out) :: mass_lay(:) !< The mass of each layer [kg]
   real,    intent(out) :: ke_lay(:) !< The kinetic energy of each layer [J]
   real,    intent(out) :: pe(:) !< The available potential energy of each interface [J]
@@ -164,7 +227,9 @@ subroutine expect(fx, mode, gp, mass_lay, ke_lay, pe, Z0, saltT, heatT)
   real,    intent(out) :: saltT !< The total salt [kg]
   real,    intent(out) :: heatT !< The total heat [J]
   real, allocatable :: hb(:,:,:) ! The depth of the fluid below each interface [m]
-  real :: area, dz, rl(size(mass_lay)) ! The cell area [m2], a layer thickness [m] and layer densities [kg m-3]
+  real, allocatable :: area(:,:) ! The open area of each cell [m2]
+  real :: hk ! The thickness of a layer of a cell, as a thickness in a Boussinesq model [m]
+  real :: dz ! The thickness of the fluid of a layer [m]
   real :: vol ! The volume of fluid below an interface [m3]
   real :: lo, hi, mid ! The range and middle of the bisection for Z0 [m]
   real :: f ! The difference of the open volume below mid and the fluid volume [m3]
@@ -173,29 +238,31 @@ subroutine expect(fx, mode, gp, mass_lay, ke_lay, pe, Z0, saltT, heatT)
   integer :: i, j, k, it, is, ie, js, je, nz
 
   is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec ; nz = size(mass_lay)
-  allocate(hb(is:ie,js:je,nz+1))
-  area = fx%G%areaT(is,js) * fx%US%L_to_m**2
-  do k=1,nz ; rl(k) = fx%GV%Rlay(k) * fx%US%R_to_kg_m3 ; enddo
+  allocate(hb(is:ie,js:je,nz+1), area(is:ie,js:je))
+  do j=js,je ; do i=is,ie
+    area(i,j) = fx%G%mask2dT(i,j) * fx%G%areaT(i,j) * fx%US%L_to_m**2
+  enddo ; enddo
   mass_lay(:) = 0.0 ; ke_lay(:) = 0.0 ; pe(:) = 0.0 ; saltT = 0.0 ; heatT = 0.0
   do j=js,je ; do i=is,ie
     hb(i,j,nz+1) = 0.0
     do k=nz,1,-1
-      dz = f_h(i,j,k) ; if (.not.fx%GV%Boussinesq) dz = f_h(i,j,k) * Rho0_m / rl(k)
+      hk = hfac * f_h(i,j,k)
+      dz = hk ; if (.not.fx%GV%Boussinesq) dz = hk * Rho0_m / rl(k)
       hb(i,j,k) = hb(i,j,k+1) + dz
-      mass_lay(k) = mass_lay(k) + Rho0_m*f_h(i,j,k)*area
-      ke_lay(k) = ke_lay(k) + 0.25*Rho0_m*f_h(i,j,k)*area * ( &
+      mass_lay(k) = mass_lay(k) + Rho0_m*hk*area(i,j)
+      ke_lay(k) = ke_lay(k) + 0.25*Rho0_m*hk*area(i,j) * ( &
           (f_u(i-1,j,k)**2 + f_u(i,j,k)**2) + (f_v(i,j-1,k)**2 + f_v(i,j,k)**2) )
-      saltT = saltT + 1.0e-3 * f_S(i,j,k) * Rho0_m*f_h(i,j,k)*area
-      heatT = heatT + Cp_m * f_T(i,j,k) * Rho0_m*f_h(i,j,k)*area
+      saltT = saltT + 1.0e-3 * f_S(i,j,k) * Rho0_m*hk*area(i,j)
+      heatT = heatT + Cp_m * f_T(i,j,k) * Rho0_m*hk*area(i,j)
     enddo
   enddo ; enddo
   do k=1,nz
     vol = 0.0
-    do j=js,je ; do i=is,ie ; vol = vol + area*hb(i,j,k) ; enddo ; enddo
+    do j=js,je ; do i=is,ie ; vol = vol + area(i,j)*hb(i,j,k) ; enddo ; enddo
     lo = 0.0 ; hi = 2000.0
     do it=1,200
       mid = 0.5*(lo + hi) ; f = -vol
-      do j=js,je ; do i=is,ie ; f = f + area*max(depth_m(fx, i, j, mode) - mid, 0.0) ; enddo ; enddo
+      do j=js,je ; do i=is,ie ; f = f + area(i,j)*max(depth_m(fx, i, j, mode) - mid, 0.0) ; enddo ; enddo
       if (f > 0.0) then ; lo = mid ; else ; hi = mid ; endif
     enddo
     Z0(k) = 0.5*(lo + hi)
@@ -206,37 +273,54 @@ subroutine expect(fx, mode, gp, mass_lay, ke_lay, pe, Z0, saltT, heatT)
       if (.not.(fx%GV%Boussinesq .or. fx%GV%semi_Boussinesq)) then
         dens = rl(1) ; if (k > 1) dens = 0.5*(rl(k) + rl(k-1))
       endif
-      pe(k) = pe(k) + 0.5*area*dens*gp(k)*(hint**2 - hbot**2)
+      pe(k) = pe(k) + 0.5*area(i,j)*dens*gp(k)*(hint**2 - hbot**2)
     enddo ; enddo
   enddo
   pe(nz+1) = 0.0
-  ! The last depth is the second deepest of the list, which is that of the flat bottom if all are the same
-  Z0(nz+1) = 1000.0 ; if (mode >= 1) Z0(nz+1) = 985.0 ; if (mode == 2) Z0(nz+1) = 1085.0
+  ! The module gives the bottom interface the second deepest depth of its list (DL%depth(2) in write_energy), which is
+  ! that of the flat bottom if all are the same, but 985 m rather than 1000 m for mode 1.  Whether this or the deepest
+  ! depth (where there is no open volume below) is intended is the question #328, so the tests do not
+  ! check the value of the bottom interface; the deepest depth of the bathymetry is given here, but not used.
+  Z0(nz+1) = 1000.0 ; if (mode == 2) Z0(nz+1) = 1100.0
 end subroutine expect
 
-!> Run the module for one output at the start time with the state of the tests, with the reduced gravities that
-!! the expected values use, and then check the totals in the file against the expected values
-subroutine run_and_check(error, name, params, mode, tag, bathy_for_run, extra_check)
+!> Run the module for one output at the start time with the state of the tests, with the reduced gravities and
+!! layer densities that the expected values use, and optionally for a second output a day later with the thicknesses
+!! times hfac2, and then check the totals in the file against the expected values.  The layer densities are 1020 to
+!! 1040 kg m-3, rather than the reference density of the shared grid, so that the potential energy depends on the
+!! density that is used for each interface in a model that is not Boussinesq.
+subroutine run_and_check(error, name, params, mode, tag, bathy_for_run, checks, hfac2)
   type(error_type), allocatable, intent(inout) :: error !< All failures, if any
   character(len=*), intent(in) :: name !< The name of the run
   character(len=*), intent(in) :: params(:) !< Lines of MOM_input text
   integer, intent(in) :: mode !< The kind of depth that the expected values use
   character(len=*), intent(in) :: tag !< A label for the checks
   integer, intent(in) :: bathy_for_run !< The kind of depth that the module sees
-  logical, intent(in) :: extra_check !< If true, check the potential energy with the expected values
+  integer, intent(in) :: checks !< The checks: 0 for the mass, kinetic energy, salt and heat; 1 also for the depths
+                                !! of zero potential energy (H0); 2 also for H0, the potential energy and the energy
+  real, optional, intent(in) :: hfac2 !< If present, the thicknesses of a second output are times this [nondim]
   type(test_fixture_type) :: fx
   type(sum_output_CS), pointer :: CS => NULL()
   type(tracer_flow_control_CS), pointer :: tfc => NULL()
   type(thermo_var_ptrs) :: tv
   real, allocatable :: h(:,:,:), u(:,:,:), v(:,:,:)
+  real, allocatable :: h2(:,:,:) ! The thicknesses of the second output [H ~> m or kg m-2]
   real, allocatable, target :: Tt(:,:,:), St(:,:,:)
-  real, allocatable :: gp0(:), gp(:)
-  real :: mass_lay(5), ke_lay(5), pe(6), Z0(6), saltT, heatT
+  real, allocatable :: gp0(:), gp(:) ! The reduced gravities of the grid [L2 Z-1 T-2 ~> m s-2] and of the tests [m s-2]
+  real, allocatable :: rl0(:) ! The layer densities of the grid [R ~> kg m-3]
+  real, allocatable :: saved(:,:,:) ! The mask [nondim], areas [L2 ~> m2] and inverse areas [L-2 ~> m-2] of the grid
+  real :: rl(5) ! The layer densities of the tests [kg m-3]
+  real :: hf(2) ! The factors for the thicknesses of each output [nondim]
+  real :: mass_lay(5,2), ke_lay(5,2) ! The mass [kg] and kinetic energy [J] of each layer of each output
+  real :: pe(6,2), Z0(6,2) ! The potential energy [J] and the depth of zero potential energy [m] of each interface
+  real :: saltT(2), heatT(2) ! The total salt [kg] and heat [J] of each output
+  real :: en(2) ! The total energy of each output [J]
+  logical :: use_h0(6,2) ! False for the bottom interface, whose H0 is not checked (#328)
   integer, target :: ntrunc
-  integer :: i, j, k, nz, ncid, ierr
+  integer :: i, j, k, nz, ncid, ierr, nout, m
 
   ntrunc = 0
-  call prep(fx, name, params, h, u, v, CS, tfc, ntrunc, bathy_for_run, 0)
+  call prep(fx, name, params, h, u, v, CS, tfc, ntrunc, bathy_for_run, 0, saved)
   nz = fx%GV%ke
   allocate(Tt, St, mold=h)
   do k=1,nz ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
@@ -246,23 +330,39 @@ subroutine run_and_check(error, name, params, mode, tag, bathy_for_run, extra_ch
   allocate(gp0, source=fx%GV%g_prime) ; allocate(gp(nz+1))
   do k=1,nz+1 ; gp(k) = 0.1 / real(k*k) ; enddo
   fx%GV%g_prime(:) = gp(:) * (fx%US%m_to_L**2 / fx%US%m_to_Z) / fx%US%s_to_T**2
+  allocate(rl0, source=fx%GV%Rlay)
+  do k=1,nz ; rl(k) = 1020.0 + 5.0*real(k-1) ; fx%GV%Rlay(k) = rl(k) * fx%US%kg_m3_to_R ; enddo
+  nout = 1 ; hf(:) = 1.0
   call write_energy(u, v, h, tv, set_time(0), 0, fx%G, fx%GV, fx%US, CS, tfc)
+  if (present(hfac2)) then
+    nout = 2 ; hf(2) = hfac2
+    allocate(h2, source=h)
+    do k=1,nz ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+      h2(i,j,k) = hfac2 * h(i,j,k)
+    enddo ; enddo ; enddo
+    call write_energy(u, v, h2, tv, set_time(86400), 1, fx%G, fx%GV, fx%US, CS, tfc)
+  endif
   call MOM_sum_output_end(CS)
-  fx%GV%g_prime(:) = gp0(:)
+  fx%GV%g_prime(:) = gp0(:) ; fx%GV%Rlay(:) = rl0(:)
+  do m=1,nout
+    call expect(fx, mode, gp, rl, hf(m), mass_lay(:,m), ke_lay(:,m), pe(:,m), Z0(:,m), saltT(m), heatT(m))
+    en(m) = sum(ke_lay(:,m)) + sum(pe(:,m))
+  enddo
+  if (allocated(saved)) call restore_land_and_areas(fx, saved)
   call set_bathy(fx, 0)
 
   call open_stats(name, ncid, ierr)
   call check(error, ierr == nf90_noerr, .true., more=trim(tag)//": the stats file can be opened")
   if (ierr == nf90_noerr) then
-    call expect(fx, mode, gp, mass_lay, ke_lay, pe, Z0, saltT, heatT)
-    call chk_t(error, ncid, tag, "Mass_lay", mass_lay)
-    call chk_t(error, ncid, tag, "KE", ke_lay)
-    call chk_t(error, ncid, tag, "Salt", [saltT])
-    call chk_t(error, ncid, tag, "Heat", [heatT])
-    if (extra_check) then
-      call chk_t(error, ncid, tag, "H0", Z0)
-      call chk_t(error, ncid, tag, "APE", pe)
-      call chk_t(error, ncid, tag, "En", [sum(ke_lay) + sum(pe)])
+    call chk_t(error, ncid, tag, "Mass_lay", [mass_lay(:,1:nout)])
+    call chk_t(error, ncid, tag, "KE", [ke_lay(:,1:nout)])
+    call chk_t(error, ncid, tag, "Salt", saltT(1:nout))
+    call chk_t(error, ncid, tag, "Heat", heatT(1:nout))
+    use_h0(:,:) = .true. ; use_h0(nz+1,:) = .false.
+    if (checks >= 1) call chk_t(error, ncid, tag, "H0", [Z0(:,1:nout)], use=[use_h0(:,1:nout)])
+    if (checks >= 2) then
+      call chk_t(error, ncid, tag, "APE", [pe(:,1:nout)])
+      call chk_t(error, ncid, tag, "En", en(1:nout))
     endif
     ierr = nf90_close(ncid)
   endif
@@ -293,7 +393,9 @@ end subroutine read_list
 !! The expected list has the depths in decreasing order, with the area of the cells that are at least that deep and
 !! the volume of the ocean below that depth, which each increase by the area times the change of depth.  Reading the
 !! file gives the same available potential energy as creating it.  A file whose checksums do not match is used as it
-!! is when they are not required, so the totals are those of the list of the first depths.
+!! is when they are not required, so the depths of zero potential energy (H0) are those of the list of the first
+!! depths, which are not those of a new list of the depths that the module sees.  Its potential energy is not
+!! checked, as it uses the depths that the module sees with the list of the first depths.
 subroutine test_depth_list(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   real, allocatable :: depth(:), area(:), vol(:)
@@ -304,8 +406,8 @@ subroutine test_depth_list(error)
 
   call remove_file(dl_file)
   ! The first run creates the file, and the second reads it back.
-  call run_and_check(error, "stats_dl_create", [character(len=60) :: 'READ_DEPTH_LIST = True', &
-                     'DEPTH_LIST_FILE = '//dl_file], 1, "create list", 1, .true.)
+  call run_and_check(error, "stats_dl_create", ([character(len=60) :: 'READ_DEPTH_LIST = True', &
+                     'DEPTH_LIST_FILE = '//dl_file]), 1, "create list", 1, 2)
   inquire(file=dl_file, exist=here)
   call check(error, here, .true., more="the depth list file is created")
   call read_list(dl_file, depth, area, vol, n)
@@ -332,12 +434,16 @@ subroutine test_depth_list(error)
       enddo
     endif
   endif
-  call run_and_check(error, "stats_dl_read", [character(len=60) :: 'READ_DEPTH_LIST = True', &
-                     'DEPTH_LIST_FILE = '//dl_file], 1, "read list", 1, .true.)
-  ! Another depth with a stale list, which does not require matching checksums, uses the list from the file
-  call run_and_check(error, "stats_dl_stale", [character(len=60) :: 'READ_DEPTH_LIST = True', &
-                     'DEPTH_LIST_FILE = '//dl_file, 'REQUIRE_DEPTH_LIST_CHECKSUMS = False'], 1, &
-                     "stale list", 2, .false.)
+  ! With the default REQUIRE_DEPTH_LIST_CHECKSUMS = True, depth_list_setup tests UPDATE_DEPTH_LIST_CHECKSUMS, which
+  ! is then never read and so is undefined (valgrind reports it, #327).  The result is the same either
+  ! way, so this run does not depend on it.
+  call run_and_check(error, "stats_dl_read", ([character(len=60) :: 'READ_DEPTH_LIST = True', &
+                     'DEPTH_LIST_FILE = '//dl_file]), 1, "read list", 1, 2)
+  ! Another depth with a stale list, which does not require matching checksums, uses the list from the file, so
+  ! H0 is that of the list of mode 1 (a module that builds a new list would give the deeper depths of mode 2).
+  call run_and_check(error, "stats_dl_stale", ([character(len=60) :: 'READ_DEPTH_LIST = True', &
+                     'DEPTH_LIST_FILE = '//dl_file, 'REQUIRE_DEPTH_LIST_CHECKSUMS = False']), 1, &
+                     "stale list", 2, 1)
   call read_list(dl_file, depth, area, vol, n)
   call check(error, n > 0, .true., more="the stale depth list can still be read")
   if (n > 0) call check_real(error, depth(1), 1000.0, more="the stale depth list file is not changed", thr=1.0e-9)
@@ -355,8 +461,8 @@ subroutine test_depth_list_checksums(error)
   integer :: n
 
   call remove_file(dl_file) ; call remove_file("sum_output_copy.nc")
-  call run_and_check(error, "stats_dlc_make", [character(len=60) :: 'READ_DEPTH_LIST = True', &
-                     'DEPTH_LIST_FILE = '//dl_file], 2, "make list of mode 2", 2, .true.)
+  call run_and_check(error, "stats_dlc_make", ([character(len=60) :: 'READ_DEPTH_LIST = True', &
+                     'DEPTH_LIST_FILE = '//dl_file]), 2, "make list of mode 2", 2, 2)
   call read_list(dl_file, depth, area, vol, n)
   call check(error, n > 0, .true., more="the list of mode 2 is written")
   if (n > 0) call check_real(error, depth(1), 1100.0, more="the deepest depth of the list of mode 2", thr=1.0e-9)
@@ -365,24 +471,78 @@ subroutine test_depth_list_checksums(error)
   call write_without_attributes("sum_output_copy.nc", depth, area, vol, n)
   call run_and_check(error, "stats_dlc_nochk", [character(len=60) :: 'READ_DEPTH_LIST = True', &
                      'DEPTH_LIST_FILE = sum_output_copy.nc', 'REQUIRE_DEPTH_LIST_CHECKSUMS = False'], 2, &
-                     "list with no checksums is used", 2, .true.)
+                     "list with no checksums is used", 2, 2)
   ! The same file with the depths of mode 1 and the update of checksums is replaced
   call run_and_check(error, "stats_dlc_update", [character(len=60) :: 'READ_DEPTH_LIST = True', &
                      'DEPTH_LIST_FILE = sum_output_copy.nc', 'REQUIRE_DEPTH_LIST_CHECKSUMS = False', &
-                     'UPDATE_DEPTH_LIST_CHECKSUMS = True'], 1, "list with no checksums is replaced", 1, .true.)
+                     'UPDATE_DEPTH_LIST_CHECKSUMS = True'], 1, "list with no checksums is replaced", 1, 2)
   call read_list("sum_output_copy.nc", depth, area, vol, n)
   call check(error, n > 0, .true., more="the replaced list can be read")
   if (n > 0) call check_real(error, depth(1), 1000.0, more="the deepest depth of the replaced list", thr=1.0e-9)
 
   ! The file of mode 2 does not match the bathymetry of mode 1 either
-  call run_and_check(error, "stats_dlc_mismatch", [character(len=60) :: 'READ_DEPTH_LIST = True', &
+  call run_and_check(error, "stats_dlc_mismatch", ([character(len=60) :: 'READ_DEPTH_LIST = True', &
                      'DEPTH_LIST_FILE = '//dl_file, 'REQUIRE_DEPTH_LIST_CHECKSUMS = False', &
-                     'UPDATE_DEPTH_LIST_CHECKSUMS = True'], 1, "list with checksums that do not match", 1, .true.)
+                     'UPDATE_DEPTH_LIST_CHECKSUMS = True']), 1, "list with checksums that do not match", 1, 2)
   call read_list(dl_file, depth, area, vol, n)
   call check(error, n > 0, .true., more="the list that did not match can be read")
   if (n > 0) call check_real(error, depth(1), 1000.0, more="the deepest depth of the list that did not match", &
                              thr=1.0e-9)
 end subroutine test_depth_list_checksums
+
+!> Check the list of depths with a minimum increment of 32 m between its depths (DEPTH_LIST_MIN_INC).  Sorted, the 12
+!! depths of mode 1 are 1000, 985, 970, 960, 955, 945, 930, 920, 915, 905, 890 and 875 m.  After the deepest depth, a
+!! depth gets an entry when the next depth is more than the increment above the depth that follows the last entry, and
+!! the shallowest depth always gets one, so the entries are 1000, 970, 930, 890 and 875 m, and then the shallowest
+!! depth once more at the end of the list.  The area and the volume of each entry are exact: the area of the cells that
+!! are at least as deep as its depth, and the volume of the ocean below its depth.
+subroutine test_depth_list_min_inc(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  character(len=*), parameter :: inc_file = "sum_output_depth_list_inc.nc" ! The file of the list
+  real, parameter :: d_ex(5) = [1000.0, 970.0, 930.0, 890.0, 875.0] ! The expected depths of the entries [m]
+  real, allocatable :: depth(:), area(:), vol(:) ! The depths [m], areas [m2] and volumes below [m3] in the file
+  real :: dcell(12) ! The depths of the cells [m]
+  real :: cell      ! The area of a cell [m2]
+  real :: a_ex, v_ex ! The expected area [m2] and volume [m3] of an entry
+  type(test_fixture_type) :: fx
+  integer :: n, i, j, k, m
+
+  call remove_file(inc_file)
+  call run_and_check(error, "stats_dl_inc", ([character(len=60) :: 'READ_DEPTH_LIST = True', &
+                     'DEPTH_LIST_FILE = '//inc_file, 'DEPTH_LIST_MIN_INC = 32.0']), 1, "list with an increment", 1, 0)
+  call test_fixture_init(fx, "stats_dl_inc_cells", [character(len=60) :: 'DT = 600.'])
+  m = 0
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec ; m = m + 1 ; dcell(m) = depth_m(fx, i, j, 1) ; enddo ; enddo
+  cell = fx%G%areaT(fx%G%isc,fx%G%jsc) * fx%US%L_to_m**2
+  call test_fixture_end(fx)
+  call read_list(inc_file, depth, area, vol, n)
+  call check(error, n, 6, more="entries in the depth list with an increment of 32 m (5, and 1 added at the end)")
+  if (n == 6) then
+    do k=1,5
+      a_ex = 0.0 ; v_ex = 0.0
+      do m=1,12
+        if (dcell(m) >= d_ex(k)) a_ex = a_ex + cell
+        v_ex = v_ex + cell*max(dcell(m) - d_ex(k), 0.0)
+      enddo
+      call check_real(error, depth(k), d_ex(k), more="depth of an entry of the list with an increment", thr=1.0e-9)
+      call check_real(error, area(k), a_ex, more="area of an entry of the list with an increment", thr=1.0e-9*a_ex)
+      call check_real(error, vol(k), v_ex, more="volume of an entry of the list with an increment", &
+                      thr=1.0e-9*cell*1.0e3)
+    enddo
+    call check_real(error, depth(6), 875.0, more="depth of the entry at the end of the list", thr=1.0e-9)
+  endif
+end subroutine test_depth_list_min_inc
+
+!> Check the totals of two outputs of a state with a land cell, two cells of the same depth and cells of different
+!! areas (mode 3, with the deepest cell as land), where the second output, a day after the first, has layers that are
+!! 0.4 times as thick.  The list of depths has to use the mask and the area of each cell, and the totals the mask,
+!! and the entries of the list that are used for the depths of zero potential energy change between the outputs.
+subroutine test_land_and_areas(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_and_check(error, "stats_land", ([character(len=60) :: 'READ_DEPTH_LIST = False']), 3, &
+                     "land, equal depths and areas", 3, 2, hfac2=0.4)
+end subroutine test_land_and_areas
 
 !> Write a file with a depth list in the format of the module, but without the checksums
 subroutine write_without_attributes(name, depth, area, vol, n)
@@ -424,6 +584,72 @@ subroutine read_lines(name, lines, n)
   enddo
   close(u)
 end subroutine read_lines
+
+!> Read the number that follows a label in a line of the text file, up to the next comma or the end of the line
+subroutine text_value(line, label, val, ok)
+  character(len=*), intent(in)  :: line  !< The line of the text file
+  character(len=*), intent(in)  :: label !< The text just before the number, with its comma and spaces
+  real,             intent(out) :: val   !< The number [a]
+  logical,          intent(out) :: ok    !< True if the label was found and the number could be read
+  integer :: ip, ie, ios ! The start and end of the number, and an error code
+
+  val = 0.0 ; ok = .false.
+  ip = index(line, label)
+  if (ip == 0) return
+  ip = ip + len(label)
+  ie = index(line(ip:), ",")
+  if (ie == 0) then ; ie = len_trim(line) ; else ; ie = ip + ie - 2 ; endif
+  if (ie < ip) return
+  read(line(ip:ie), *, iostat=ios) val
+  ok = (ios == 0)
+end subroutine text_value
+
+!> Check the numbers of a data line of the text file of a model with temperature and salinity against the values of
+!! the same output (record) in the netCDF file.  Each number is compared to within half of a unit of its last digit:
+!! the energy per unit mass En, the maximum CFL number, the sea level SL (minus the depth of zero potential energy of
+!! the surface), the mass M, the mean salinity S [ppt] and temperature T [degC], and the errors of the mass relative to
+!! the total mass (Me), of the salinity (Se) [ppt] and of the temperature (Te) [degC].
+subroutine check_text_line(error, line, ncid, rec, tag)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  character(len=*), intent(in) :: line !< The data line of the text file
+  integer,          intent(in) :: ncid !< The netCDF file
+  integer,          intent(in) :: rec  !< The record of the netCDF file for this line
+  character(len=*), intent(in) :: tag  !< A label for the checks
+  character(len=4), parameter :: labels(9) = [character(len=4) :: "En", "CFL", "SL", "M", "S", "T", "Me", "Se", "Te"]
+  real, allocatable :: en(:), cfl(:), H0(:), mass(:), salt(:), heat(:), m_an(:), s_an(:), h_an(:) ! Values in the file
+                       ! [J], [nondim], [m], [kg], [kg], [J], [kg], [kg] and [J]
+  real :: want(9) ! The expected numbers [various]
+  real :: tol(9)  ! The tolerances of the numbers [various]
+  real :: val     ! A number in the text file [various]
+  integer :: n(9), m, n_int ! The numbers of values in the file, a counter and the number of interfaces
+  logical :: ok
+
+  call read_var(ncid, "En", en, n(1)) ; call read_var(ncid, "max_CFL_trans", cfl, n(2))
+  call read_var(ncid, "H0", H0, n(3)) ; call read_var(ncid, "Mass", mass, n(4))
+  call read_var(ncid, "Salt", salt, n(5)) ; call read_var(ncid, "Heat", heat, n(6))
+  call read_var(ncid, "Mass_anom", m_an, n(7)) ; call read_var(ncid, "Salt_anom", s_an, n(8))
+  call read_var(ncid, "Heat_anom", h_an, n(9))
+  if (any(n(:) < rec) .or. (n(3) < 1)) then
+    call fail(error, trim(tag)//": the netCDF file does not have the values of record "//char(48+rec))
+    return
+  endif
+  n_int = n(3) / n(4)
+  want(1) = en(rec) / mass(rec) ; tol(1) = 1.0e-12*abs(want(1))  ! ES22.16
+  want(2) = cfl(rec) ; tol(2) = 5.01e-6  ! F8.5
+  want(3) = -H0((rec-1)*n_int + 1) ; tol(3) = 5.01e-5*abs(want(3))  ! ES11.4
+  want(4) = mass(rec) ; tol(4) = 5.01e-6*abs(want(4))  ! ES11.5
+  want(5) = 1000.0*salt(rec) / mass(rec) ; tol(5) = 5.01e-5  ! f8.4
+  want(6) = heat(rec) / (Cp_m*mass(rec)) ; tol(6) = 5.01e-5  ! f8.4
+  want(7) = m_an(rec) / mass(rec) ; tol(7) = 5.01e-3*abs(want(7))  ! ES9.2
+  want(8) = 1000.0*s_an(rec) / mass(rec) ; tol(8) = 5.01e-3*abs(want(8))  ! ES9.2
+  want(9) = h_an(rec) / (Cp_m*mass(rec)) ; tol(9) = 5.01e-3*abs(want(9))  ! ES9.2
+  do m=1,9
+    call text_value(line, ", "//trim(labels(m))//" ", val, ok)
+    call check(error, ok, .true., more=trim(tag)//": the number "//trim(labels(m))//" can be read from the text file")
+    if (ok) call check_real(error, val, want(m), thr=tol(m), &
+                            more=trim(tag)//": the number "//trim(labels(m))//" is that of the netCDF file")
+  enddo
+end subroutine check_text_line
 
 !> Check the text file of a model with temperature and salinity, with a time unit that is within a second of a day
 !! but not exactly a day, so that the header names the unit as days, and an ISO date and a step number above a
@@ -547,8 +773,8 @@ subroutine test_text_file(error)
     write(name, '("stats_text",i1)') m
     call remove_file(trim(name))
     ntrunc = 3
-    call prep(fx, trim(name), [character(len=60) :: 'TIMEUNIT = '//trim(unit_str(m)), 'MAXTRUNC = 5', &
-              'ISO_DATE_STAMPED_STDOUT = True', 'ENABLE_THERMODYNAMICS = False', 'CALCULATE_APE = False'], &
+    call prep(fx, trim(name), ([character(len=60) :: 'TIMEUNIT = '//trim(unit_str(m)), 'MAXTRUNC = 5', &
+              'ISO_DATE_STAMPED_STDOUT = True', 'ENABLE_THERMODYNAMICS = False', 'CALCULATE_APE = False']), &
               h, u, v, CS, tfc, ntrunc, 0, 0)
     call write_energy(u, v, h, tv, set_time(0), 0, fx%G, fx%GV, fx%US, CS, tfc)
     call check(error, ntrunc, 0, more="the count of truncations is reset by the output")
@@ -593,7 +819,9 @@ subroutine test_text_file(error)
 end subroutine test_text_file
 
 !> Check that a run that starts after the start time appends to the text file and to the netCDF file of an earlier
-!! run: the first run writes at the start time and the second at one day later, and the files have both.
+!! run: the first run writes at the start time and the second at one day later, and the files have both.  The values
+!! that the second run writes to the netCDF file are wrong (#326), so they are checked by
+!! test_restart_values, in a driver of its own that fails until that is fixed.
 subroutine test_restart_append(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx
@@ -625,9 +853,53 @@ subroutine test_restart_append(error)
   endif
 end subroutine test_restart_append
 
+!> Check the values that a run that starts after the start time appends to the netCDF file of an earlier run.  Both
+!! runs write the same state, so both records must have the same mass, kinetic energy and total energy, which are
+!! those of the state.  This fails until the bug #326 is fixed: reopen_MOM_file gets the fields of
+!! the file it reopens from get_file_fields, which sets only their names, so their conversion factors are undefined,
+!! and every value of the second run is multiplied by whatever they hold (8.3e-138 kg for a mass of 1.38e16 kg here).
+subroutine test_restart_values(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx
+  type(sum_output_CS), pointer :: CS => NULL()
+  type(tracer_flow_control_CS), pointer :: tfc => NULL()
+  type(thermo_var_ptrs) :: tv
+  real, allocatable :: h(:,:,:), u(:,:,:), v(:,:,:)
+  real :: gp(6) ! The reduced gravities, which are not used as there is no potential energy [m s-2]
+  real :: rl(5) ! The layer densities of the shared grid [kg m-3]
+  real :: mass_lay(5), ke_lay(5) ! The mass [kg] and kinetic energy [J] of each layer
+  real :: pe(6), Z0(6) ! The potential energy [J] and depth of zero potential energy [m] of each interface, not used
+  real :: saltT, heatT ! The total salt [kg] and heat [J], not used
+  integer, target :: ntrunc
+  integer :: k, ncid, ierr, run
+
+  call remove_file("stats_restart_values")
+  ntrunc = 0 ; gp(:) = 0.0
+  do run=1,2
+    call prep(fx, "stats_restart_values", [character(len=60) :: 'ENABLE_THERMODYNAMICS = False', &
+              'CALCULATE_APE = False'], h, u, v, CS, tfc, ntrunc, 0, 0)
+    call write_energy(u, v, h, tv, set_time(86400*(run-1)), run-1, fx%G, fx%GV, fx%US, CS, tfc)
+    call MOM_sum_output_end(CS)
+    do k=1,5 ; rl(k) = fx%GV%Rlay(k) * fx%US%R_to_kg_m3 ; enddo
+    call expect(fx, 0, gp, rl, 1.0, mass_lay, ke_lay, pe, Z0, saltT, heatT)
+    call test_fixture_end(fx)
+  enddo
+  call open_stats("stats_restart_values", ncid, ierr)
+  call check(error, ierr == nf90_noerr, .true., more="the stats file of the restart can be opened")
+  if (ierr == nf90_noerr) then
+    call chk_t(error, ncid, "restart values", "Time", [0.0, 1.0])
+    call chk_t(error, ncid, "restart values", "Mass", [sum(mass_lay), sum(mass_lay)])
+    call chk_t(error, ncid, "restart values", "Mass_lay", [mass_lay, mass_lay])
+    call chk_t(error, ncid, "restart values", "KE", [ke_lay, ke_lay])
+    call chk_t(error, ncid, "restart values", "En", [sum(ke_lay), sum(ke_lay)])
+    ierr = nf90_close(ncid)
+  endif
+end subroutine test_restart_values
+
 !> Check the budgets of a state with no salinity or temperature, so that the totals do not change and the anomalies are
 !! minus the net input, for sea ice melt and its heat, the heat of the water fluxes, the heat content of the net
-!! input of water given by the temperature at which it is added, and the internal heat.
+!! input of water given by the temperature at which it is added, and the internal heat.  Each number of the text file
+!! is compared with the netCDF file, as the anomalies are not zero.
 !!
 !! Each net input is accumulated over a time step and the anomaly at the next output is its opposite.  In a model
 !! that is not Boussinesq the anomaly of mass also has the mass of the salt that was added, which is the salt input in
@@ -643,8 +915,9 @@ subroutine test_extra_inputs(error)
   real, allocatable :: h(:,:,:), u(:,:,:), v(:,:,:)
   real, allocatable, target :: Tt(:,:,:), St(:,:,:), tpe(:,:), ih(:,:)
   real :: area, gsum, fwA, heatA, saltA, heatB, mass_adj
+  character(len=400), allocatable :: lines(:)
   integer, target :: ntrunc
-  integer :: i, j, k, nz, ncid, ierr
+  integer :: i, j, k, nz, ncid, ierr, n
   real, parameter :: dt_in = 1800.0 ! The time over which the fluxes are accumulated [s]
   real, parameter :: sm = 2.0e-6, shm = 3.0, salf = 2.0e-6 ! Melt [kg m-2 s-1], its heat [W m-2], salt flux [kg m-2 s-1]
   real, parameter :: hc(8) = [-1.0, 0.5, 0.2, -0.3, 0.1, -0.05, 0.02, -0.01] ! Heat of the water fluxes [W m-2]
@@ -703,6 +976,14 @@ subroutine test_extra_inputs(error)
     call chk_t(error, ncid, "extra", "Salt_anom", [0.0, -saltA, 0.0])
     call chk_t(error, ncid, "extra", "Heat_anom", [0.0, -heatA, -heatB])
     call chk_t(error, ncid, "extra", "Salt", [0.0, 0.0, 0.0])
+    ! Each data line of the text file has the numbers of the same output in the netCDF file.
+    call read_lines("stats_extra", lines, n)
+    call check(error, n, 5, more="lines in the text file of the extra inputs: 2 of header and 3 of data")
+    if (n == 5) then
+      do k=1,3
+        call check_text_line(error, lines(2+k), ncid, k, "extra inputs, line "//char(48+k))
+      enddo
+    endif
     ierr = nf90_close(ncid)
   endif
   call test_fixture_end(fx)

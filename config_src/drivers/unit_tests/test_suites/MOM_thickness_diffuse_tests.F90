@@ -10,17 +10,23 @@
 !! thick before they are perturbed.  The interface heights are perturbed by a pattern that is a cosine in x (with
 !! a period of the six cells of the domain, so that the halos are periodic copies) plus a cosine in y that has zero
 !! gradient at the walls, and the cells that are outside of the walls have the minimum layer thickness, as land has
-!! in the model.  Expected values are calculated in MKS units from the formulas that are documented in the module
-!! and are compared with results that are converted to MKS units, so that a run with dimensional rescaling tests
-!! dimensional consistency.  Where the interface slopes are known, the expected transports follow from the
-!! streamfunction, psi(K) = -KhTh * dy * slope(K) for the interfaces K=2 to nz and 0 at the surface and bottom,
-!! with the layer transports uhD(k) = psi(k) - psi(k+1).  As the divergence of this transport is exactly the
-!! diffusion of each interface height (for slopes of interface heights), the thickness changes are also known in
-!! closed form, and the diffusion conserves volume and decreases the variance of the interface heights.
+!! in the model.  The densities of the layers can vary along the layers as a cosine in x and as a cosine in y.  A
+!! test can change the interface heights and densities of the state (for example to put a step in the bottom) before
+!! the thicknesses and temperatures are set from them.  Expected values are calculated in MKS units from the formulas
+!! that are documented in the module and are compared with results that are converted to MKS units, so that a run
+!! with dimensional rescaling tests dimensional consistency.  Where the interface slopes are known, the expected
+!! transports follow from the streamfunction, psi(K) = -KhTh * dy * slope(K) for the interfaces K=2 to nz and 0 at
+!! the surface and bottom, with the layer transports uhD(k) = psi(k) - psi(k+1).  As the divergence of this transport
+!! is exactly the diffusion of each interface height (for slopes of interface heights), the thickness changes are
+!! also known in closed form, and the diffusion conserves volume and decreases the variance of the interface heights.
+!! For a state with an equation of state, the slope of the density surfaces at an interface is found from the
+!! density gradients along the two layers around it and the vertical density gradient of the two columns, which are
+!! weighted with the harmonic means of the thicknesses as documented in the module, and steep slopes are tapered
+!! toward a streamfunction that goes linearly to 0 at the surface (see expected_sfn).
 module MOM_thickness_diffuse_tests
 
-use MOM_diag_mediator, only : enable_averaging, disable_averaging
-use MOM_EOS, only : EOS_type, EOS_init
+use MOM_diag_mediator, only : enable_averaging, disable_averaging, diag_mediator_end
+use MOM_EOS, only : EOS_type, EOS_init, calculate_density_derivs, calculate_density_second_derivs
 use MOM_lateral_mixing_coeffs, only : VarMix_CS, VarMix_init, VarMix_end, calc_slope_functions
 use MOM_lateral_mixing_coeffs, only : calc_resoln_function, calc_depth_function
 use MOM_MEKE_types, only : MEKE_type
@@ -28,8 +34,10 @@ use MOM_open_boundary, only : ocean_OBC_type
 use MOM_stochastics, only : stochastic_CS
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
 use MOM_testdrive_utils, only : check, check_real, nc_check, remove_file
+use MOM_time_manager, only : set_time
 use netcdf, only : nf90_create, nf90_def_dim, nf90_def_var, nf90_put_att, nf90_enddef, nf90_put_var, nf90_close
-use netcdf, only : NF90_CLOBBER, NF90_DOUBLE
+use netcdf, only : nf90_open, nf90_inq_varid, nf90_inquire_variable, nf90_inquire_dimension, nf90_get_var
+use netcdf, only : NF90_CLOBBER, NF90_DOUBLE, NF90_NOWRITE, NF90_NOERR
 use MOM_thickness_diffuse, only : thickness_diffuse, thickness_diffuse_init, thickness_diffuse_end
 use MOM_thickness_diffuse, only : thickness_diffuse_get_KH, thickness_diffuse_CS, streamfn_solver
 use MOM_variables, only : thermo_var_ptrs, cont_diag_ptrs
@@ -38,6 +46,7 @@ use testdrive, only : error_type, new_unittest, unittest_type
 implicit none ; private
 
 public :: collect_tests, collect_diag_tests, collect_nonbous_tests
+public :: collect_fgnv_cmin_tests, collect_src_alt_layered_tests
 
 real, parameter :: dz_m = 200.0      !< The unperturbed thickness of each layer [m]
 real, parameter :: depth_m = 1000.0  !< The depth of the flat bottom of the fixture grid [m]
@@ -45,6 +54,10 @@ real, parameter :: rho_top = 1025.0  !< The density of the top layer, before any
 real, parameter :: drho_step(4) = [1.0, 0.5, 2.0, 1.5] !< The density steps below the interfaces K=2 to 5 [kg m-3]
 real, parameter :: pi = 4.0 * atan(1.0) !< The ratio of the circumference of a circle to its diameter [nondim]
 real, parameter :: dt_s = 1000.0     !< The time step of the tests [s]
+real, parameter :: no_taper = 1000.0 !< The KHTH_SLOPE_MAX of most tests, which is so large that the slope taper
+                                     !! changes the streamfunction by a relative amount of less than 1e-15 [nondim]
+integer, parameter :: post_secs = 172800 !< The time in seconds at the end of the averaging interval of the posted
+                                     !! diagnostics, the end of the first output interval of the diag_table [s]
 character(len=60), parameter :: eos_lines(4) = [ character(len=60) :: 'EQN_OF_STATE = "LINEAR"', &
     'RHO_T0_S0 = 1000.', 'DRHO_DT = -0.2', 'DRHO_DS = 0.8' ] !< The parameters of the linear equation of
                        !! state, in which the density of a layer is 1000 - 0.2 T + 0.8 S [kg m-3]
@@ -66,8 +79,12 @@ type :: gm_state
   real, allocatable :: vhtr(:,:,:)         !< Accumulated meridional mass transport [L2 H ~> m3 or kg]
   real, allocatable :: u(:,:,:)            !< Zonal velocity [L T-1 ~> m s-1]
   real, allocatable :: v(:,:,:)            !< Meridional velocity [L T-1 ~> m s-1]
+  real, allocatable :: eta(:,:,:)          !< The heights of the interfaces of the state [m]
+  real, allocatable :: rho(:,:,:)          !< The densities of the layers of the state [kg m-3]
   real :: amp(4) = 0.0                     !< The amplitudes of the perturbations of the interfaces K=2 to 5 [m]
   real :: ramp = 0.0                       !< The amplitude of the zonal density variation of all layers [kg m-3]
+  real :: rampy = 0.0                      !< The amplitude of the meridional density variation of all layers
+                                           !! [kg m-3]
   integer :: mode = 1                      !< The pattern of the perturbations, 1 for the cosines in x and y,
                                            !! 2 for a checkerboard and 3 for a cosine in x alone
   real :: uh_conv                          !< The factor that converts transports to MKS units [m3 s-1 H-1 L-2 T]
@@ -88,20 +105,23 @@ subroutine collect_tests(tests)
     new_unittest("return flow of the surface layers", test_nkml), &
     new_unittest("stratified density gradients along flat layers", test_eos_gradient), &
     new_unittest("stratified sloped interfaces with uniform layers", test_eos_slopes), &
+    new_unittest("uneven layers, gradients in x and y and the slope taper", test_eos_uneven), &
+    new_unittest("no flow below the bottom of the receiving column", test_bottom_step), &
     new_unittest("interface height diffusivity KH_ETA", test_kh_eta), &
     new_unittest("diffusivity limits", test_kh_limits), &
     new_unittest("transport limiter keeps thicknesses positive", test_limiter), &
     new_unittest("Visbeck, resolution and depth scaled diffusivity", test_varmix_kh), &
     new_unittest("vertical structure of the diffusivity", test_struct), &
     new_unittest("stored slopes", test_stored_slopes), &
-    new_unittest("MEKE diffusivity", test_meke), &
+    new_unittest("MEKE diffusivity and the diffusivity for MEKE", test_meke), &
+    new_unittest("QG Leith diffusivity", test_qg_leith), &
     new_unittest("GEOMETRIC MEKE diffusivity", test_geometric), &
     new_unittest("FGNV streamfunction", test_fgnv), &
     new_unittest("tridiagonal solver of the FGNV streamfunction", test_solver), &
     new_unittest("detangling of jagged layers", test_detangle), &
     new_unittest("GM energy source and its alternate form", test_gm_src), &
     new_unittest("SKEB GM work", test_skeb), &
-    new_unittest("Stanley parameterization with a linear equation of state", test_stanley), &
+    new_unittest("Stanley parameterization", test_stanley), &
     new_unittest("debugging checksums do not change results", test_debug) ]
 end subroutine collect_tests
 
@@ -118,6 +138,23 @@ subroutine collect_diag_tests(tests)
 
   tests = [ new_unittest("diagnostics are registered, posted and do not change the results", test_diagnostics) ]
 end subroutine collect_diag_tests
+
+!> Collect the test of the minimum wave speed of the FGNV streamfunction, which fails on purpose until the known
+!! bug #330 is fixed
+subroutine collect_fgnv_cmin_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("FGNV_C_MIN sets the minimum wave speed (bug #330)", test_fgnv_cmin) ]
+end subroutine collect_fgnv_cmin_tests
+
+!> Collect the test of the alternate form of the GM energy source in a layered model, which fails on purpose until
+!! the known bug #331 is fixed
+subroutine collect_src_alt_layered_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("MEKE_GM_SRC_ALT gives a source without an equation of state (bug #331)", &
+                         test_src_alt_layered) ]
+end subroutine collect_src_alt_layered_tests
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Helpers
@@ -152,13 +189,17 @@ function flag(name, on) result(line)
   line = trim(name)//merge(" = True ", " = False", on)
 end function flag
 
-!> The parameter lines that every test uses, which set the diffusivity and make the diffusion exact
-function std_lines(khth, extra) result(lines)
+!> The parameter lines that every test uses, which set the diffusivity and make the diffusion exact: no smoothing
+!! of T and S into thin layers and, unless slope_max is given, a slope taper that has no effect
+function std_lines(khth, extra, slope_max) result(lines)
   real,             intent(in) :: khth     !< The background diffusivity KHTH [m2 s-1]
   character(len=*), intent(in) :: extra(:) !< Further parameter lines
+  real,   optional, intent(in) :: slope_max !< The KHTH_SLOPE_MAX to use, no_taper by default [nondim]
   character(len=60), allocatable :: lines(:) !< The lines of MOM_input text
+  real :: smax ! The slope beyond which the slopes are tapered [nondim]
 
-  lines = [ character(len=60) :: 'THICKNESSDIFFUSE = True', 'KD_SMOOTH = 0.0', 'KHTH_SLOPE_MAX = 1000.0', &
+  smax = no_taper ; if (present(slope_max)) smax = slope_max
+  lines = [ character(len=60) :: 'THICKNESSDIFFUSE = True', 'KD_SMOOTH = 0.0', 'KHTH_SLOPE_MAX = '//real_str(smax), &
             'KHTH = '//real_str(khth), extra ]
 end function std_lines
 
@@ -179,8 +220,8 @@ real function pattern(fx, st, i, j)
   end select
 end function pattern
 
-!> The density of a layer, without the zonal variation, in kg m-3 (the density that gives the thickness in a model
-!! that is not Boussinesq)
+!> The density of a layer, without the horizontal variations, in kg m-3 (in a model that is not Boussinesq, the
+!! density of the layer coordinate, with which a model without an equation of state finds the layer heights)
 real function rho_layer(fx, k)
   type(test_fixture_type), intent(in) :: fx !< The model setup
   integer,                 intent(in) :: k  !< The layer index
@@ -202,36 +243,25 @@ real function eta_m(fx, st, K, i, j)
   integer,                 intent(in) :: i  !< The i-index of the tracer point
   integer,                 intent(in) :: j  !< The j-index of the tracer point
 
-  eta_m = -dz_m * real(K-1)
-  if ((K >= 2) .and. (K <= fx%GV%ke)) eta_m = eta_m + st%amp(K-1) * pattern(fx, st, i, j)
+  eta_m = st%eta(i,j,K)
 end function eta_m
 
-!> The density of layer k in a column in kg m-3
-real function rho_m(fx, st, k, i)
-  type(test_fixture_type), intent(in) :: fx !< The model setup
-  type(gm_state),          intent(in) :: st !< The state
-  integer,                 intent(in) :: k  !< The layer index
-  integer,                 intent(in) :: i  !< The i-index of the tracer point
-  integer :: ni
-
-  ni = fx%G%iec - fx%G%isc + 1
-  rho_m = rho_layer(fx, k) + st%ramp * cos(2.0*pi*real(i - fx%G%isc)/real(ni))
-end function rho_m
-
-!> Allocate the state and fill it with layers whose interfaces are perturbed and whose density varies in x, with the
-!! thinnest layers (the minimum thickness) outside of the walls.
-subroutine set_state(fx, st, amp, ramp, mode, eos)
+!> Allocate the state and fill it with layers whose interfaces are perturbed and whose density varies in x and y,
+!! with the thinnest layers (the minimum thickness) outside of the walls.
+subroutine set_state(fx, st, amp, ramp, mode, eos, rampy)
   type(test_fixture_type), intent(inout) :: fx   !< The model setup
   type(gm_state), target,  intent(inout) :: st   !< The state, which is allocated here
   real,                    intent(in)    :: amp(4) !< The amplitudes of the interface perturbations [m]
   real,                    intent(in)    :: ramp !< The amplitude of the zonal density variation [kg m-3]
   integer,                 intent(in)    :: mode !< The pattern of the perturbations
   logical,                 intent(in)    :: eos  !< If true, the thermodynamics have an equation of state
-  integer :: i, j, k, isd, ied, jsd, jed, nz
+  real,          optional, intent(in)    :: rampy !< The amplitude of the meridional density variation [kg m-3]
+  integer :: i, j, k, isd, ied, jsd, jed, nz, ni, nj
 
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed ; nz = fx%GV%ke
+  ni = fx%G%iec - fx%G%isc + 1 ; nj = fx%G%jec - fx%G%jsc + 1
   ! Release anything that a previous case left in the state
-  if (allocated(st%T)) deallocate(st%T, st%S, st%h, st%h0, st%uhtr, st%vhtr, st%u, st%v)
+  if (allocated(st%T)) deallocate(st%T, st%S, st%h, st%h0, st%uhtr, st%vhtr, st%u, st%v, st%eta, st%rho)
   if (allocated(st%MEKE%GM_src)) deallocate(st%MEKE%GM_src)
   if (allocated(st%MEKE%Kh)) deallocate(st%MEKE%Kh)
   if (allocated(st%MEKE%Kh_diff)) deallocate(st%MEKE%Kh_diff)
@@ -243,38 +273,34 @@ subroutine set_state(fx, st, amp, ramp, mode, eos)
   nullify(st%tv%p_surf)
   nullify(st%CDp%uhGM, st%CDp%vhGM, st%tv%varT)
   st%MEKE%KhTh_fac = 1.0
-  ! The shared grid has no bathymetry in the halo rows to the north and south, and the shared vertical grid does not
-  ! have a maximum depth.
+  ! The shared vertical grid does not have a maximum depth.
   fx%GV%max_depth = depth_m * fx%US%m_to_Z
   st%amp = amp ; st%ramp = ramp ; st%mode = mode
-  fx%G%bathyT(:,:) = depth_m * fx%US%m_to_Z
+  st%rampy = 0.0 ; if (present(rampy)) st%rampy = rampy
   if (fx%GV%Boussinesq) then
     st%uh_conv = fx%GV%H_to_m * fx%US%L_to_m**2 * fx%US%s_to_T
   else
     st%uh_conv = fx%GV%H_to_kg_m2 * fx%US%L_to_m**2 * fx%US%s_to_T
   endif
   allocate(st%T(isd:ied,jsd:jed,nz), st%S(isd:ied,jsd:jed,nz), st%h(isd:ied,jsd:jed,nz))
+  allocate(st%eta(isd:ied,jsd:jed,nz+1), st%rho(isd:ied,jsd:jed,nz))
   allocate(st%uhtr(fx%G%IsdB:fx%G%IedB,jsd:jed,nz), source=0.0)
   allocate(st%vhtr(isd:ied,fx%G%JsdB:fx%G%JedB,nz), source=0.0)
   allocate(st%u(fx%G%IsdB:fx%G%IedB,jsd:jed,nz), source=0.0)
   allocate(st%v(isd:ied,fx%G%JsdB:fx%G%JedB,nz), source=0.0)
-  st%S(:,:,:) = 35.0 * fx%US%ppt_to_S
-  do k=1,nz ; do j=jsd,jed ; do i=isd,ied
-    if ((j < fx%G%jsc) .or. (j > fx%G%jec)) then
-      st%h(i,j,k) = fx%GV%Angstrom_H
-    elseif (fx%GV%Boussinesq) then
-      st%h(i,j,k) = (eta_m(fx, st, k, i, j) - eta_m(fx, st, k+1, i, j)) * fx%GV%m_to_H
-    else
-      ! The thickness is the mass per unit area, which is the density times the height of the layer
-      st%h(i,j,k) = (rho_layer(fx, k) * (eta_m(fx, st, k, i, j) - eta_m(fx, st, k+1, i, j))) / fx%GV%H_to_kg_m2
-    endif
-    ! The linear equation of state is rho = 1000 - 0.2 T + 0.8 S, with S = 35 ppt, so T = (1028 - rho) / 0.2.
-    st%T(i,j,k) = ((1028.0 - rho_m(fx, st, k, i)) / 0.2) * fx%US%degC_to_C
-  enddo ; enddo ; enddo
-  st%h0 = st%h
+  do j=jsd,jed ; do i=isd,ied
+    do k=1,nz+1
+      st%eta(i,j,k) = -dz_m * real(k-1)
+      if ((k >= 2) .and. (k <= nz)) st%eta(i,j,k) = st%eta(i,j,k) + st%amp(k-1) * pattern(fx, st, i, j)
+    enddo
+    do k=1,nz
+      st%rho(i,j,k) = rho_layer(fx, k) + st%ramp * cos(2.0*pi*real(i - fx%G%isc)/real(ni)) + &
+                      st%rampy * cos(pi*(real(j - fx%G%jsc) + 0.5)/real(nj))
+    enddo
+  enddo ; enddo
   if (.not.fx%GV%Boussinesq) then
+    ! The specific volumes are set with the thicknesses in apply_state.
     allocate(st%tv%SpV_avg(isd:ied,jsd:jed,nz))
-    do k=1,nz ; st%tv%SpV_avg(:,:,k) = 1.0 / (rho_layer(fx, k) * fx%US%kg_m3_to_R) ; enddo
     st%tv%valid_SpV_halo = min(fx%G%ied - fx%G%iec, fx%G%jed - fx%G%jec)
   endif
   nullify(st%tv%eqn_of_state, st%tv%T, st%tv%S)
@@ -283,10 +309,43 @@ subroutine set_state(fx, st, amp, ramp, mode, eos)
     st%tv%eqn_of_state => st%EOS
     st%tv%T => st%T ; st%tv%S => st%S
   endif
+  call apply_state(fx, st)
 end subroutine set_state
 
-!> Set up the fixture, the state and the control structures of a test
-subroutine setup(fx, st, name, lines, amp, ramp, mode, eos)
+!> Set the bottom depth, the layer thicknesses and the temperatures of the model from the interface heights and
+!! densities of the state, with the thinnest layers (the minimum thickness) outside of the walls.  In a model that
+!! is not Boussinesq, the thicknesses are the masses of the layers, with their densities, and the specific volumes
+!! are the inverse of the densities, so that the interface heights that the model finds from the thicknesses, with
+!! the equation of state or with the specific volumes, are those of the state.  A test that changes st%eta or st%rho
+!! after the setup calls this again.
+subroutine apply_state(fx, st)
+  type(test_fixture_type), intent(inout) :: fx   !< The model setup
+  type(gm_state),          intent(inout) :: st   !< The state
+  integer :: i, j, k
+
+  ! The shared grid has no bathymetry in the halo rows to the north and south.
+  fx%G%bathyT(:,:) = -st%eta(:,:,fx%GV%ke+1) * fx%US%m_to_Z
+  st%S(:,:,:) = 35.0 * fx%US%ppt_to_S
+  do k=1,fx%GV%ke ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    if ((j < fx%G%jsc) .or. (j > fx%G%jec)) then
+      st%h(i,j,k) = fx%GV%Angstrom_H
+    elseif (fx%GV%Boussinesq) then
+      st%h(i,j,k) = (st%eta(i,j,k) - st%eta(i,j,k+1)) * fx%GV%m_to_H
+    else
+      ! The thickness is the mass per unit area, which is the density times the height of the layer
+      st%h(i,j,k) = (st%rho(i,j,k) * (st%eta(i,j,k) - st%eta(i,j,k+1))) / fx%GV%H_to_kg_m2
+    endif
+    ! The linear equation of state is rho = 1000 - 0.2 T + 0.8 S, with S = 35 ppt, so T = (1028 - rho) / 0.2.
+    st%T(i,j,k) = ((1028.0 - st%rho(i,j,k)) / 0.2) * fx%US%degC_to_C
+    if (allocated(st%tv%SpV_avg)) st%tv%SpV_avg(i,j,k) = 1.0 / (st%rho(i,j,k) * fx%US%kg_m3_to_R)
+  enddo ; enddo ; enddo
+  st%h0 = st%h
+end subroutine apply_state
+
+!> Set up the fixture, the state and the control structures of a test.  A state with an equation of state uses
+!! the linear one of eos_lines, unless eqn_of_state names another, in which case the test sets the temperatures and
+!! salinities itself.
+subroutine setup(fx, st, name, lines, amp, ramp, mode, eos, rampy, eqn_of_state)
   type(test_fixture_type), target, intent(inout) :: fx !< The model setup
   type(gm_state), target,  intent(inout) :: st   !< The state and control structures
   character(len=*),        intent(in)    :: name !< The name of the test
@@ -295,9 +354,17 @@ subroutine setup(fx, st, name, lines, amp, ramp, mode, eos)
   real,                    intent(in)    :: ramp !< The amplitude of the zonal density variation [kg m-3]
   integer,                 intent(in)    :: mode !< The pattern of the perturbations
   logical,                 intent(in)    :: eos  !< If true, the thermodynamics have an equation of state
+  real,          optional, intent(in)    :: rampy !< The amplitude of the meridional density variation [kg m-3]
+  character(len=*), optional, intent(in) :: eqn_of_state !< The EQN_OF_STATE to use instead of the linear one
 
-  call test_fixture_init(fx, name, [ character(len=60) :: eos_lines, lines ])
-  call set_state(fx, st, amp, ramp, mode, eos)
+  if (.not.eos) then
+    call test_fixture_init(fx, name, lines)
+  elseif (present(eqn_of_state)) then
+    call test_fixture_init(fx, name, ([ character(len=60) :: 'EQN_OF_STATE = "'//trim(eqn_of_state)//'"', lines ]))
+  else
+    call test_fixture_init(fx, name, ([ character(len=60) :: eos_lines, lines ]))
+  endif
+  call set_state(fx, st, amp, ramp, mode, eos, rampy)
   call VarMix_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, st%VM)
   call thickness_diffuse_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, st%CDp, st%CS)
   ! The initialization allocates these if their diagnostics are requested
@@ -339,23 +406,111 @@ subroutine run_varmix(fx, st)
   call calc_depth_function(fx%G, st%VM)
 end subroutine run_varmix
 
-!> The reduced density jump across interface K, in kg m-3
+!> The density jump across interface K, in kg m-3, which is the same in every column of the states of the tests
 real function drho_at(fx, st, K, eos)
   type(test_fixture_type), intent(in) :: fx  !< The model setup
   type(gm_state),          intent(in) :: st  !< The state
   integer,                 intent(in) :: K   !< The interface index
   logical,                 intent(in) :: eos !< If true, the state has an equation of state
   if (eos) then
-    drho_at = drho_step(K-1)
+    drho_at = rho_layer(fx, K) - rho_layer(fx, K-1)
   else
     drho_at = (fx%GV%Rlay(K) - fx%GV%Rlay(K-1)) * fx%US%R_to_kg_m3
   endif
 end function drho_at
 
+!> The expected streamfunction at the interfaces of a face of a state with an equation of state, in m3 s-1, from
+!! the formulas that the module documents.  The faces are those of u points (dir = 1, face (I,j) between columns a =
+!! (i,j) and b = (i+1,j)) or v points (dir = 2, face (i,J) between a = (i,j) and b = (i,j+1)), and the walls have no
+!! streamfunction.  From the bottom up, at each interior interface K:
+!!  - the vertical density gradient is the mean of drho/dz across the interface in the two columns, weighted by the
+!!    harmonic mean of the heights of the two layers around the interface in each column,
+!!  - the density gradient along geopotentials is the mean of the gradients along the two layers around the
+!!    interface, each weighted by the harmonic mean of its heights at the two sides, minus the vertical
+!!    gradient times the slope of the interface, and the slope of the density surfaces is this gradient divided by
+!!    the magnitude of the gradient, so that it is between -1 and 1,
+!!  - the streamfunction is psi = -Kh * (face length) * slope, but the flow below the interface may not go below the
+!!    bottom of the receiving column: it is zero if the interface is below that bottom in the column that the flow
+!!    comes from, and is reduced in proportion to the part of the layer below the interface that is above it if the
+!!    bottom of the receiving column cuts that layer,
+!!  - steep slopes are tapered toward the "safe" streamfunction, psi_safe = psi(K+1) * (1 - h(k) / D(k)), which
+!!    goes linearly to 0 at the surface, with h(k) and D(k) the height of the layer below the interface and the
+!!    depth of its bottom in the column that the flow below the interface comes from (b if psi(K+1) > 0, a if not):
+!!    psi(K) = (psi + r psi_safe) / (1 + r), where r = (slope / slope_max)**2.
+!! The counts of the faces and interfaces at which the bottom of the receiving column stops or reduces the flow are
+!! added to n_zero and n_cut, in their first element for a flow below the interface from a to b and in their second
+!! for a flow from b to a.
+subroutine expected_sfn(fx, st, Kh, slope_max, dir, I, j, psi, n_zero, n_cut)
+  type(test_fixture_type), intent(in) :: fx  !< The model setup
+  type(gm_state),          intent(in) :: st  !< The state
+  real,                    intent(in) :: Kh  !< The diffusivity [m2 s-1]
+  real,                    intent(in) :: slope_max !< The slope of the taper, KHTH_SLOPE_MAX [nondim]
+  integer,                 intent(in) :: dir !< 1 for a u face, 2 for a v face
+  integer,                 intent(in) :: I   !< The i-index of the face
+  integer,                 intent(in) :: j   !< The j-index of the face
+  real,                    intent(out) :: psi(:) !< The streamfunction at the interfaces 1 to nz+1 [m3 s-1]
+  integer,       optional, intent(inout) :: n_zero(2) !< The counts of interfaces whose flow the bottom stops
+  integer,       optional, intent(inout) :: n_cut(2)  !< The counts of interfaces whose flow the bottom reduces
+  real :: ea(fx%GV%ke+1), eb(fx%GV%ke+1) ! The interface heights in the two columns [m]
+  real :: ra(fx%GV%ke), rb(fx%GV%ke)     ! The layer densities in the two columns [kg m-3]
+  real :: dxm, dym       ! The distance across the face and the length of the face [m]
+  real :: hLu, hLd, hRu, hRd ! The heights of the layers above and below the interface in columns a and b [m]
+  real :: wL, wR, wA, wB ! The weights of the two columns and of the layers above and below [m]
+  real :: drdz, drdx     ! The vertical and horizontal density gradients [kg m-4]
+  real :: slope, r       ! The slope of the density surfaces and its squared ratio to slope_max [nondim]
+  real :: sfn            ! The streamfunction before the taper [m3 s-1]
+  real :: safe, hfrac    ! The safe streamfunction [m3 s-1] and the fraction of the column in the layer [nondim]
+  integer :: ib, jb, K, nz
+
+  nz = fx%GV%ke
+  psi(:) = 0.0
+  if (dir == 1) then
+    ib = I + 1 ; jb = j
+    dxm = fx%G%dxCu(I,j) * fx%US%L_to_m ; dym = fx%G%dyCu(I,j) * fx%US%L_to_m
+  else
+    if ((j < fx%G%jsc) .or. (j >= fx%G%jec)) return
+    ib = I ; jb = j + 1
+    dxm = fx%G%dyCv(I,j) * fx%US%L_to_m ; dym = fx%G%dxCv(I,j) * fx%US%L_to_m
+  endif
+  ea(:) = st%eta(I,j,:) ; eb(:) = st%eta(ib,jb,:)
+  ra(:) = st%rho(I,j,:) ; rb(:) = st%rho(ib,jb,:)
+  do K=nz,2,-1
+    hLu = ea(K-1) - ea(K) ; hLd = ea(K) - ea(K+1) ; hRu = eb(K-1) - eb(K) ; hRd = eb(K) - eb(K+1)
+    ! The weights of the columns are the harmonic means of the heights of the layers around the interface.
+    wL = 2.0 * hLu * hLd / (hLu + hLd) ; wR = 2.0 * hRu * hRd / (hRu + hRd)
+    drdz = (wL * ((ra(K) - ra(K-1)) / (0.5*(hLu + hLd))) + wR * ((rb(K) - rb(K-1)) / (0.5*(hRu + hRd)))) / (wL + wR)
+    ! The weights of the layers above and below are the harmonic means of their heights at the two sides.
+    wA = 2.0 * hLu * hRu / (hLu + hRu) ; wB = 2.0 * hLd * hRd / (hLd + hRd)
+    drdx = ((wA * (rb(K-1) - ra(K-1)) + wB * (rb(K) - ra(K))) / (wA + wB) - drdz * (ea(K) - eb(K))) / dxm
+    slope = drdx / sqrt(drdx**2 + drdz**2)
+    sfn = -Kh * dym * slope
+    if (sfn > 0.0) then ! The flow below the interface goes from column a to column b.
+      if (ea(K) < eb(nz+1)) then
+        sfn = 0.0 ; if (present(n_zero)) n_zero(1) = n_zero(1) + 1
+      elseif (eb(nz+1) > ea(K+1)) then
+        sfn = sfn * (ea(K) - eb(nz+1)) / (ea(K) - ea(K+1)) ; if (present(n_cut)) n_cut(1) = n_cut(1) + 1
+      endif
+    elseif (sfn < 0.0) then
+      if (eb(K) < ea(nz+1)) then
+        sfn = 0.0 ; if (present(n_zero)) n_zero(2) = n_zero(2) + 1
+      elseif (ea(nz+1) > eb(K+1)) then
+        sfn = sfn * (eb(K) - ea(nz+1)) / (eb(K) - eb(K+1)) ; if (present(n_cut)) n_cut(2) = n_cut(2) + 1
+      endif
+    endif
+    if (psi(K+1) > 0.0) then
+      hfrac = (eb(K) - eb(K+1)) / (eb(1) - eb(K+1))
+    else
+      hfrac = (ea(K) - ea(K+1)) / (ea(1) - ea(K+1))
+    endif
+    safe = psi(K+1) * (1.0 - hfrac)
+    r = (slope / slope_max)**2
+    psi(K) = (sfn + r * safe) / (1.0 + r)
+  enddo
+end subroutine expected_sfn
+
 !> The streamfunction at interface K of the face at u point (I,j), in m3 s-1, for a diffusivity of Kh [m2 s-1]: the
-!! slope of the interface height for a layered state, or the slope of the density surfaces from the density gradients
-!! and the slope of the interface for a stratified state, whose slope is the density gradient divided by its
-!! magnitude combined with the vertical density gradient.
+!! slope of the interface height for a layered state, or that of expected_sfn, without a taper, for a stratified
+!! state.
 real function sfn_u(fx, st, K, I, j, Kh, eos)
   type(test_fixture_type), intent(in) :: fx  !< The model setup
   type(gm_state),          intent(in) :: st  !< The state
@@ -364,21 +519,18 @@ real function sfn_u(fx, st, K, I, j, Kh, eos)
   integer,                 intent(in) :: j   !< The j-index
   real,                    intent(in) :: Kh  !< The diffusivity [m2 s-1]
   logical,                 intent(in) :: eos !< If true, the state has an equation of state
-  real :: dxm, dym, S_e, gx, d, slope ! Grid spacings [m], interface slope [nondim], the zonal density gradient
-                                      ! along layers [kg m-4], the vertical density gradient [kg m-4], the slope
+  real :: dxm, dym ! Grid spacings [m]
+  real :: psi(fx%GV%ke+1) ! The streamfunction of the face [m3 s-1]
 
   sfn_u = 0.0
   if ((K < 2) .or. (K > fx%GV%ke)) return
-  dxm = fx%G%dxCu(I,j) * fx%US%L_to_m ; dym = fx%G%dyCu(I,j) * fx%US%L_to_m
-  S_e = (eta_m(fx, st, K, I+1, j) - eta_m(fx, st, K, I, j)) / dxm
   if (eos) then
-    gx = (rho_m(fx, st, K, I+1) - rho_m(fx, st, K, I)) / dxm
-    d = drho_at(fx, st, K, eos) / dz_m
-    slope = (gx + d*S_e) / sqrt((gx + d*S_e)**2 + d**2)
+    call expected_sfn(fx, st, Kh, no_taper, 1, I, j, psi)
+    sfn_u = psi(K)
   else
-    slope = S_e
+    dxm = fx%G%dxCu(I,j) * fx%US%L_to_m ; dym = fx%G%dyCu(I,j) * fx%US%L_to_m
+    sfn_u = -Kh * dym * (eta_m(fx, st, K, I+1, j) - eta_m(fx, st, K, I, j)) / dxm
   endif
-  sfn_u = -Kh * dym * slope
 end function sfn_u
 
 !> The streamfunction at interface K of the face at v point (i,J), in m3 s-1, which is zero at the walls
@@ -390,21 +542,19 @@ real function sfn_v(fx, st, K, i, J, Kh, eos)
   integer,                 intent(in) :: J   !< The v-point index
   real,                    intent(in) :: Kh  !< The diffusivity [m2 s-1]
   logical,                 intent(in) :: eos !< If true, the state has an equation of state
-  real :: dxm, dym, S_e, d, slope ! Grid spacings [m], interface slope [nondim], the vertical density gradient
-                                  ! [kg m-4], the slope [nondim]
+  real :: dxm, dym ! Grid spacings [m]
+  real :: psi(fx%GV%ke+1) ! The streamfunction of the face [m3 s-1]
 
   sfn_v = 0.0
   if ((K < 2) .or. (K > fx%GV%ke)) return
   if ((J < fx%G%jsc) .or. (J >= fx%G%jec)) return
-  dxm = fx%G%dxCv(i,J) * fx%US%L_to_m ; dym = fx%G%dyCv(i,J) * fx%US%L_to_m
-  S_e = (eta_m(fx, st, K, i, J+1) - eta_m(fx, st, K, i, J)) / dym
   if (eos) then
-    d = drho_at(fx, st, K, eos) / dz_m
-    slope = (d*S_e) / sqrt((d*S_e)**2 + d**2)
+    call expected_sfn(fx, st, Kh, no_taper, 2, i, J, psi)
+    sfn_v = psi(K)
   else
-    slope = S_e
+    dxm = fx%G%dxCv(i,J) * fx%US%L_to_m ; dym = fx%G%dyCv(i,J) * fx%US%L_to_m
+    sfn_v = -Kh * dxm * (eta_m(fx, st, K, i, J+1) - eta_m(fx, st, K, i, J)) / dym
   endif
-  sfn_v = -Kh * dxm * slope
 end function sfn_v
 
 !> The largest difference between the diffusive transports of a run and their expectations from the streamfunction,
@@ -733,42 +883,73 @@ end subroutine test_read_khth
 !> Check the layers at the top, whose number is that of the mixed layers, which have no streamfunction of their own
 !! but share the return flow of the layers below them, in proportion to the mass that is available in each (the mass
 !! above the bottom of each layer, in the column that the flow comes from).  The streamfunction of the first of the
-!! layers below them is that of the interface slope.
+!! layers below them is that of the interface slope.  The interface between the two top layers is perturbed, so
+!! that their shares differ from column to column, and both the zonal and the meridional transports are checked.
 subroutine test_nkml(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(gm_state), target :: st
   real, parameter :: kh = 1.0e3 ! The diffusivity [m2 s-1]
-  real :: err, scale ! The largest difference and the largest expected transport [m3 s-1]
+  real :: err(2), scale(2) ! The largest difference and the largest expected return flow in u and v [m3 s-1]
   real :: s3, frac, want1, want2, h1, h2 ! The streamfunction at interface 3 [m3 s-1], the fraction of the return flow
                                          ! in layer 2 [nondim], expected transports [m3 s-1], layer heights [m]
-  integer :: i, j, k, I1, J1, n_nkml
+  real :: fmin, fmax ! The smallest and largest fractions of the return flow in layer 2 [nondim]
+  integer :: i, j, k, I1, J1, n_nkml, ia, ja
 
   call setup(fx, st, "gm_nkml", std_lines(kh, [character(len=60) :: 'DEBUG = False']), &
-             [0.0, 2.0, 2.0, 2.0], 0.0, 1, .false.)
+             [30.0, 2.0, 2.0, 2.0], 0.0, 1, .false.)
   n_nkml = fx%GV%nkml
   fx%GV%nkml = 2
   call run_gm(fx, st)
   fx%GV%nkml = n_nkml
-  err = 0.0 ; scale = 0.0
+  err(:) = 0.0 ; scale(:) = 0.0 ; fmin = 1.0 ; fmax = 0.0
   do j=fx%G%jsc,fx%G%jec ; do I1=fx%G%isc-1,fx%G%iec
     s3 = sfn_u(fx, st, 3, I1, j, kh, .false.)
-    ! The thicknesses of the two layers in the column that the flow comes from (the west side for a flow to the west)
+    ! The thicknesses of the two layers in the column that their return flow comes from (the east side for a flow
+    ! below interface 3 to the east, so a return flow to the west)
     i = I1 ; if (s3 > 0.0) i = I1 + 1
     h1 = eta_m(fx, st, 1, i, j) - eta_m(fx, st, 2, i, j) ; h2 = eta_m(fx, st, 2, i, j) - eta_m(fx, st, 3, i, j)
-    frac = h2 / (h1 + h2)
+    frac = h2 / (h1 + h2) ; fmin = min(fmin, frac) ; fmax = max(fmax, frac)
     want2 = -s3 * frac ; want1 = -s3 * (1.0 - frac)
-    err = max(err, abs(st%CDp%uhGM(I1,j,1)*st%uh_conv - want1), abs(st%CDp%uhGM(I1,j,2)*st%uh_conv - want2))
-    scale = max(scale, abs(want1))
+    err(1) = max(err(1), abs(st%CDp%uhGM(I1,j,1)*st%uh_conv - want1), abs(st%CDp%uhGM(I1,j,2)*st%uh_conv - want2))
+    scale(1) = max(scale(1), abs(want1))
     do k=3,fx%GV%ke
-      err = max(err, abs(st%CDp%uhGM(I1,j,k)*st%uh_conv - (sfn_u(fx, st, k, I1, j, kh, .false.) - &
-                                                         sfn_u(fx, st, k+1, I1, j, kh, .false.))))
+      err(1) = max(err(1), abs(st%CDp%uhGM(I1,j,k)*st%uh_conv - (sfn_u(fx, st, k, I1, j, kh, .false.) - &
+                                                               sfn_u(fx, st, k+1, I1, j, kh, .false.))))
     enddo
   enddo ; enddo
-  call check(error, scale > 1.0e-3, .true., more="the expected return flow is not negligible")
-  call check_real(error, err, 0.0, thr=1.0e-8*scale, more="the return flow is shared by the surface layers")
-  call check_real(error, maxval(abs(sum(st%CDp%uhGM, dim=3))), 0.0, thr=1.0e-12*scale/st%uh_conv, &
+  do J1=fx%G%jsc-1,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    s3 = sfn_v(fx, st, 3, i, J1, kh, .false.)
+    ! The column that the return flow of the two layers comes from (the north side for a flow below interface 3 to
+    ! the north, so a return flow to the south)
+    ja = J1 ; if (s3 > 0.0) ja = J1 + 1
+    ia = i
+    if ((ja >= fx%G%jsc) .and. (ja <= fx%G%jec)) then
+      h1 = eta_m(fx, st, 1, ia, ja) - eta_m(fx, st, 2, ia, ja)
+      h2 = eta_m(fx, st, 2, ia, ja) - eta_m(fx, st, 3, ia, ja)
+      frac = h2 / (h1 + h2)
+    else
+      frac = 0.5 ! There is no flow through the walls, so this is not used.
+    endif
+    want2 = -s3 * frac ; want1 = -s3 * (1.0 - frac)
+    err(2) = max(err(2), abs(st%CDp%vhGM(i,J1,1)*st%uh_conv - want1), abs(st%CDp%vhGM(i,J1,2)*st%uh_conv - want2))
+    scale(2) = max(scale(2), abs(want1))
+    do k=3,fx%GV%ke
+      err(2) = max(err(2), abs(st%CDp%vhGM(i,J1,k)*st%uh_conv - (sfn_v(fx, st, k, i, J1, kh, .false.) - &
+                                                               sfn_v(fx, st, k+1, i, J1, kh, .false.))))
+    enddo
+  enddo ; enddo
+  call check(error, fmax - fmin > 0.1, .true., more="the shares of the return flow differ between columns")
+  call check(error, scale(1) > 1.0e-3, .true., more="the expected zonal return flow is not negligible")
+  call check(error, scale(2) > 1.0e-3, .true., more="the expected meridional return flow is not negligible")
+  call check_real(error, err(1), 0.0, thr=1.0e-10*scale(1), &
+                  more="the zonal return flow is shared by the surface layers")
+  call check_real(error, err(2), 0.0, thr=1.0e-10*scale(2), &
+                  more="the meridional return flow is shared by the surface layers")
+  call check_real(error, maxval(abs(sum(st%CDp%uhGM, dim=3))), 0.0, thr=1.0e-12*scale(1)/st%uh_conv, &
                   more="the net transport of the column is zero")
+  call check_real(error, maxval(abs(sum(st%CDp%vhGM, dim=3))), 0.0, thr=1.0e-12*scale(2)/st%uh_conv, &
+                  more="the net meridional transport of the column is zero")
   call finish(fx, st)
 end subroutine test_nkml
 
@@ -821,6 +1002,153 @@ subroutine test_eos_slopes(error)
   call finish(fx, st)
 end subroutine test_eos_slopes
 
+!> The largest differences between the transports of a run and those of expected_sfn, separately for the u and v
+!! faces, and the largest expected transports, all in m3 s-1, with the counts of the interfaces at which the bottom
+!! stops or reduces the flow, for flows below the interface toward larger and smaller i or j (the first index) at u
+!! and v faces (the second index)
+subroutine sfn_errors(fx, st, Kh, slope_max, err, scale, n_zero, n_cut)
+  type(test_fixture_type), intent(in)  :: fx    !< The model setup
+  type(gm_state),          intent(in)  :: st    !< The state, with the transports of the run in CDp
+  real,                    intent(in)  :: Kh    !< The diffusivity [m2 s-1]
+  real,                    intent(in)  :: slope_max !< The slope of the taper [nondim]
+  real,                    intent(out) :: err(2)   !< The largest differences in u and v [m3 s-1]
+  real,                    intent(out) :: scale(2) !< The largest expected transports in u and v [m3 s-1]
+  integer,       optional, intent(out) :: n_zero(2,2) !< The interfaces at which the bottom stops the flow
+  integer,       optional, intent(out) :: n_cut(2,2)  !< The interfaces at which the bottom reduces the flow
+  real :: psi(fx%GV%ke+1) ! The expected streamfunction [m3 s-1]
+  real :: want ! An expected transport [m3 s-1]
+  integer :: nz0(2,2), nc0(2,2) ! The counts of the interfaces at which the bottom stops or reduces the flow
+  integer :: i, j, k
+
+  err(:) = 0.0 ; scale(:) = 0.0 ; nz0(:,:) = 0 ; nc0(:,:) = 0
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
+    call expected_sfn(fx, st, Kh, slope_max, 1, i, j, psi, nz0(:,1), nc0(:,1))
+    do k=1,fx%GV%ke
+      want = psi(k) - psi(k+1)
+      err(1) = max(err(1), abs(st%CDp%uhGM(i,j,k)*st%uh_conv - want)) ; scale(1) = max(scale(1), abs(want))
+    enddo
+  enddo ; enddo
+  do j=fx%G%jsc-1,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    call expected_sfn(fx, st, Kh, slope_max, 2, i, j, psi, nz0(:,2), nc0(:,2))
+    do k=1,fx%GV%ke
+      want = psi(k) - psi(k+1)
+      err(2) = max(err(2), abs(st%CDp%vhGM(i,j,k)*st%uh_conv - want)) ; scale(2) = max(scale(2), abs(want))
+    enddo
+  enddo ; enddo
+  if (present(n_zero)) n_zero(:,:) = nz0(:,:)
+  if (present(n_cut)) n_cut(:,:) = nc0(:,:)
+end subroutine sfn_errors
+
+!> Check the transports of stratified states whose layers have uneven thicknesses and whose densities vary in both x
+!! and y, against expected_sfn.  The uneven thicknesses make the harmonic mean weights of the vertical density
+!! gradients matter, the gradients in y test the meridional terms, and the cases with KHTH_SLOPE_MAX = 1e-3, which is
+!! similar to the slopes of the state, test the taper of steep slopes toward the safe streamfunction, with uneven and
+!! with flat layers.
+subroutine test_eos_uneven(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(gm_state), target :: st
+  real, parameter :: kh = 1.0e3 ! The diffusivity [m2 s-1]
+  real :: smax ! The slope of the taper [nondim]
+  real :: err(2), scale(2) ! The largest differences and expected transports in u and v [m3 s-1]
+  real :: err_nt(2), sc_nt(2) ! The same for the transports that would be expected without a taper [m3 s-1]
+  real :: vol0(5), vol1(5) ! The volumes of the layers before and after [m3]
+  character(len=10), parameter :: dir(2) = [ "zonal     ", "meridional" ] ! The directions of the transports
+  integer :: ic, n
+
+  do ic=1,3
+    smax = no_taper ; if (ic >= 2) smax = 1.0e-3
+    if (ic <= 2) then
+      call setup(fx, st, "gm_uneven"//int_str(ic), std_lines(kh, [character(len=60) :: 'DEBUG = False'], smax), &
+                 [30.0, -20.0, 40.0, 15.0], 0.3, 1, .true., rampy=0.5)
+    else
+      call setup(fx, st, "gm_uneven"//int_str(ic), std_lines(kh, [character(len=60) :: 'DEBUG = False'], smax), &
+                 [0.0, 0.0, 0.0, 0.0], 0.3, 1, .true., rampy=0.5)
+    endif
+    vol0 = layer_volumes(fx, st%h)
+    call run_gm(fx, st)
+    vol1 = layer_volumes(fx, st%h)
+    call sfn_errors(fx, st, kh, smax, err, scale)
+    do n=1,2
+      call check(error, scale(n) > 1.0e-3, .true., &
+                 more="case "//int_str(ic)//": the expected "//trim(dir(n))//" transports are not negligible")
+      call check_real(error, err(n), 0.0, thr=1.0e-10*scale(n), &
+                      more="case "//int_str(ic)//": "//trim(dir(n))//" transports follow the density slopes")
+    enddo
+    if (ic >= 2) then
+      ! The taper changes the transports by much more than the tolerance.
+      call sfn_errors(fx, st, kh, no_taper, err_nt, sc_nt)
+      call check(error, minval(err_nt / sc_nt) > 1.0e-3, .true., more="case "//int_str(ic)//": the taper matters")
+    endif
+    call check_real(error, maxval(abs(vol1 - vol0) / vol0), 0.0, thr=1.0e-13, &
+                    more="case "//int_str(ic)//": the volume of each layer is conserved")
+    call finish(fx, st)
+  enddo
+end subroutine test_eos_uneven
+
+!> Check that the flow does not go below the bottom of the column that receives it.  The bottom is 110 m shallower
+!! (890 m deep) in three columns in x and in the rows next to the walls, so that there are steps in the bottom at u
+!! and v faces.  The interface above the bottom layer is at 902 m in the deep columns, below the bottom of the
+!! shallow ones, and at 880 m in the shallow ones, and the other interfaces are flat.  The densities vary along the
+!! layers in x and y by more than the slope of that interface, so that at some steps the flow below the interfaces
+!! goes from the deep column to the shallow one.  There, it is zero below the interface at 902 m, and the flow below
+!! the interface at 600 m is reduced to the part of the layer below it that is above the bottom of the shallow
+!! column, 290/302 of it.  In the first case these flows are toward larger and smaller i and toward larger j, and in
+!! the second, in which the meridional density gradient is reversed, toward smaller j.
+subroutine test_bottom_step(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(gm_state), target :: st
+  real, parameter :: kh = 1.0e3 ! The diffusivity [m2 s-1]
+  real :: err(2), scale(2) ! The largest differences and expected transports in u and v [m3 s-1]
+  real :: vol0(5), vol1(5) ! The volumes of the layers before and after [m3]
+  real :: ry ! The amplitude of the meridional density variation [kg m-3]
+  integer :: n_zero(2,2), n_cut(2,2) ! The interfaces at which the bottom stops or reduces the flow in each direction
+  integer :: nz_all(2,2), nc_all(2,2) ! The same, summed over the cases
+  logical :: shallow ! True for a shallow column
+  character(len=10), parameter :: dir(2) = [ "zonal     ", "meridional" ] ! The directions of the transports
+  character(len=8),  parameter :: sgn(2) = [ "positive", "negative" ] ! The signs of the flows below an interface
+  integer :: i, j, n, m, nz, ic
+
+  nz_all(:,:) = 0 ; nc_all(:,:) = 0
+  do ic=1,2
+    ry = 1.0 ; if (ic == 2) ry = -1.0
+    call setup(fx, st, "gm_bottom"//int_str(ic), std_lines(kh, [character(len=60) :: 'DEBUG = False']), &
+               [0.0, 0.0, 0.0, 0.0], 0.5, 1, .true., rampy=ry)
+    nz = fx%GV%ke
+    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+      shallow = (modulo(i - fx%G%isc, 6) >= 2) .and. (modulo(i - fx%G%isc, 6) <= 4)
+      shallow = shallow .or. (j == fx%G%jsc) .or. (j == fx%G%jec)
+      if (shallow) then
+        st%eta(i,j,nz+1) = -890.0 ; st%eta(i,j,nz) = -880.0
+      else
+        st%eta(i,j,nz+1) = -1000.0 ; st%eta(i,j,nz) = -902.0
+      endif
+    enddo ; enddo
+    call apply_state(fx, st)
+    vol0 = layer_volumes(fx, st%h)
+    call run_gm(fx, st)
+    vol1 = layer_volumes(fx, st%h)
+    call sfn_errors(fx, st, kh, no_taper, err, scale, n_zero, n_cut)
+    nz_all(:,:) = nz_all(:,:) + n_zero(:,:) ; nc_all(:,:) = nc_all(:,:) + n_cut(:,:)
+    do n=1,2
+      call check(error, scale(n) > 1.0e-3, .true., &
+                 more="case "//int_str(ic)//": the expected "//trim(dir(n))//" transports are not negligible")
+      call check_real(error, err(n), 0.0, thr=1.0e-10*scale(n), more="case "//int_str(ic)//": "//trim(dir(n))// &
+                      " transports do not go below the bottom of the receiving column")
+    enddo
+    call check_real(error, maxval(abs(vol1 - vol0) / vol0), 0.0, thr=1.0e-13, &
+                    more="case "//int_str(ic)//": the volume of each layer is conserved")
+    call finish(fx, st)
+  enddo
+  do n=1,2 ; do m=1,2
+    call check(error, nz_all(m,n) > 0, .true., &
+               more="the bottom stops some "//trim(sgn(m))//" "//trim(dir(n))//" flow")
+    call check(error, nc_all(m,n) > 0, .true., &
+               more="the bottom reduces some "//trim(sgn(m))//" "//trim(dir(n))//" flow")
+  enddo ; enddo
+end subroutine test_bottom_step
+
 !> Read back the diffusivities at the u and v points of all of the interfaces with USE_GME = True and check that
 !! they are all the same, and return the extremes
 subroutine read_kh(fx, st, kh_u, kh_v)
@@ -840,7 +1168,7 @@ end subroutine read_kh
 !! mixture of the slope of the density surfaces, with weight 1 - Keta / (Kh + Keta), and of the slope of the
 !! interfaces.  For flat interfaces the product (Kh + Keta) * (1 - Keta / (Kh + Keta)) = Kh gives the same transport
 !! as without it, and for uniform layer densities the slopes are the same, so the transport has Kh + Keta.  The
-!! diffusivity is not added at the faces of the walls.
+!! diffusivity is not added at the faces of the walls, and the sum is limited by the diffusive CFL limit.
 subroutine test_kh_eta(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -885,6 +1213,16 @@ subroutine test_kh_eta(error)
       call finish(fx, st)
     enddo
   enddo
+  ! The sum of the two diffusivities, 1.4e6 m2 s-1, is limited to the diffusive CFL limit, 1e6 m2 s-1, which is more
+  ! than KHTH alone.
+  call setup(fx, st, "gm_eta_cfl", std_lines(9.0e5, [character(len=60) :: 'KH_ETA_CONST = 5.0e5']), &
+             [2.0, 2.0, 2.0, 2.0], 0.0, 1, .true.)
+  call run_gm(fx, st)
+  call flux_errors(fx, st, 0.25*0.8 / (dt_s * 2.0/(1.0e5)**2), .true., err, scale)
+  call check(error, scale > 1.0e-3, .true., more="CFL case: the expected transports are not small")
+  call check_real(error, err, 0.0, thr=1.0e-9*scale, &
+                  more="CFL case: the sum of Kh and Kh_eta is limited by the diffusive CFL limit")
+  call finish(fx, st)
 end subroutine test_kh_eta
 
 !> Check the maximum and minimum diffusivities, and the diffusive CFL limit, which caps the diffusivity of both the
@@ -928,37 +1266,50 @@ end subroutine test_kh_limits
 
 !> Check the transport limiter, which does not let the transport from a layer in any one direction be more than a
 !! quarter of its mass in a time step.  A long time step and thin layers need it, and it keeps the thicknesses at
-!! least the minimum thickness.  The limit is exact for the layers below the first, but the flow of the first layer
-!! (which balances that of the layers below) is not limited separately, so the added mass of the clipping of the
-!! thicknesses can make the volume of a layer increase but never decrease.
+!! least the minimum thickness.  The limit applies to every layer: the streamfunction is limited by the mass above
+!! the interface on each side, so the return flow of the first layer cannot exceed its mass either, and nothing is
+!! clipped, so the volume of each layer is conserved.  The limit is reached by both the zonal and the meridional
+!! transports.
 subroutine test_limiter(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(gm_state), target :: st
   real :: vol0(5), vol1(5) ! The volumes of the layers before and after [m3]
-  real :: avail, lim_hit ! The mass that is available to leave a cell [m3 s-1], and the largest ratio of
-                         ! a transport to it [nondim]
+  real :: avail, lim_u, lim_v ! The mass that is available to leave a cell [H L2 T-1 ~> m3 s-1 or kg s-1], and the
+                              ! largest ratios of a zonal and a meridional transport to it [nondim]
+  real :: dt ! The time step [T ~> s]
   integer :: i, j, k
 
   call setup(fx, st, "gm_limiter", std_lines(1.0e6, [character(len=60) :: 'KHTH_MAX_CFL = 100.0']), &
              [110.0, 0.0, 0.0, 0.0], 0.0, 1, .false.)
+  dt = 1.0e4*fx%US%s_to_T
   vol0 = layer_volumes(fx, st%h)
-  call thickness_diffuse(st%h, st%uhtr, st%vhtr, st%tv, 1.0e4*fx%US%s_to_T, fx%G, fx%GV, fx%US, st%MEKE, st%VM, &
+  call thickness_diffuse(st%h, st%uhtr, st%vhtr, st%tv, dt, fx%G, fx%GV, fx%US, st%MEKE, st%VM, &
                          st%CDp, st%CS, st%STOCH, st%u, st%v)
   vol1 = layer_volumes(fx, st%h)
   call check(error, minval(st%h(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,:)) >= fx%GV%Angstrom_H, .true., &
              more="the thicknesses are at least the minimum thickness")
-  call check(error, minval((vol1 - vol0) / vol0) >= -1.0e-12, .true., more="no layer loses volume")
-  lim_hit = 0.0
-  do k=2,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
-    avail = (0.25/(1.0e4*fx%US%s_to_T)) * fx%G%areaT(i,j) * (st%h0(i,j,k) - fx%GV%Angstrom_H)
-    lim_hit = max(lim_hit, st%CDp%uhGM(i,j,k) / avail)
-    avail = (0.25/(1.0e4*fx%US%s_to_T)) * fx%G%areaT(i+1,j) * (st%h0(i+1,j,k) - fx%GV%Angstrom_H)
-    lim_hit = max(lim_hit, -st%CDp%uhGM(i,j,k) / avail)
-  enddo ; enddo ; enddo
-  call check(error, lim_hit <= 1.0 + 1.0e-12, .true., &
-             more="no transport of the lower layers exceeds the available mass")
-  call check_real(error, lim_hit, 1.0, thr=1.0e-12, more="the limiter is reached somewhere")
+  call check_real(error, maxval(abs(vol1 - vol0) / vol0), 0.0, thr=1.0e-12, &
+                  more="the volume of each layer is conserved")
+  lim_u = 0.0 ; lim_v = 0.0
+  do k=1,fx%GV%ke
+    do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
+      avail = (0.25/dt) * fx%G%areaT(i,j) * (st%h0(i,j,k) - fx%GV%Angstrom_H)
+      lim_u = max(lim_u, st%CDp%uhGM(i,j,k) / avail)
+      avail = (0.25/dt) * fx%G%areaT(i+1,j) * (st%h0(i+1,j,k) - fx%GV%Angstrom_H)
+      lim_u = max(lim_u, -st%CDp%uhGM(i,j,k) / avail)
+    enddo ; enddo
+    do j=fx%G%jsc,fx%G%jec-1 ; do i=fx%G%isc,fx%G%iec
+      avail = (0.25/dt) * fx%G%areaT(i,j) * (st%h0(i,j,k) - fx%GV%Angstrom_H)
+      lim_v = max(lim_v, st%CDp%vhGM(i,j,k) / avail)
+      avail = (0.25/dt) * fx%G%areaT(i,j+1) * (st%h0(i,j+1,k) - fx%GV%Angstrom_H)
+      lim_v = max(lim_v, -st%CDp%vhGM(i,j,k) / avail)
+    enddo ; enddo
+  enddo
+  call check_real(error, lim_u, 1.0, thr=1.0e-12, &
+                  more="no zonal transport exceeds the available mass, and the limit is reached")
+  call check_real(error, lim_v, 1.0, thr=1.0e-12, &
+                  more="no meridional transport exceeds the available mass, and the limit is reached")
   call finish(fx, st)
 end subroutine test_limiter
 
@@ -966,7 +1317,9 @@ end subroutine test_limiter
 !! and the volume streamfunction is converted to a mass streamfunction with the density that is averaged over the
 !! four layers around the interface (the thickness weighted mean of the densities of the layers on the two sides
 !! above and below the interface).  The transports in kg s-1 are the differences of the mass streamfunction, and the
-!! mass of each layer is conserved.
+!! mass of each layer is conserved.  The energy source of flat layers with density gradients in x and y is the rate
+!! of release of potential energy of pe_release in each cell, to within 1%, as the conversion between the mass and
+!! volume transports uses the densities of the layers, which differ by up to 0.5%.
 subroutine test_nonbous(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -974,9 +1327,11 @@ subroutine test_nonbous(error)
   real, parameter :: kh = 1.0e3 ! The diffusivity [m2 s-1]
   real :: err, scale, want ! The largest difference and transport [kg s-1], and an expected transport [kg s-1]
   real :: vol0(5), vol1(5) ! The masses of the layers before and after [kg]
+  real :: src_err ! The largest relative difference of the energy source from the release of energy [nondim]
+  real :: w_conv  ! The factor that converts the energy source to W m-2 [W m-2 R-1 Z-1 L-2 T3 ~> 1]
   integer :: i, j, k, K1, ic
 
-  do ic=1,3
+  do ic=1,4
     if (ic == 1) call setup(fx, st, "gm_nonbous1", std_lines(kh, [character(len=60) :: 'DEBUG = False']), &
                             [0.0, 0.0, 0.0, 0.0], 0.0, 1, .false.)
     if (ic == 2) call setup(fx, st, "gm_nonbous2", std_lines(kh, [character(len=60) :: 'DEBUG = False']), &
@@ -984,7 +1339,10 @@ subroutine test_nonbous(error)
     ! The third case has an equation of state, which gives the same transports for these interface slopes
     if (ic == 3) call setup(fx, st, "gm_nonbous3", std_lines(kh, [character(len=60) :: 'DEBUG = False']), &
                             [2.0, 2.0, 2.0, 2.0], 0.0, 1, .true.)
-    if (ic == 3) allocate(st%MEKE%GM_src(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
+    ! The fourth case has flat layers with density gradients in x and y.
+    if (ic == 4) call setup(fx, st, "gm_nonbous4", std_lines(kh, [character(len=60) :: 'DEBUG = False']), &
+                            [0.0, 0.0, 0.0, 0.0], 0.5, 1, .true., rampy=0.4)
+    if (ic >= 3) allocate(st%MEKE%GM_src(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
     call check(error, fx%GV%Boussinesq, .false., more="the model is not Boussinesq")
     vol0 = layer_volumes(fx, st%h)
     call run_gm(fx, st)
@@ -992,14 +1350,14 @@ subroutine test_nonbous(error)
     err = 0.0 ; scale = 0.0
     do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
       want = 0.0
-      if (k >= 2) want = want + rho_avg_u(fx, st, k, i, j) * sfn_u(fx, st, k, i, j, kh, ic == 3)
-      if (k < fx%GV%ke) want = want - rho_avg_u(fx, st, k+1, i, j) * sfn_u(fx, st, k+1, i, j, kh, ic == 3)
+      if (k >= 2) want = want + rho_avg_u(fx, st, k, i, j) * sfn_u(fx, st, k, i, j, kh, ic >= 3)
+      if (k < fx%GV%ke) want = want - rho_avg_u(fx, st, k+1, i, j) * sfn_u(fx, st, k+1, i, j, kh, ic >= 3)
       err = max(err, abs(st%CDp%uhGM(i,j,k)*st%uh_conv - want)) ; scale = max(scale, abs(want))
     enddo ; enddo ; enddo
     do k=1,fx%GV%ke ; do j=fx%G%jsc-1,fx%G%jec ; do i=fx%G%isc,fx%G%iec
       want = 0.0
-      if (k >= 2) want = want + rho_avg_v(fx, st, k, i, j) * sfn_v(fx, st, k, i, j, kh, ic == 3)
-      if (k < fx%GV%ke) want = want - rho_avg_v(fx, st, k+1, i, j) * sfn_v(fx, st, k+1, i, j, kh, ic == 3)
+      if (k >= 2) want = want + rho_avg_v(fx, st, k, i, j) * sfn_v(fx, st, k, i, j, kh, ic >= 3)
+      if (k < fx%GV%ke) want = want - rho_avg_v(fx, st, k+1, i, j) * sfn_v(fx, st, k+1, i, j, kh, ic >= 3)
       err = max(err, abs(st%CDp%vhGM(i,j,k)*st%uh_conv - want)) ; scale = max(scale, abs(want))
     enddo ; enddo ; enddo
     if (ic == 1) then
@@ -1012,6 +1370,15 @@ subroutine test_nonbous(error)
                     more="case "//int_str(ic)//": the mass of each layer is conserved")
     if (ic == 3) call check(error, maxval(st%MEKE%GM_src(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec)) < 0.0, .true., &
                             more="the GM source of a non-Boussinesq model is negative")
+    if (ic == 4) then
+      w_conv = fx%US%RZ3_T3_to_W_m2*fx%US%L_to_Z**2
+      src_err = 0.0
+      do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+        src_err = max(src_err, abs(st%MEKE%GM_src(i,j)*w_conv / pe_release(fx, st, kh, i, j) - 1.0))
+      enddo ; enddo
+      call check_real(error, src_err, 0.0, thr=1.0e-2, &
+                      more="the GM source of each cell is the release of potential energy")
+    endif
     call finish(fx, st)
   enddo
 end subroutine test_nonbous
@@ -1029,7 +1396,7 @@ real function rho_avg_u(fx, st, K, I, j)
 
   num = 0.0 ; den = 0.0
   do ii=I,I+1 ; do kk=K-1,K
-    num = num + rho_layer(fx, kk) * (eta_m(fx, st, kk, ii, j) - eta_m(fx, st, kk+1, ii, j))
+    num = num + st%rho(ii,j,kk) * (eta_m(fx, st, kk, ii, j) - eta_m(fx, st, kk+1, ii, j))
     den = den + (eta_m(fx, st, kk, ii, j) - eta_m(fx, st, kk+1, ii, j))
   enddo ; enddo
   rho_avg_u = num / den
@@ -1047,7 +1414,7 @@ real function rho_avg_v(fx, st, K, i, J)
 
   num = 0.0 ; den = 0.0
   do jj=J,J+1 ; do kk=K-1,K
-    num = num + rho_layer(fx, kk) * (eta_m(fx, st, kk, i, jj) - eta_m(fx, st, kk+1, i, jj))
+    num = num + st%rho(i,jj,kk) * (eta_m(fx, st, kk, i, jj) - eta_m(fx, st, kk+1, i, jj))
     den = den + (eta_m(fx, st, kk, i, jj) - eta_m(fx, st, kk+1, i, jj))
   enddo ; enddo
   rho_avg_v = num / den
@@ -1107,7 +1474,11 @@ subroutine test_varmix_kh(error)
 end subroutine test_varmix_kh
 
 !> Check the vertical structure of the diffusivity, which scales the diffusivity of interface K by the mean of the
-!! structure function of the layer above at the two sides of the face, with or without a floor of KHTH_MIN
+!! structure function of the layer above at the two sides of the face, with or without a floor of KHTH_MIN.
+!! Known minor bug #332: in the first case (KHTH_MIN = 0) the control structure element
+!! full_depth_khth_min, which is only read when KHTH_MIN > 0 and has no default, is used by thickness_diffuse without
+!! being set (valgrind reports a jump that depends on an uninitialised value).  This does not change the results, as
+!! either branch applies a minimum of KHTH_MIN = 0, so it is only noted here.
 subroutine test_struct(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -1197,23 +1568,31 @@ subroutine test_stored_slopes(error)
   enddo
 end subroutine test_stored_slopes
 
-!> Check the MEKE contribution to the diffusivity, which is MEKE%KhTh_fac * sqrt(Kh at the two sides of a face)
+!> Check the MEKE contribution to the diffusivity, which is MEKE%KhTh_fac * sqrt(Kh at the two sides of a face), and
+!! the diffusivity that is passed back for the MEKE with USE_KH_IN_MEKE, which is the thickness-weighted vertical
+!! mean of the diffusivity at the tracer points, the mean of the layer averages of the diffusivities of the four
+!! faces of a cell (as all of the layers are thick), so the mean of the four faces for a diffusivity that does not
+!! vary in the vertical.
 subroutine test_meke(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(gm_state), target :: st
   real, allocatable :: kh_u(:,:,:), kh_v(:,:,:) ! The diffusivities [m2 s-1]
-  real :: want ! The expected diffusivity [m2 s-1]
+  real :: want, err ! The expected diffusivity and the largest difference from it [m2 s-1]
   integer :: i, j, I1, J1
 
-  call setup(fx, st, "gm_meke", std_lines(100.0, [character(len=60) :: 'USE_GME = True']), &
-             [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
+  call setup(fx, st, "gm_meke", std_lines(100.0, [character(len=60) :: 'USE_GME = True', 'USE_MEKE = True', &
+             'USE_KH_IN_MEKE = True']), [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
   allocate(st%MEKE%Kh(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
+  allocate(st%MEKE%Kh_diff(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
   do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
     st%MEKE%Kh(i,j) = (400.0 + 30.0*real(i) + 50.0*real(j)) * fx%US%m_to_L**2*fx%US%T_to_s
   enddo ; enddo
   st%MEKE%KhTh_fac = 0.5
+  ! The diffusivity for the MEKE is only found when averaging is enabled
+  call enable_averaging(dt_s*fx%US%s_to_T, fx%Time, fx%diag)
   call run_gm(fx, st)
+  call disable_averaging(fx%diag)
   call read_kh(fx, st, kh_u, kh_v)
   do j=fx%G%jsc,fx%G%jec ; do I1=fx%G%isc-1,fx%G%iec
     want = 100.0 + 0.5*sqrt((400.0 + 30.0*real(I1) + 50.0*real(j)) * (400.0 + 30.0*real(I1+1) + 50.0*real(j)))
@@ -1225,8 +1604,75 @@ subroutine test_meke(error)
     call check_real(error, kh_v(i,J1,2), want, thr=1.0e-10*want, &
                     more="meridional diffusivity at "//int_str(i)//","//int_str(J1))
   enddo ; enddo
+  call check(error, maxval(abs(kh_u(:,:,fx%GV%ke+1) - kh_u(:,:,2))) == 0.0, .true., &
+             more="the diffusivity does not vary in the vertical")
+  err = 0.0
+  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    want = 0.25 * ((kh_u(i-1,j,2) + kh_u(i,j,2)) + (kh_v(i,j-1,2) + kh_v(i,j,2)))
+    err = max(err, abs(st%MEKE%Kh_diff(i,j)*fx%US%L_to_m**2*fx%US%s_to_T - want))
+  enddo ; enddo
+  call check_real(error, err, 0.0, thr=1.0e-12*maxval(kh_u), &
+                  more="the diffusivity for the MEKE is the mean of the diffusivities of the faces")
   call finish(fx, st)
 end subroutine test_meke
+
+!> Check the QG Leith diffusivity, which replaces the diffusivity at the interfaces 1 to nz with the one that the
+!! variable mixing calculates (here prescribed), while the bottom interface keeps the background diffusivity.  The
+!! state has flat layers, so that the Visbeck diffusivity, which QG Leith needs, adds nothing to the background.
+subroutine test_qg_leith(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(gm_state), target :: st
+  real, allocatable :: kh_u(:,:,:), kh_v(:,:,:) ! The diffusivities [m2 s-1]
+  real :: err_u, err_v ! The largest differences of the diffusivities [m2 s-1]
+  integer :: i, j, k, nz
+
+  call setup(fx, st, "gm_qg_leith", std_lines(100.0, [character(len=60) :: 'USE_GME = True', &
+             'USE_VARIABLE_MIXING = True', 'KHTH_SLOPE_CFF = 0.1', 'USE_QG_LEITH_GM = True', &
+             'USE_STORED_SLOPES = True', 'USE_SIMPLER_EADY_GROWTH_RATE = True']), &
+             [0.0, 0.0, 0.0, 0.0], 0.0, 1, .true.)
+  nz = fx%GV%ke
+  call check(error, allocated(st%VM%KH_u_QG) .and. allocated(st%VM%KH_v_QG), .true., &
+             more="the QG Leith diffusivities are allocated")
+  if (.not.(allocated(st%VM%KH_u_QG) .and. allocated(st%VM%KH_v_QG))) then
+    call finish(fx, st) ; return
+  endif
+  do k=1,nz ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%IsdB,fx%G%IedB
+    st%VM%KH_u_QG(i,j,k) = qg_kh(i, j, k, 1) * fx%US%m_to_L**2*fx%US%T_to_s
+  enddo ; enddo ; enddo
+  do k=1,nz ; do j=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied
+    st%VM%KH_v_QG(i,j,k) = qg_kh(i, j, k, 2) * fx%US%m_to_L**2*fx%US%T_to_s
+  enddo ; enddo ; enddo
+  call run_varmix(fx, st)
+  call run_gm(fx, st)
+  call read_kh(fx, st, kh_u, kh_v)
+  err_u = 0.0 ; err_v = 0.0
+  do k=1,nz
+    do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
+      err_u = max(err_u, abs(kh_u(i,j,k) - qg_kh(i, j, k, 1)))
+    enddo ; enddo
+    do j=fx%G%jsc-1,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+      err_v = max(err_v, abs(kh_v(i,j,k) - qg_kh(i, j, k, 2)))
+    enddo ; enddo
+  enddo
+  call check_real(error, err_u, 0.0, thr=1.0e-12*1.0e3, more="the zonal diffusivities are the QG Leith ones")
+  call check_real(error, err_v, 0.0, thr=1.0e-12*1.0e3, more="the meridional diffusivities are the QG Leith ones")
+  call check_real(error, maxval(abs(kh_u(fx%G%isc-1:fx%G%iec,fx%G%jsc:fx%G%jec,nz+1) - 100.0)), 0.0, thr=1.0e-10, &
+                  more="the zonal diffusivity at the bottom is the background")
+  call check_real(error, maxval(abs(kh_v(fx%G%isc:fx%G%iec,fx%G%jsc-1:fx%G%jec,nz+1) - 100.0)), 0.0, thr=1.0e-10, &
+                  more="the meridional diffusivity at the bottom is the background")
+  call finish(fx, st)
+end subroutine test_qg_leith
+
+!> The prescribed QG Leith diffusivity at a u (dir = 1) or v (dir = 2) point and interface, in m2 s-1
+real function qg_kh(i, j, k, dir)
+  integer, intent(in) :: i   !< The i-index
+  integer, intent(in) :: j   !< The j-index
+  integer, intent(in) :: k   !< The interface index
+  integer, intent(in) :: dir !< The direction of the face
+
+  qg_kh = 200.0 + 10.0*real(i) + 20.0*real(j) + 30.0*real(k) + 5.0*real(dir)
+end function qg_kh
 
 !> Check the GEOMETRIC diffusivity from the MEKE, which is added to the diffusivity at u and v points, and which
 !! also sets the MEKE diffusivity from the same expression
@@ -1239,11 +1685,11 @@ subroutine test_geometric(error)
   integer :: i, j, I1, J1, id
 
   do id=1,2
-    call setup(fx, st, "gm_geom"//int_str(id), std_lines(100.0, [character(len=60) :: 'USE_GME = True', &
+    call setup(fx, st, "gm_geom"//int_str(id), std_lines(100.0, ([character(len=60) :: 'USE_GME = True', &
                'USE_MEKE = True', 'USE_SIMPLER_EADY_GROWTH_RATE = True', 'USE_STORED_SLOPES = True', &
                'MEKE_GEOMETRIC = True', 'MEKE_GEOMETRIC_ALPHA = 0.1', &
                'MEKE_GEOMETRIC_EPSILON = 1.0e-6', 'USE_KH_IN_MEKE = True', &
-               merge('MEKE_GEOMETRIC_ANSWER_DATE = 20180101', 'MEKE_GEOMETRIC_ANSWER_DATE = 20250101', id == 1)]), &
+               merge('MEKE_GEOMETRIC_ANSWER_DATE = 20180101', 'MEKE_GEOMETRIC_ANSWER_DATE = 20250101', id == 1)])), &
                [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
     allocate(st%MEKE%Kh(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
     allocate(st%MEKE%Kh_diff(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
@@ -1283,34 +1729,81 @@ subroutine test_geometric(error)
   enddo
 end subroutine test_geometric
 
-!> Check the FGNV streamfunction, which with no smoothing (FGNV_FILTER_SCALE = 0) is the same as the usual one,
-!! and otherwise has no net transport in a column (a streamfunction that vanishes at the surface and bottom) and
-!! a weaker transport that is smoother in the vertical
+!> The largest residual of the equation that the FGNV streamfunction solves, at the interior faces and interfaces
+!! of a state with flat layers of equal height dz, in which hN2(K) = g * drho(K) / rho0 and c2(k) = gamma * c**2 / dz
+!! is the same for every layer of a face:
+!!   hN2(K) * (psi(K) - (1+gamma) * psi0(K)) = c2(k-1) * (psi(K-1) - psi(K)) + c2(k) * (psi(K+1) - psi(K)),
+!! where psi(K) is the sum of the transports below interface K, psi0 is the streamfunction of expected_sfn and c is
+!! the wave speed at the face, the larger of c_min and the mean of the first baroclinic wave speeds of the two
+!! columns.  The residuals and the scale of the terms, max |hN2 * (1+gamma) * psi0|, are in m4 s-3.
+subroutine fgnv_residual(fx, st, Kh, gamma, c_min, resid, scale)
+  type(test_fixture_type), intent(in)  :: fx    !< The model setup
+  type(gm_state),          intent(in)  :: st    !< The state, after the run
+  real,                    intent(in)  :: Kh    !< The diffusivity [m2 s-1]
+  real,                    intent(in)  :: gamma !< The FGNV_FILTER_SCALE [nondim]
+  real,                    intent(in)  :: c_min !< The minimum wave speed [m s-1]
+  real,                    intent(out) :: resid(2) !< The largest residuals of the u and v faces [m4 s-3]
+  real,                    intent(out) :: scale(2) !< The largest terms of the u and v faces [m4 s-3]
+  real :: psi(fx%GV%ke+1), psi0(fx%GV%ke+1) ! The streamfunction and the one without the filter [m3 s-1]
+  real :: hN2(fx%GV%ke+1) ! The height times the buoyancy frequency squared [m s-2]
+  real :: c, c2  ! The wave speed [m s-1] and the coupling c2 [m s-2]
+  real :: gmks, rho0 ! Gravity [m s-2] and the Boussinesq reference density [kg m-3]
+  integer :: n, i, j, K, nz, i0, i1, j0, j1
+
+  nz = fx%GV%ke
+  gmks = fx%GV%g_Earth_Z_T2 * fx%US%Z_to_m * fx%US%s_to_T**2
+  rho0 = fx%GV%Rho0 * fx%US%R_to_kg_m3
+  hN2(:) = 0.0
+  do K=2,nz ; hN2(K) = gmks * drho_at(fx, st, K, .true.) / rho0 ; enddo
+  resid(:) = 0.0 ; scale(:) = 0.0
+  do n=1,2
+    if (n == 1) then ; i0 = fx%G%isc-1 ; i1 = fx%G%iec ; j0 = fx%G%jsc ; j1 = fx%G%jec
+    else ; i0 = fx%G%isc ; i1 = fx%G%iec ; j0 = fx%G%jsc ; j1 = fx%G%jec-1 ; endif
+    do j=j0,j1 ; do i=i0,i1
+      psi(:) = 0.0
+      do K=nz,1,-1
+        if (n == 1) then ; psi(K) = psi(K+1) + st%CDp%uhGM(i,j,K)*st%uh_conv
+        else ; psi(K) = psi(K+1) + st%CDp%vhGM(i,j,K)*st%uh_conv ; endif
+      enddo
+      call expected_sfn(fx, st, Kh, no_taper, n, i, j, psi0)
+      if (n == 1) then ; c = 0.5*(st%VM%cg1(i,j) + st%VM%cg1(i+1,j)) * fx%US%L_T_to_m_s
+      else ; c = 0.5*(st%VM%cg1(i,j) + st%VM%cg1(i,j+1)) * fx%US%L_T_to_m_s ; endif
+      c2 = gamma * max(c_min, c)**2 / dz_m
+      do K=2,nz
+        resid(n) = max(resid(n), abs(hN2(K)*(psi(K) - (1.0+gamma)*psi0(K)) - &
+                                     (c2*(psi(K-1) - psi(K)) + c2*(psi(K+1) - psi(K)))))
+        scale(n) = max(scale(n), abs(hN2(K)*(1.0+gamma)*psi0(K)))
+      enddo
+    enddo ; enddo
+  enddo
+end subroutine fgnv_residual
+
+!> Check the FGNV streamfunction in a state with flat layers and density gradients in x and y.  With no smoothing
+!! (FGNV_FILTER_SCALE = 0) it is the same as the usual one, and otherwise it solves the elliptic equation of
+!! fgnv_residual in both directions, has no net transport in a column (a streamfunction that vanishes at the surface
+!! and bottom) and gives a weaker transport that is smoother in the vertical.
 subroutine test_fgnv(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(gm_state), target :: st
+  real, parameter :: gammas(5) = [0.0, 0.0, 1.0, 100.0, 2.0] ! The FGNV_FILTER_SCALE of the cases [nondim]
   real, allocatable :: uh1(:,:,:) ! The transports of the usual streamfunction [H L2 T-1]
-  real :: tot, rough(3) ! The largest net column transport [H L2 T-1] and the roughness of the transports
-                         ! of each case, the sum over faces of the squared differences of adjacent layers [H2 L4 T-2]
-  real :: nrm(3) ! The sum over faces and layers of the squared transports of each case [H2 L4 T-2]
+  real :: tot, rough(4) ! The largest net column transport [H L2 T-1] and the roughness of the transports
+                        ! of each case, the sum over faces of the squared differences of adjacent layers [H2 L4 T-2]
+  real :: nrm(4) ! The sum over faces and layers of the squared transports of each case [H2 L4 T-2]
+  real :: resid(2), scale(2) ! The residuals of the elliptic equation and their scales [m4 s-3]
   integer :: ic, I1, j, k
 
   rough(:) = 0.0 ; nrm(:) = 0.0
-  do ic=1,4
-    select case (ic)
-      case (1) ; call setup(fx, st, "gm_fgnv1", std_lines(1.0e3, [character(len=60) :: &
-                            'USE_VARIABLE_MIXING = True']), [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
-      case (2) ; call setup(fx, st, "gm_fgnv2", std_lines(1.0e3, [character(len=60) :: &
-                            'USE_VARIABLE_MIXING = True', 'KHTH_USE_FGNV_STREAMFUNCTION = True', &
-                            'FGNV_FILTER_SCALE = 0.0']), [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
-      case (3) ; call setup(fx, st, "gm_fgnv3", std_lines(1.0e3, [character(len=60) :: &
-                            'USE_VARIABLE_MIXING = True', 'KHTH_USE_FGNV_STREAMFUNCTION = True', &
-                            'FGNV_FILTER_SCALE = 1.0']), [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
-      case (4) ; call setup(fx, st, "gm_fgnv4", std_lines(1.0e3, [character(len=60) :: &
-                            'USE_VARIABLE_MIXING = True', 'KHTH_USE_FGNV_STREAMFUNCTION = True', &
-                            'FGNV_FILTER_SCALE = 100.0']), [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
-    end select
+  do ic=1,5
+    if (ic == 1) then
+      call setup(fx, st, "gm_fgnv1", std_lines(1.0e3, [character(len=60) :: 'USE_VARIABLE_MIXING = True']), &
+                 [0.0, 0.0, 0.0, 0.0], 0.5, 1, .true., rampy=0.4)
+    else
+      call setup(fx, st, "gm_fgnv"//int_str(ic), std_lines(1.0e3, [character(len=60) :: &
+                 'USE_VARIABLE_MIXING = True', 'KHTH_USE_FGNV_STREAMFUNCTION = True', &
+                 'FGNV_FILTER_SCALE = '//real_str(gammas(ic))]), [0.0, 0.0, 0.0, 0.0], 0.5, 1, .true., rampy=0.4)
+    endif
     call run_varmix(fx, st)
     call run_gm(fx, st)
     tot = 0.0
@@ -1328,10 +1821,18 @@ subroutine test_fgnv(error)
     if (ic == 1) then
       uh1 = st%CDp%uhGM
       call check(error, maxval(abs(uh1)) > 0.0, .true., more="there is a transport")
-    elseif (ic == 2) then
+    else
+      call fgnv_residual(fx, st, 1.0e3, gammas(ic), 0.0, resid, scale)
+      call check(error, minval(scale) > 0.0, .true., more="case "//int_str(ic)//": the terms are not zero")
+      call check_real(error, resid(1), 0.0, thr=1.0e-10*scale(1), &
+                      more="case "//int_str(ic)//": the zonal streamfunction solves the FGNV equation")
+      call check_real(error, resid(2), 0.0, thr=1.0e-10*scale(2), &
+                      more="case "//int_str(ic)//": the meridional streamfunction solves the FGNV equation")
+    endif
+    if (ic == 2) then
       call check_real(error, maxval(abs(st%CDp%uhGM - uh1)), 0.0, thr=1.0e-9*maxval(abs(uh1)), &
                       more="no filtering gives the usual transport")
-    else
+    elseif (ic > 2) then
       call check(error, maxval(abs(st%CDp%uhGM)) < maxval(abs(uh1)), .true., &
                  more="case "//int_str(ic)//": the filtered transport is weaker")
       ! The roughness is compared after dividing by the size of the transport, as a filter that only reduced the
@@ -1342,6 +1843,32 @@ subroutine test_fgnv(error)
     call finish(fx, st)
   enddo
 end subroutine test_fgnv
+
+!> Check that FGNV_C_MIN is used as the minimum wave speed of the FGNV streamfunction, which the module documents as
+!! c = max(c_min, c_g).  Known bug #330: FGNV_C_MIN is read but never used, so the streamfunction
+!! solves the equation with the first baroclinic wave speed, and this test fails until the bug is fixed.
+subroutine test_fgnv_cmin(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(gm_state), target :: st
+  real, parameter :: c_min = 10.0 ! The minimum wave speed [m s-1]
+  real :: resid(2), scale(2) ! The residuals of the elliptic equation and their scales [m4 s-3]
+
+  call setup(fx, st, "gm_fgnv_cmin", std_lines(1.0e3, [character(len=60) :: &
+             'USE_VARIABLE_MIXING = True', 'KHTH_USE_FGNV_STREAMFUNCTION = True', 'FGNV_FILTER_SCALE = 2.0', &
+             'FGNV_C_MIN = '//real_str(c_min)]), [0.0, 0.0, 0.0, 0.0], 0.5, 1, .true., rampy=0.4)
+  call run_varmix(fx, st)
+  call run_gm(fx, st)
+  call check(error, maxval(st%VM%cg1)*fx%US%L_T_to_m_s < 0.5*c_min, .true., &
+             more="the minimum wave speed is larger than the wave speeds of the state")
+  call fgnv_residual(fx, st, 1.0e3, 2.0, c_min, resid, scale)
+  call check(error, minval(scale) > 0.0, .true., more="the terms are not zero")
+  call check_real(error, resid(1), 0.0, thr=1.0e-10*scale(1), &
+                  more="the zonal streamfunction uses FGNV_C_MIN (bug #330)")
+  call check_real(error, resid(2), 0.0, thr=1.0e-10*scale(2), &
+                  more="the meridional streamfunction uses FGNV_C_MIN (bug #330)")
+  call finish(fx, st)
+end subroutine test_fgnv_cmin
 
 !> Check the tridiagonal solver of the streamfunction by multiplying the solution by the matrix of the equation
 !! that it solves: at an interior interface K, N2(K) * (psi(K) - psi_in(K)) = c2(K-1) * (psi(K-1) - psi(K))
@@ -1375,16 +1902,28 @@ subroutine test_solver(error)
 end subroutine test_solver
 
 !> Check the detangling of jagged layers, which adds to the diffusivity of the interfaces where the layers are
-!! jagged, with a checkerboard thickness, up to the diffusive CFL limit, and not where the layer thicknesses are
-!! smooth.  A layered state shows the diffusivity directly, as its streamfunction is the diffusivity times the slope
-!! of the interface, so the diffusivity at an interface is recovered from the sum of the transports below it.
+!! jagged, with a checkerboard thickness, and not where the layer thicknesses are smooth.  A layered state shows the
+!! diffusivity directly, as its streamfunction is the diffusivity times the slope of the interface, so the diffusivity
+!! at an interface is recovered from the sum of the transports below it.  The interfaces 2 and 4 of the checkerboard
+!! state are displaced by 150 m, so that the layers 2 to 4 have heights of 50 and 350 m at the two sides of every
+!! face, and the interfaces 3 and 5 are flat.  The jaggedness of a layer is ((h2-h1)/(h2+h1))**2, with the thinner
+!! height h1 increased near the boundaries to max(h1, h2 - min(the heights above and below the layer in the thinner
+!! column)), which is 150 m for layer 4, 200 m above the bottom.  The diffusivity of a layer is Kh_scale times the CFL
+!! limit times the square of its jaggedness, where Kh_scale is 0.5, or 0.5 * dt / DETANGLE_TIMESCALE if that is longer
+!! than the time step, and is given to the interfaces around the layer in proportion to their squared slopes, so all
+!! of it goes to the sloping interfaces 2 (from layer 2) and 4 (from layers 3 and 4).  The diffusivity of an interface
+!! is the larger of this and the background, which gives, for the CFL limit of 1e6 m2 s-1,
+!! 0.5e6 * 0.75**4 = 158203.125 m2 s-1 at interface 2 and 0.5e6 * (0.75**4 + 0.4**4) = 171003.125 m2 s-1 at
+!! interface 4.  The state is the same in x and y, so the meridional transports give the same diffusivities.
 subroutine test_detangle(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(gm_state), target :: st
-  real :: kh_eff(0:2), kh_min(0:2), kh_max(0:2) ! The mean, smallest and largest diffusivities at interface 2 [m2 s-1]
-  real :: cfl, sfn, slope, dym ! The CFL limit [m2 s-1], the streamfunction [m3 s-1], slope [nondim], dy [m]
-  integer :: ic, j, I1, k, n
+  real :: cfl, sfn, slope, flen, kh_scale ! The CFL limit [m2 s-1], the streamfunction [m3 s-1], slope [nondim],
+                                          ! the length of a face [m] and the scale of the detangling [nondim]
+  real :: want(2), err(2,2), sc ! The expected diffusivities at interfaces 2 and 4 [m2 s-1], the largest differences
+                                ! from them for u and v faces and the scale of the diffusivities [m2 s-1]
+  integer :: ic, i, j, k, n, Ki, nfaces
 
   cfl = 0.25*0.8 / (dt_s * 2.0/(1.0e5)**2)
   do ic=0,3
@@ -1400,103 +1939,164 @@ subroutine test_detangle(error)
                             'DETANGLE_INTERFACES = True']), [2.0, 2.0, 2.0, 2.0], 0.0, 1, .false.)
     end select
     call run_gm(fx, st)
-    n = 0
-    if (ic <= 2) then
-      kh_min(ic) = 1.0e30 ; kh_max(ic) = 0.0 ; kh_eff(ic) = 0.0
-    endif
-    do j=fx%G%jsc,fx%G%jec ; do I1=fx%G%isc-1,fx%G%iec
-      dym = fx%G%dyCu(I1,j)*fx%US%L_to_m
-      slope = (eta_m(fx, st, 2, I1+1, j) - eta_m(fx, st, 2, I1, j)) / (fx%G%dxCu(I1,j)*fx%US%L_to_m)
-      ! The streamfunction at interface 2 is the sum of the transports in the layers below it
-      sfn = 0.0
-      do k=2,fx%GV%ke ; sfn = sfn + st%CDp%uhGM(I1,j,k)*st%uh_conv ; enddo
-      if (ic <= 2) then
-        sfn = -sfn / (dym*slope) ! The diffusivity [m2 s-1]
-        kh_min(ic) = min(kh_min(ic), sfn) ; kh_max(ic) = max(kh_max(ic), sfn) ; kh_eff(ic) = kh_eff(ic) + sfn
-        n = n + 1
-      else
-        call check_real(error, -sfn / (dym*slope), 100.0, thr=1.0e-9*100.0, &
-                        more="smooth layers have the background diffusivity at "//int_str(I1)//","//int_str(j))
-      endif
+    kh_scale = 0.5 ; if (ic == 2) kh_scale = 0.5 * dt_s / 1.0e4
+    want(1) = kh_scale * cfl * 0.75**4 ; want(2) = kh_scale * cfl * (0.75**4 + 0.4**4)
+    if ((ic == 0) .or. (ic == 3)) want(:) = 100.0
+    err(:,:) = 0.0 ; nfaces = 0
+    do n=1,2 ; do Ki=1,2
+      if ((ic == 3) .and. (Ki == 2)) cycle
+      k = 2*Ki ! The interfaces 2 and 4, or interface 2 for the smooth state
+      do j=fx%G%jsc-1,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
+        if (n == 1) then
+          if ((j < fx%G%jsc) .or. (i < fx%G%isc-1)) cycle
+          flen = fx%G%dyCu(i,j)*fx%US%L_to_m
+          slope = (eta_m(fx, st, k, i+1, j) - eta_m(fx, st, k, i, j)) / (fx%G%dxCu(i,j)*fx%US%L_to_m)
+          sfn = sum(st%CDp%uhGM(i,j,k:fx%GV%ke)) * st%uh_conv
+        else
+          ! The faces at the walls have no flow
+          if ((i < fx%G%isc) .or. (j < fx%G%jsc) .or. (j >= fx%G%jec)) cycle
+          flen = fx%G%dxCv(i,j)*fx%US%L_to_m
+          slope = (eta_m(fx, st, k, i, j+1) - eta_m(fx, st, k, i, j)) / (fx%G%dyCv(i,j)*fx%US%L_to_m)
+          sfn = sum(st%CDp%vhGM(i,j,k:fx%GV%ke)) * st%uh_conv
+        endif
+        ! The diffusivity [m2 s-1]
+        err(Ki,n) = max(err(Ki,n), abs(-sfn / (flen*slope) - want(Ki))) ; nfaces = nfaces + 1
+      enddo ; enddo
     enddo ; enddo
-    if (ic <= 2) kh_eff(ic) = kh_eff(ic) / real(n)
+    sc = maxval(want)
+    call check(error, nfaces > 0, .true., more="case "//int_str(ic)//": there are faces to check")
+    call check_real(error, err(1,1), 0.0, thr=1.0e-9*sc, &
+                    more="case "//int_str(ic)//": the zonal diffusivity at interface 2")
+    call check_real(error, err(1,2), 0.0, thr=1.0e-9*sc, &
+                    more="case "//int_str(ic)//": the meridional diffusivity at interface 2")
+    if (ic /= 3) then
+      call check_real(error, err(2,1), 0.0, thr=1.0e-9*sc, &
+                      more="case "//int_str(ic)//": the zonal diffusivity at interface 4")
+      call check_real(error, err(2,2), 0.0, thr=1.0e-9*sc, &
+                      more="case "//int_str(ic)//": the meridional diffusivity at interface 4")
+    endif
     call finish(fx, st)
   enddo
-  call check_real(error, kh_min(0), 100.0, thr=1.0e-9*100.0, &
-                  more="without detangling the diffusivity is the background")
-  call check_real(error, kh_max(0), 100.0, thr=1.0e-9*100.0, &
-                  more="without detangling the diffusivity is the background")
-  call check(error, kh_min(1) >= 100.0*(1.0 - 1.0e-9), .true., more="detangling does not reduce the diffusivity")
-  call check(error, kh_max(1) <= cfl*(1.0 + 1.0e-9), .true., more="detangling does not exceed the CFL limit")
-  call check(error, kh_max(1) > 101.0, .true., more="detangling increases the diffusivity of jagged layers")
-  call check(error, kh_eff(2) < kh_eff(1), .true., more="a long detangling timescale gives less diffusivity")
-  call check(error, kh_eff(2) > kh_eff(0), .true., more="a long detangling timescale still adds diffusivity")
 end subroutine test_detangle
 
-!> The sum over the u faces of the domain of the squared slope of the density surfaces at interface K [nondim]
-real function slope_sq_sum(fx, st, K)
+!> The rate of release of potential energy by the diffusion of flat layers in a cell, in W m-2, which is
+!! -g * Kh * drho * S**2 at each interior interface, with the density jump drho across it, and the squared slope of
+!! the density surfaces S**2 = Sx**2 + Sy**2, with the squares of the slopes in each direction averaged over the two
+!! faces of the cell (from rho0 * h * N**2 * S**2 * Kh for h N**2 = g drho / rho0).  The slopes are those of
+!! expected_sfn, and are zero at the walls.
+real function pe_release(fx, st, Kh, i, j)
   type(test_fixture_type), intent(in) :: fx !< The model setup
   type(gm_state),          intent(in) :: st !< The state
-  integer,                 intent(in) :: K  !< The interface index
-  integer :: I1, j
+  real,                    intent(in) :: Kh !< The diffusivity [m2 s-1]
+  integer,                 intent(in) :: i  !< The i-index of the cell
+  integer,                 intent(in) :: j  !< The j-index of the cell
+  real :: psi(fx%GV%ke+1,4) ! The streamfunctions of the four faces of the cell [m3 s-1]
+  real :: flen(4)           ! The lengths of the faces [m]
+  real :: gmks, s2          ! Gravity [m s-2] and the sum of the mean squared slopes [nondim]
+  integer :: K
 
-  slope_sq_sum = 0.0
-  do j=fx%G%jsc,fx%G%jec ; do I1=fx%G%isc,fx%G%iec
-    slope_sq_sum = slope_sq_sum + (sfn_u(fx, st, K, I1, j, 1.0, .true.) / (fx%G%dyCu(I1,j)*fx%US%L_to_m))**2
-  enddo ; enddo
-end function slope_sq_sum
+  call expected_sfn(fx, st, Kh, no_taper, 1, i-1, j, psi(:,1))
+  call expected_sfn(fx, st, Kh, no_taper, 1, i, j, psi(:,2))
+  call expected_sfn(fx, st, Kh, no_taper, 2, i, j-1, psi(:,3))
+  call expected_sfn(fx, st, Kh, no_taper, 2, i, j, psi(:,4))
+  flen(1) = fx%G%dyCu(i-1,j)*fx%US%L_to_m ; flen(2) = fx%G%dyCu(i,j)*fx%US%L_to_m
+  flen(3) = fx%G%dxCv(i,j-1)*fx%US%L_to_m ; flen(4) = fx%G%dxCv(i,j)*fx%US%L_to_m
+  gmks = fx%GV%g_Earth_Z_T2 * fx%US%Z_to_m * fx%US%s_to_T**2
+  pe_release = 0.0
+  do K=2,fx%GV%ke
+    s2 = 0.5 * (((psi(K,1)/flen(1))**2 + (psi(K,2)/flen(2))**2) + ((psi(K,3)/flen(3))**2 + (psi(K,4)/flen(4))**2)) / &
+         Kh**2
+    pe_release = pe_release - gmks * Kh * drho_at(fx, st, K, .true.) * s2
+  enddo
+end function pe_release
 
 !> Check the energy source of the MEKE from the GM, in its streamfunction form and its alternate form, which has no
-!! potential energy changes from the interface heights.  For flat interfaces with zonal density gradients, the
-!! rate of release of potential energy of the domain is -g * kappa * area * sum over interfaces of drho * sum over u
-!! faces of S**2 (from rho0 * h * N**2 * S**2 * kappa for h N**2 = g drho / rho0 and the average of S**2 at the
-!! faces on the two sides of a cell), and the alternate form is documented as -0.25 * rho0 * kappa * h N**2 times
-!! the sum of S**2 of the faces of the cell, so it is half of this for slopes in one direction.  The answer date
+!! potential energy changes from the interface heights, in each cell of a state with flat layers and density
+!! gradients in x and y.  The streamfunction form is the rate of release of potential energy of pe_release.  The
+!! alternate form is documented as rho0 * h * S**2 * N**2 * kappa, but its code takes 0.25 times the sum of the four
+!! faces of a cell, which is half of the release (question #329).  Until it is settled whether this
+!! is intended, the test only checks that the alternate form is proportional to the release in every cell, so that
+!! its terms in x and y have the right weights, with a factor between 0.5 (the current code) and 1.  The answer date
 !! only changes the order of the sums, and the work bug only the sign of the top layer in the streamfunction form.
 subroutine test_gm_src(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(gm_state), target :: st
   real, parameter :: kh = 1.0e3 ! The diffusivity [m2 s-1]
-  real :: src(4) ! The domain integral of the energy sources of the cases [W]
-  real :: gmks, phys, area, w ! Gravity [m s-2], the physical energy release [W], a cell area [m2], a sum [kg m-3]
-  integer :: ic, i, j, K1
+  real, allocatable :: src(:,:,:) ! The energy sources of the cells of the cases [W m-2]
+  real, allocatable :: phys(:,:)  ! The release of potential energy of the cells [W m-2]
+  real :: ratio, rmin, rmax ! The ratio of the alternate source to the release, and its extremes [nondim]
+  integer :: ic, i, j, is, ie, js, je
 
   do ic=1,4
     select case (ic)
       case (1) ; call setup(fx, st, "gm_src1", std_lines(kh, [character(len=60) :: 'USE_GM_WORK_BUG = False']), &
-                            [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
+                            [0.0, 0.0, 0.0, 0.0], 0.5, 1, .true., rampy=0.4)
       case (2) ; call setup(fx, st, "gm_src2", std_lines(kh, [character(len=60) :: 'USE_GM_WORK_BUG = True']), &
-                            [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
+                            [0.0, 0.0, 0.0, 0.0], 0.5, 1, .true., rampy=0.4)
       case (3) ; call setup(fx, st, "gm_src3", std_lines(kh, [character(len=60) :: 'MEKE_GM_SRC_ALT = True']), &
-                            [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
+                            [0.0, 0.0, 0.0, 0.0], 0.5, 1, .true., rampy=0.4)
       case (4) ; call setup(fx, st, "gm_src4", std_lines(kh, [character(len=60) :: 'MEKE_GM_SRC_ALT = True', &
-                            'MEKE_GM_SRC_ANSWER_DATE = 20230101']), [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
+                            'MEKE_GM_SRC_ANSWER_DATE = 20230101']), [0.0, 0.0, 0.0, 0.0], 0.5, 1, .true., rampy=0.4)
     end select
+    is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
+    if (ic == 1) allocate(src(is:ie,js:je,4), phys(is:ie,js:je))
     allocate(st%MEKE%GM_src(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
     call run_gm(fx, st)
-    src(ic) = 0.0
-    do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
-      src(ic) = src(ic) + (st%MEKE%GM_src(i,j) * fx%US%RZ3_T3_to_W_m2*fx%US%L_to_Z**2) * &
-                          (fx%G%areaT(i,j)*fx%US%L_to_m**2)
-    enddo ; enddo
+    src(:,:,ic) = st%MEKE%GM_src(is:ie,js:je) * fx%US%RZ3_T3_to_W_m2*fx%US%L_to_Z**2
     if (ic == 1) then
-      gmks = fx%GV%g_Earth_Z_T2 * fx%US%Z_to_m * fx%US%s_to_T**2
-      area = fx%G%areaT(fx%G%isc,fx%G%jsc) * fx%US%L_to_m**2
-      w = 0.0
-      do K1=2,fx%GV%ke
-        w = w + drho_at(fx, st, K1, .true.) * slope_sq_sum(fx, st, K1)
-      enddo
-      phys = -gmks * kh * area * w
+      do j=js,je ; do i=is,ie ; phys(i,j) = pe_release(fx, st, kh, i, j) ; enddo ; enddo
     endif
     call finish(fx, st)
   enddo
-  call check(error, phys < 0.0, .true., more="the expected release of potential energy is negative")
-  call check_real(error, src(1), phys, thr=1.0e-4*abs(phys), more="the GM source is the release of potential energy")
-  call check_real(error, src(3), 0.5*phys, thr=1.0e-4*abs(phys), more="the alternate GM source is as documented")
-  call check_real(error, src(4), src(3), thr=1.0e-10*abs(src(3)), more="the answer date only changes the arithmetic")
-  call check(error, abs(src(2) - src(1)) > 1.0e-6*abs(src(1)), .true., more="the work bug changes the source")
+  call check(error, maxval(phys) < 0.0, .true., more="the expected release of potential energy is negative")
+  call check(error, maxval(phys) > 0.5*minval(phys), .true., more="the release differs from cell to cell")
+  call check_real(error, maxval(abs(src(:,:,1) / phys(:,:) - 1.0)), 0.0, thr=1.0e-5, &
+                  more="the GM source of each cell is the release of potential energy")
+  rmin = 1.0e30 ; rmax = -1.0e30
+  do j=js,je ; do i=is,ie
+    ratio = src(i,j,3) / phys(i,j) ; rmin = min(rmin, ratio) ; rmax = max(rmax, ratio)
+  enddo ; enddo
+  call check_real(error, rmax - rmin, 0.0, thr=1.0e-5, &
+                  more="the alternate GM source is proportional to the release of potential energy")
+  call check(error, (rmin >= 0.5 - 1.0e-5) .and. (rmax <= 1.0 + 1.0e-5), .true., &
+             more="the alternate GM source is between 0.5 and 1 times the release (#329)")
+  call check_real(error, maxval(abs(src(:,:,4) - src(:,:,3))), 0.0, thr=1.0e-12*maxval(abs(src(:,:,3))), &
+                  more="the answer date only changes the arithmetic")
+  call check(error, maxval(abs(src(:,:,2) - src(:,:,1))) > 1.0e-6*maxval(abs(src(:,:,1))), .true., &
+             more="the work bug changes the source")
 end subroutine test_gm_src
+
+!> Check that the alternate form of the GM energy source, MEKE_GM_SRC_ALT, gives a source in a layered model (without
+!! an equation of state), where the slopes of the interfaces release potential energy and the default form gives the
+!! release exactly (see test_layered).  Known bug #331: the slopes and stratification that the
+!! alternate form uses are only set with an equation of state, so the source is 0 without a warning, and this test
+!! fails until the bug is fixed.  As the factor of the alternate form is in question (#329), the
+!! test only checks that the source is negative in every cell and that its total is between 0.4 and 1.1 times that
+!! of the default form.
+subroutine test_src_alt_layered(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(gm_state), target :: st
+  real :: src(2), smax(2) ! The total and the largest energy sources of the two forms [R Z L2 T-3 ~> W m-2]
+  integer :: ic, is, ie, js, je
+
+  do ic=1,2
+    call setup(fx, st, "gm_src_alt_layered"//int_str(ic), std_lines(1.0e3, [character(len=60) :: &
+               'DEBUG = False', flag('MEKE_GM_SRC_ALT', ic == 2)]), [2.0, 2.0, 2.0, 2.0], 0.0, 1, .false.)
+    is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
+    allocate(st%MEKE%GM_src(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
+    call run_gm(fx, st)
+    src(ic) = sum(st%MEKE%GM_src(is:ie,js:je)) ; smax(ic) = maxval(st%MEKE%GM_src(is:ie,js:je))
+    call finish(fx, st)
+  enddo
+  call check(error, smax(1) < 0.0, .true., more="the default form of the GM source is negative in every cell")
+  call check(error, smax(2) < 0.0, .true., &
+             more="the alternate form of the GM source is negative in every cell (bug #331)")
+  ! Both totals are negative, so the bounds of src(2) are in reverse order.
+  call check(error, (src(2) <= 0.4*src(1)) .and. (src(2) >= 1.1*src(1)), .true., &
+             more="the alternate form gives 0.4 to 1.1 times the default source (bug #331)")
+end subroutine test_src_alt_layered
 
 !> Check the SKEB dissipation from the GM work, whose thickness-weighted vertical sum is -skeb_gm_coef times the
 !! work of the GM
@@ -1534,31 +2134,113 @@ subroutine test_skeb(error)
   enddo
 end subroutine test_skeb
 
-!> Check that the Stanley parameterization, which adds corrections of the temperature variance with the second
-!! derivative of the density with temperature, has no effect with a linear equation of state
+!> Check the Stanley parameterization, which adds to the density gradients along the layers the gradient of
+!! 0.5 * d2rho/dT2 * varT, the rectified effect of the subgridscale temperature variance varT.  With a linear equation
+!! of state the second derivative is 0, so it has no effect.  With the nonlinear equation of state WRIGHT_FULL, flat
+!! layers of uniform temperature and salinity and a temperature variance that varies in x and y, the only density
+!! gradients along the layers are those of the parameterization, 0.5 * d2rho/dT2 * (varT(b) - varT(a)), with the
+!! second derivative at the temperature and salinity of the interface and its pressure, which includes the surface
+!! pressure.  The vertical density gradient is drho/dT times the temperature difference across the interface, with the
+!! derivative at the same point, divided by the layer height, and the slope of the density surfaces follows from these
+!! as in expected_sfn.  Without the parameterization this state has no transport.
 subroutine test_stanley(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(gm_state), target :: st
+  real, parameter :: kh = 1.0e3 ! The diffusivity [m2 s-1]
+  real, parameter :: t_lay(5) = [20.0, 15.0, 10.0, 6.0, 3.0] ! The temperatures of the layers [degC]
+  real, parameter :: p_surf_pa = 1.0e5 ! The surface pressure [Pa]
   real, allocatable :: uh1(:,:,:) ! The transports without the parameterization [H L2 T-1]
   real, allocatable, target :: varT(:,:,:) ! The temperature variance [C2 ~> degC2]
   real, allocatable, target :: p_surf(:,:)   ! The surface pressure [R L2 T-2 ~> Pa]
-  integer :: ic
+  real :: T_K, S_K, p_K ! The temperature [C ~> degC], salinity [S ~> ppt] and pressure [R L2 T-2 ~> Pa] of an
+                        ! interface
+  real :: drho_dT, drho_dS ! The derivatives of density [R C-1 ~> kg m-3 degC-1] and [R S-1 ~> kg m-3 ppt-1]
+  real :: d2_SS, d2_ST, d2_TT, d2_SP, d2_TP ! The second derivatives of density [various]
+  real :: drdz(5), d2rho(5) ! The vertical density gradient [kg m-4] and d2rho/dT2 [kg m-3 degC-2] at interfaces
+  real :: drdx, slope, want, err(2), scale(2) ! The horizontal density gradient [kg m-4], the slope [nondim], an
+                                              ! expected transport, the largest differences and transports [m3 s-1]
+  real :: psi(6), dvar, dxm, flen ! The streamfunction [m3 s-1], the difference of varT [degC2], the distance across
+                                  ! a face and its length [m]
+  integer :: ic, i, j, k, K1, n, i0, i1, j0, j1, nz
 
-  do ic=1,2
-    call setup(fx, st, "gm_stanley"//int_str(ic), std_lines(1.0e3, [character(len=60) :: &
-               flag('USE_STANLEY_GM', ic == 1), 'STOCH_EOS = True']), &
-               [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
-    allocate(varT(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.5)
-    allocate(p_surf(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=1.0e5*fx%US%Pa_to_RL2_T2)
+  do ic=1,4
+    if (ic <= 2) then
+      call setup(fx, st, "gm_stanley"//int_str(ic), std_lines(kh, ([character(len=60) :: &
+                 'STOCH_EOS = True', flag('USE_STANLEY_GM', ic == 1)])), &
+                 [0.0, 0.0, 0.0, 0.0], 0.5, 3, .true.)
+    else
+      call setup(fx, st, "gm_stanley"//int_str(ic), std_lines(kh, ([character(len=60) :: &
+                 'STOCH_EOS = True', flag('USE_STANLEY_GM', ic == 3)])), &
+                 [0.0, 0.0, 0.0, 0.0], 0.0, 1, .true., eqn_of_state="WRIGHT_FULL")
+      do k=1,fx%GV%ke
+        st%T(:,:,k) = t_lay(k) * fx%US%degC_to_C ; st%S(:,:,k) = 35.0 * fx%US%ppt_to_S
+      enddo
+    endif
+    nz = fx%GV%ke
+    allocate(varT(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz))
+    do k=1,nz ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+      varT(i,j,k) = (0.5 + 0.3*cos(2.0*pi*real(i - fx%G%isc)/6.0) + 0.2*cos(pi*(real(j - fx%G%jsc) + 0.5)/6.0)) * &
+                    fx%US%degC_to_C**2
+    enddo ; enddo ; enddo
+    allocate(p_surf(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=p_surf_pa*fx%US%Pa_to_RL2_T2)
     st%tv%varT => varT ; st%tv%p_surf => p_surf
     call run_gm(fx, st)
     if (ic == 1) then
       uh1 = st%CDp%uhGM
-    else
+    elseif (ic == 2) then
       call check(error, maxval(abs(uh1)) > 0.0, .true., more="there is a transport")
       call check_real(error, maxval(abs(st%CDp%uhGM - uh1)), 0.0, thr=1.0e-12*maxval(abs(uh1)), &
                       more="the temperature variance has no effect with a linear equation of state")
+    elseif (ic == 4) then
+      call check_real(error, maxval(abs(st%CDp%uhGM)) + maxval(abs(st%CDp%vhGM)), 0.0, thr=0.0, &
+                      more="without the parameterization the nonlinear state has no transport")
+    else
+      ! The derivatives of density at the interfaces, which are the same in every column
+      p_K = p_surf_pa*fx%US%Pa_to_RL2_T2
+      do K1=2,nz
+        p_K = p_K + (fx%GV%g_Earth*fx%GV%H_to_RZ) * (dz_m*fx%GV%m_to_H)
+        T_K = 0.5*(st%T(fx%G%isc,fx%G%jsc,K1) + st%T(fx%G%isc,fx%G%jsc,K1-1)) ; S_K = 35.0 * fx%US%ppt_to_S
+        call calculate_density_derivs(T_K, S_K, p_K, drho_dT, drho_dS, st%EOS)
+        call calculate_density_second_derivs(T_K, S_K, p_K, d2_SS, d2_ST, d2_TT, d2_SP, d2_TP, st%EOS)
+        drdz(K1) = (drho_dT * (st%T(fx%G%isc,fx%G%jsc,K1) - st%T(fx%G%isc,fx%G%jsc,K1-1))) * fx%US%R_to_kg_m3 / dz_m
+        d2rho(K1) = d2_TT * fx%US%R_to_kg_m3 * fx%US%degC_to_C**2
+      enddo
+      call check(error, minval(drdz(2:nz)) > 0.0, .true., more="the nonlinear state is stably stratified")
+      err(:) = 0.0 ; scale(:) = 0.0
+      do n=1,2
+        if (n == 1) then ; i0 = fx%G%isc-1 ; i1 = fx%G%iec ; j0 = fx%G%jsc ; j1 = fx%G%jec
+        else ; i0 = fx%G%isc ; i1 = fx%G%iec ; j0 = fx%G%jsc ; j1 = fx%G%jec-1 ; endif
+        do j=j0,j1 ; do i=i0,i1
+          psi(:) = 0.0
+          do K1=2,nz
+            if (n == 1) then
+              dvar = (varT(i+1,j,K1) - varT(i,j,K1)) * fx%US%C_to_degC**2
+              dxm = fx%G%dxCu(i,j)*fx%US%L_to_m ; flen = fx%G%dyCu(i,j)*fx%US%L_to_m
+            else
+              dvar = (varT(i,j+1,K1) - varT(i,j,K1)) * fx%US%C_to_degC**2
+              dxm = fx%G%dyCv(i,j)*fx%US%L_to_m ; flen = fx%G%dxCv(i,j)*fx%US%L_to_m
+            endif
+            drdx = 0.5 * d2rho(K1) * dvar / dxm
+            slope = drdx / sqrt(drdx**2 + drdz(K1)**2)
+            psi(K1) = -kh * flen * slope
+          enddo
+          do k=1,nz
+            want = psi(k) - psi(k+1)
+            if (n == 1) then
+              err(n) = max(err(n), abs(st%CDp%uhGM(i,j,k)*st%uh_conv - want))
+            else
+              err(n) = max(err(n), abs(st%CDp%vhGM(i,j,k)*st%uh_conv - want))
+            endif
+            scale(n) = max(scale(n), abs(want))
+          enddo
+        enddo ; enddo
+      enddo
+      call check(error, minval(scale) > 1.0e-3, .true., more="the expected transports are not negligible")
+      call check_real(error, err(1), 0.0, thr=1.0e-9*scale(1), &
+                      more="the zonal transports follow the density gradients of the temperature variance")
+      call check_real(error, err(2), 0.0, thr=1.0e-9*scale(2), &
+                      more="the meridional transports follow the density gradients of the temperature variance")
     endif
     nullify(st%tv%varT, st%tv%p_surf) ; deallocate(varT, p_surf)
     call finish(fx, st)
@@ -1575,11 +2257,11 @@ subroutine test_debug(error)
   integer :: ic
 
   do ic=1,4
-    call setup(fx, st, "gm_debug"//int_str(ic), std_lines(1.0e3, [character(len=60) :: &
-               flag('DEBUG', mod(ic,2) == 0), 'MEKE_GM_SRC_ALT = True', &
+    call setup(fx, st, "gm_debug"//int_str(ic), std_lines(1.0e3, ([character(len=60) :: &
+               'MEKE_GM_SRC_ALT = True', flag('DEBUG', mod(ic,2) == 0), &
                merge('RESOLN_SCALED_KHTH = True ', 'RESOLN_SCALED_KHTH = False', ic > 2), &
                'USE_VARIABLE_MIXING = True', 'USE_STORED_SLOPES = True', 'USE_SIMPLER_EADY_GROWTH_RATE = True', &
-               'KHTH_SLOPE_CFF = 0.1']), [2.0, 2.0, 2.0, 2.0], 0.5, 1, .true.)
+               'KHTH_SLOPE_CFF = 0.1'])), [2.0, 2.0, 2.0, 2.0], 0.5, 1, .true.)
     allocate(st%MEKE%GM_src(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
     call run_varmix(fx, st)
     call run_gm(fx, st)
@@ -1595,17 +2277,28 @@ subroutine test_debug(error)
   enddo
 end subroutine test_debug
 
-!> Check that the diagnostics are registered and posted and that posting them does not change the results
+!> Check that the diagnostics are registered and posted, that posting them does not change the results, and that
+!! the values that are written to the file unit_test_diags.nc when the diagnostics are closed are right: the
+!! transports are those of the continuity diagnostics, the work is the GM source of the MEKE, the streamfunctions
+!! (with and without the limiters, which have no effect in this state) are the sums of the transports below each
+!! interface, the slopes are -psi / (Kh * dy) and the diffusivities are KHTH.  The diag_table that the test fixture
+!! writes asks for instantaneous values, and the file is written in single precision.
 subroutine test_diagnostics(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(gm_state), target :: st
+  real, parameter :: kh = 1.0e3 ! The diffusivity [m2 s-1]
   real, allocatable :: uh1(:,:,:), vh1(:,:,:), h1(:,:,:) ! The transports [H L2 T-1 ~> m3 s-1 or kg s-1] and
                                                         ! thicknesses [H ~> m or kg m-2] with the diagnostics
-  integer :: ipass
+  real, allocatable :: src1(:,:) ! The GM source of the MEKE with the diagnostics [W m-2]
+  real, allocatable :: want_u(:,:,:), want_v(:,:,:) ! Expected values at u and v points [various]
+  real, allocatable :: want_t(:,:,:) ! Expected values at tracer points [various]
+  real :: conv ! A conversion factor of the transports [various]
+  integer :: ipass, ncid, i, j, k, is, ie, js, je, nz
 
-  call setup(fx, st, "gm_diags", std_lines(1.0e3, [character(len=60) :: 'USE_VARIABLE_MIXING = True', &
+  call setup(fx, st, "gm_diags", std_lines(kh, [character(len=60) :: 'USE_VARIABLE_MIXING = True', &
              'USE_MEKE = True', 'MEKE_GM_SRC_ALT = False']), [2.0, 2.0, 2.0, 2.0], 0.5, 1, .true.)
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec ; nz = fx%GV%ke
   call check(error, st%CS%id_uhGM > 0 .and. st%CS%id_vhGM > 0 .and. st%CS%id_GMwork > 0, .true., &
              more="the transports and the work are registered")
   call check(error, st%CS%id_KH_u > 0 .and. st%CS%id_KH_v > 0 .and. st%CS%id_KH_t > 0 .and. &
@@ -1628,17 +2321,146 @@ subroutine test_diagnostics(error)
       st%CS%id_sfn_unlim_x = -1 ; st%CS%id_sfn_unlim_y = -1
       st%h = st%h0 ; st%uhtr = 0.0 ; st%vhtr = 0.0
     endif
-    call enable_averaging(dt_s*fx%US%s_to_T, fx%Time, fx%diag)
+    ! The averaging interval ends at the end of the first output interval of the diag_table.
+    call enable_averaging(dt_s*fx%US%s_to_T, set_time(post_secs), fx%diag)
     call run_gm(fx, st)
     call disable_averaging(fx%diag)
     if (ipass == 1) then
       uh1 = st%CDp%uhGM ; vh1 = st%CDp%vhGM ; h1 = st%h
+      src1 = st%MEKE%GM_src(is:ie,js:je) * fx%US%RZ3_T3_to_W_m2*fx%US%L_to_Z**2
     endif
   enddo
   call check(error, maxval(abs(uh1)) > 0.0, .true., more="there is a transport")
   call check_real(error, maxval(abs(st%CDp%uhGM - uh1)) + maxval(abs(st%CDp%vhGM - vh1)) + maxval(abs(st%h - h1)), &
                   0.0, thr=0.0, more="the diagnostics do not change the results")
+
+  ! Close the diagnostics, which writes the file, and read it back.
+  call diag_mediator_end(set_time(post_secs), fx%diag, end_diag_manager=.true.)
+  call nc_check(nf90_open("unit_test_diags.nc", NF90_NOWRITE, ncid), "opening unit_test_diags.nc")
+
+  ! The transports, in kg s-1
+  conv = fx%GV%H_to_kg_m2 * fx%US%L_to_m**2 * fx%US%s_to_T
+  call check_diag_u(error, ncid, "uhGM", uh1(is-1:ie,js:je,:) * conv)
+  call check_diag_v(error, ncid, "vhGM", vh1(is:ie,js-1:je,:) * conv)
+  ! The work, which is the GM source of the MEKE, in W m-2
+  allocate(want_t(is:ie,js:je,1)) ; want_t(:,:,1) = src1(:,:)
+  call check(error, maxval(src1) < 0.0, .true., more="the GM source is negative")
+  call check_diag_t(error, ncid, "GMwork", want_t)
+  ! The streamfunctions in m3 s-1, the sums of the transports below each interface, and the slopes
+  conv = fx%GV%H_to_m * fx%US%L_to_m**2 * fx%US%s_to_T
+  allocate(want_u(is-1:ie,js:je,nz+1), source=0.0) ; allocate(want_v(is:ie,js-1:je,nz+1), source=0.0)
+  do k=nz,1,-1
+    want_u(:,:,k) = want_u(:,:,k+1) + uh1(is-1:ie,js:je,k) * conv
+    want_v(:,:,k) = want_v(:,:,k+1) + vh1(is:ie,js-1:je,k) * conv
+  enddo
+  call check_diag_u(error, ncid, "GM_sfn_x", want_u)
+  call check_diag_v(error, ncid, "GM_sfn_y", want_v)
+  call check_diag_u(error, ncid, "GM_sfn_unlim_x", want_u)
+  call check_diag_v(error, ncid, "GM_sfn_unlim_y", want_v)
+  do j=js,je ; do i=is-1,ie
+    want_u(i,j,:) = -want_u(i,j,:) / (kh * fx%G%dyCu(i,j)*fx%US%L_to_m)
+  enddo ; enddo
+  do j=js-1,je ; do i=is,ie
+    want_v(i,j,:) = -want_v(i,j,:) / (kh * fx%G%dxCv(i,j)*fx%US%L_to_m)
+  enddo ; enddo
+  call check_diag_u(error, ncid, "neutral_slope_x", want_u)
+  call check_diag_v(error, ncid, "neutral_slope_y", want_v)
+  ! The diffusivities, which are KHTH everywhere
+  want_u(:,:,:) = kh ; want_v(:,:,:) = kh
+  call check_diag_u(error, ncid, "KHTH_u", want_u)
+  call check_diag_v(error, ncid, "KHTH_v", want_v)
+  call check_diag_u(error, ncid, "KHTH_u1", want_u(:,:,1:1))
+  call check_diag_v(error, ncid, "KHTH_v1", want_v(:,:,1:1))
+  deallocate(want_t) ; allocate(want_t(is:ie,js:je,nz), source=kh)
+  call check_diag_t(error, ncid, "KHTH_t", want_t)
+  call check_diag_t(error, ncid, "KHTH_t1", want_t(:,:,1:1))
+  call nc_check(nf90_close(ncid), "closing unit_test_diags.nc")
   call finish(fx, st)
 end subroutine test_diagnostics
+
+!> Read a diagnostic from the file into an array with the shape that is expected, or report that it is missing or has
+!! a different number of values.  The file has one time record.
+subroutine read_diag(error, ncid, name, vals, found)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  integer,          intent(in)    :: ncid    !< The netCDF file
+  character(len=*), intent(in)    :: name    !< The name of the diagnostic
+  real,             intent(inout) :: vals(:,:,:) !< The values that are read [various]
+  logical,          intent(out)   :: found   !< True if the diagnostic was read
+  real, allocatable :: flat(:) ! The values in the order of the file [various]
+  integer :: vid, nd, d, n ! The variable id, the number of its dimensions, a dimension and the number of values
+  integer :: dimids(8), lens(8) ! The dimensions of the variable and their lengths
+
+  found = .false.
+  if (nf90_inq_varid(ncid, name, vid) /= NF90_NOERR) then
+    call check(error, .false., more="the diagnostic "//name//" is in the file") ; return
+  endif
+  call nc_check(nf90_inquire_variable(ncid, vid, ndims=nd, dimids=dimids), "inquiring about "//name)
+  n = 1
+  do d=1,nd
+    call nc_check(nf90_inquire_dimension(ncid, dimids(d), len=lens(d)), "inquiring about a dimension of "//name)
+    n = n * lens(d)
+  enddo
+  call check(error, n, size(vals), more="the number of values of "//name//" in the file")
+  if (n /= size(vals)) return
+  allocate(flat(n))
+  call nc_check(nf90_get_var(ncid, vid, flat, start=[(1, d=1,nd)], count=lens(1:nd)), "reading "//name)
+  vals = reshape(flat, shape(vals))
+  found = .true.
+end subroutine read_diag
+
+!> Check the values of a diagnostic at the u points of the computational domain (with the western edge, as the memory
+!! is symmetric) in the file, which are in single precision, against the expected values in MKS units
+subroutine check_diag_u(error, ncid, name, want)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  integer,          intent(in) :: ncid    !< The netCDF file
+  character(len=*), intent(in) :: name    !< The name of the diagnostic
+  real,             intent(in) :: want(:,:,:) !< The expected values at the faces I = isc-1 to iec [various]
+  real :: vals(size(want,1),size(want,2),size(want,3)) ! The values in the file [various]
+  logical :: found ! True if the diagnostic was read
+
+  call read_diag(error, ncid, name, vals, found)
+  if (.not.found) return
+  call check(error, maxval(abs(want)) > 0.0, .true., more="the expected values of "//name//" are not all zero")
+  call check_real(error, maxval(abs(vals - want)), 0.0, thr=1.0e-6*maxval(abs(want)), &
+                  more="the values of "//name//" in the file")
+end subroutine check_diag_u
+
+!> Check the values of a diagnostic at the v points of the computational domain (with the southern edge, as the memory
+!! is symmetric) in the file against the expected values, where the faces at the walls hold the missing value
+subroutine check_diag_v(error, ncid, name, want)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  integer,          intent(in) :: ncid    !< The netCDF file
+  character(len=*), intent(in) :: name    !< The name of the diagnostic
+  real,             intent(in) :: want(:,:,:) !< The expected values at the faces J = jsc-1 to jec [various]
+  real :: vals(size(want,1),size(want,2),size(want,3)) ! The values in the file [various]
+  integer :: nj ! The number of v faces in y
+  logical :: found ! True if the diagnostic was read
+
+  call read_diag(error, ncid, name, vals, found)
+  if (.not.found) return
+  nj = size(want,2)
+  call check(error, minval(vals(:,1,:)) > 1.0e19 .and. minval(vals(:,nj,:)) > 1.0e19, .true., &
+             more="the faces of "//name//" at the walls are masked")
+  call check(error, maxval(abs(want(:,2:nj-1,:))) > 0.0, .true., more="the expected values of "//name//" are not zero")
+  call check_real(error, maxval(abs(vals(:,2:nj-1,:) - want(:,2:nj-1,:))), 0.0, &
+                  thr=1.0e-6*maxval(abs(want(:,2:nj-1,:))), more="the values of "//name//" in the file")
+end subroutine check_diag_v
+
+!> Check the values of a diagnostic at the tracer points of the computational domain in the file against the expected
+!! values
+subroutine check_diag_t(error, ncid, name, want)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  integer,          intent(in) :: ncid    !< The netCDF file
+  character(len=*), intent(in) :: name    !< The name of the diagnostic
+  real,             intent(in) :: want(:,:,:) !< The expected values [various]
+  real :: vals(size(want,1),size(want,2),size(want,3)) ! The values in the file [various]
+  logical :: found ! True if the diagnostic was read
+
+  call read_diag(error, ncid, name, vals, found)
+  if (.not.found) return
+  call check(error, maxval(abs(want)) > 0.0, .true., more="the expected values of "//name//" are not all zero")
+  call check_real(error, maxval(abs(vals - want)), 0.0, thr=1.0e-6*maxval(abs(want)), &
+                  more="the values of "//name//" in the file")
+end subroutine check_diag_t
 
 end module MOM_thickness_diffuse_tests

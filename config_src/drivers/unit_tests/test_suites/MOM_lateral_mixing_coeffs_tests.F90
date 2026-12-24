@@ -16,10 +16,19 @@
 !! r = (gr/dx) / (drho/dz).  Expected values are calculated in MKS units from the formulas that are documented in
 !! the module, from limiting cases or from the wave speed solutions that are known analytically, and are compared
 !! with results converted to MKS units, so that a run with dimensional rescaling tests dimensional consistency.
+!! Some tests use layers of uneven thickness, a raised sea surface, interface-dependent reduced gravities or a
+!! nonlinear equation of state, so that the thickness weights and the indices of these fields are tested.
+!!
+!! The drivers are test_MOM_lateral_mixing_coeffs (collect_tests), its rescaled variant, test_MOM_lateral_mixing_coeffs
+!! _nonbous (the QG Leith viscosity with the non-Boussinesq equations), _diags (the diagnostics, read back from the
+!! file that they are written to), _rect (the Leith factors on a grid of rectangular cells) and _known_bugs, which
+!! checks the correct behavior where the code has the bugs #74 and #75, and so fails on purpose until they are fixed.
+!! The main tests do not pin the results of these bugs.
 module MOM_lateral_mixing_coeffs_tests
 
-use MOM_diag_mediator, only : enable_averaging, disable_averaging
-use MOM_EOS, only : EOS_type, EOS_init
+use MOM_diag_mediator, only : enable_averaging, disable_averaging, diag_mediator_end
+use MOM_diag_mediator_tests, only : read_var, post_secs
+use MOM_EOS, only : EOS_type, EOS_init, calculate_density_derivs
 use MOM_lateral_mixing_coeffs, only : VarMix_CS, VarMix_init, VarMix_end, calc_slope_functions
 use MOM_lateral_mixing_coeffs, only : calc_resoln_function, calc_depth_function, calc_QG_slopes
 use MOM_lateral_mixing_coeffs, only : calc_QG_Leith_viscosity, calc_sqg_struct
@@ -29,12 +38,14 @@ use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_
 use MOM_test_fixture, only : shared_grid_copy, save_shared_grid, restore_shared_grid
 use MOM_testdrive_utils, only : check, check_real, check_real_array
 use MOM_variables, only : thermo_var_ptrs
+use MOM_time_manager, only : time_type, set_time
 use MOM_wave_speed, only : wave_speed
+use netcdf, only : nf90_open, nf90_close, nf90_noerr, nf90_nowrite
 use testdrive, only : error_type, new_unittest, unittest_type, to_string
 
 implicit none ; private
 
-public :: collect_tests, collect_diag_tests, collect_nonbous_tests
+public :: collect_tests, collect_diag_tests, collect_nonbous_tests, collect_rect_tests, collect_known_bug_tests
 
 real, parameter :: dz_m = 200.0      !< The thickness of each layer [m]
 real, parameter :: rho_top = 1025.0  !< The density of the top layer, before any horizontal variations [kg m-3]
@@ -73,10 +84,12 @@ subroutine collect_tests(tests)
     new_unittest("SQG structure with interpolated stratification", test_sqg_interpolated), &
     new_unittest("flat isopycnals give no slopes or growth rate", test_flat_isopycnals), &
     new_unittest("slopes and the simpler Eady growth rate of tilted isopycnals", test_eady_simpler), &
+    new_unittest("the Stanley parameterization changes the slopes", test_stanley), &
     new_unittest("Eady growth rate depth scale and cropping weights", test_eady_weights), &
     new_unittest("old Visbeck coefficients of tilted isopycnals", test_visbeck_old), &
     new_unittest("Eady growth rate from the interface heights alone", test_just_e), &
     new_unittest("resolution function at open boundary faces", test_obc_resoln), &
+    new_unittest("resolution function at open boundary vertices", test_obc_resoln_q), &
     new_unittest("old Visbeck coefficients with open boundary faces", test_obc_visbeck), &
     new_unittest("depth scaling function", test_depth_function), &
     new_unittest("QG slopes", test_qg_slopes), &
@@ -91,6 +104,23 @@ subroutine collect_nonbous_tests(tests)
 
   tests = [ new_unittest("QG Leith viscosity", test_qg_leith) ]
 end subroutine collect_nonbous_tests
+
+!> Collect the tests that are run on a grid whose cells are not square
+subroutine collect_rect_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("Leith length factors on a grid of rectangles", test_leith_const_rect) ]
+end subroutine collect_rect_tests
+
+!> Collect the tests of the correct behavior where the code has known bugs, which fail on purpose until the bugs are
+!! fixed: #74, the squared weights of the meridional Eady growth rate, and #75, beta at the faces in the QG Leith
+!! viscosity.
+subroutine collect_known_bug_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("meridional Eady growth rate weights (#74)", test_eady_weights_bug74), &
+            new_unittest("beta limit of the QG Leith viscosity (#75)", test_qg_leith_bug75) ]
+end subroutine collect_known_bug_tests
 
 !> Collect the test of the diagnostics, which has to be run by a driver that requests the diagnostics
 subroutine collect_diag_tests(tests)
@@ -112,9 +142,9 @@ function flag(name, on) result(line)
   line = trim(name)//merge(" = True ", " = False", on)
 end function flag
 
-!> Allocate the state, set up its equation of state and fill it with flat layers that are dz_m thick and that
-!! have a density of rho_top plus the steps drho between layers plus gx * (i - isc) + gy * (j - jsc).
-subroutine set_state(fx, st, gx, gy, drho, use_EOS, dstep)
+!> Allocate the state, set up its equation of state and fill it with flat layers that are dz_m thick (or dzs) and
+!! that have a density of rho_top plus the steps drho between layers plus gx * (i - isc) + gy * (j - jsc).
+subroutine set_state(fx, st, gx, gy, drho, use_EOS, dstep, dstep_y, dzs)
   type(test_fixture_type), intent(inout) :: fx  !< The model setup, whose grid has its halo depths filled in
   type(vm_state), target,  intent(inout) :: st  !< The state, which is allocated here
   real,                    intent(in)    :: gx  !< The zonal density change per grid cell [kg m-3]
@@ -124,6 +154,10 @@ subroutine set_state(fx, st, gx, gy, drho, use_EOS, dstep)
                                                     !! equation of state, by default true
   real,          optional, intent(in)    :: dstep   !< The change per grid cell in the zonal direction of the density
                                                     !! of all layers below the second [kg m-3]
+  real,          optional, intent(in)    :: dstep_y !< The change per grid cell in the meridional direction of the
+                                                    !! density of all layers below the second [kg m-3]
+  real,          optional, intent(in)    :: dzs(5)  !< The thicknesses of the layers, which add up to depth_m, by
+                                                    !! default dz_m [m]
   ! Local variables
   real :: dr(4)  ! The density steps between layers [kg m-3]
   real :: rho_k  ! The density of a layer [kg m-3]
@@ -145,10 +179,16 @@ subroutine set_state(fx, st, gx, gy, drho, use_EOS, dstep)
   allocate(st%T(isd:ied,jsd:jed,nz), source=0.0)
   allocate(st%S(isd:ied,jsd:jed,nz), source=35.0*fx%US%ppt_to_S)
   allocate(st%h(isd:ied,jsd:jed,nz), source=dz_m*fx%GV%m_to_H)
+  if (present(dzs)) then ; do k=1,nz
+    st%h(:,:,k) = dzs(k) * fx%GV%m_to_H
+  enddo ; endif
   allocate(st%varT(isd:ied,jsd:jed,nz), source=0.0)
   do k=1,nz ; do j=jsd,jed ; do i=isd,ied
     rho_k = rho_top + sum(dr(1:k-1)) + gx*real(i-fx%G%isc) + gy*real(j-fx%G%jsc)
-    if (present(dstep) .and. (k > 2)) rho_k = rho_k + dstep*real(i-fx%G%isc)
+    if (k > 2) then
+      if (present(dstep)) rho_k = rho_k + dstep*real(i-fx%G%isc)
+      if (present(dstep_y)) rho_k = rho_k + dstep_y*real(j-fx%G%jsc)
+    endif
     ! The linear equation of state is rho = 1000 - 0.2 T + 0.8 S, with S = 35 ppt, so T = (1028 - rho) / 0.2.
     st%T(i,j,k) = ((1028.0 - rho_k) / 0.2) * fx%US%degC_to_C
   enddo ; enddo ; enddo
@@ -175,38 +215,36 @@ real function g_over_rho0(fx)
 end function g_over_rho0
 
 !> The slope of the isopycnals at an interface in MKS units, from a density change of gr per grid cell of width
-!! dxm along the layers and a vertical density step of drho across a distance dz_m, which is r / sqrt(1 + r**2)
-!! with r = (gr/dxm) / (drho/dz_m).
-real function sigma_slope(gr, dxm, drho)
-  real, intent(in) :: gr   !< The density change per grid cell [kg m-3]
-  real, intent(in) :: dxm  !< The grid spacing [m]
-  real, intent(in) :: drho !< The vertical density step across the interface [kg m-3]
+!! dxm along the layers and a vertical density step of drho across a distance dzk (by default dz_m), which is
+!! r / sqrt(1 + r**2) with r = (gr/dxm) / (drho/dzk).  For flat layers of uneven thickness the distance is the mean
+!! of the thicknesses of the layers above and below the interface.
+real function sigma_slope(gr, dxm, drho, dzk)
+  real,           intent(in) :: gr   !< The density change per grid cell [kg m-3]
+  real,           intent(in) :: dxm  !< The grid spacing [m]
+  real,           intent(in) :: drho !< The vertical density step across the interface [kg m-3]
+  real, optional, intent(in) :: dzk  !< The distance across which the density changes by drho [m]
   real :: r ! The ratio of the horizontal to the vertical density gradients [nondim]
+  real :: dzi ! The distance across which the density changes by drho [m]
 
-  r = (gr / dxm) / (drho / dz_m)
+  dzi = dz_m ; if (present(dzk)) dzi = dzk
+  r = (gr / dxm) / (drho / dzi)
   sigma_slope = r / sqrt(1.0 + r**2)
 end function sigma_slope
 
 !> The vertical average of S*N, in MKS units [s-1], of the interfaces K=2 to 5 for density changes of gr per grid
 !! cell of width dxm.  Each interface is weighted by w(K-1) in both the integral of S*N*dz and in the thickness
 !! that the integral is divided by, where S*N*dz = S * sqrt(g/rho0 * drho * dz).
-real function sn_column(fx, gr, dxm, w, square_weights)
+real function sn_column(fx, gr, dxm, w)
   type(test_fixture_type), intent(in) :: fx  !< The model setup
   real,                    intent(in) :: gr  !< The density change per grid cell [kg m-3]
   real,                    intent(in) :: dxm !< The grid spacing [m]
   real,                    intent(in) :: w(4) !< The weights of the interfaces K=2 to 5 [nondim]
-  logical,       optional, intent(in) :: square_weights !< If true, the weights in the integral of S*N*dz are
-                                                       !! squared but those in the thickness are not, which is
-                                                       !! what the meridional component has
   real :: tot ! The integral of S*N*dz [m s-1]
-  real :: wn ! The weight of an interface in the integral of S*N*dz [nondim]
   integer :: n
 
   tot = 0.0
   do n=1,4
-    wn = w(n)
-    if (present(square_weights)) then ; if (square_weights) wn = w(n)**2 ; endif
-    tot = tot + wn * sigma_slope(gr, dxm, drho_k(n)) * sqrt(g_over_rho0(fx) * drho_k(n) * dz_m)
+    tot = tot + w(n) * sigma_slope(gr, dxm, drho_k(n)) * sqrt(g_over_rho0(fx) * drho_k(n) * dz_m)
   enddo
   sn_column = tot / (sum(w) * dz_m)
 end function sn_column
@@ -303,10 +341,10 @@ subroutine test_init_visbeck(error)
   type(vm_state), target :: st
   integer :: i, j
 
-  call test_fixture_init(fx, "varmix_visbeck", [ character(len=60) :: eos_lines, &
+  call test_fixture_init(fx, "varmix_visbeck", ([ character(len=60) :: eos_lines, &
       'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', 'USE_SIMPLER_EADY_GROWTH_RATE = True', &
       'VISBECK_L_SCALE = 2.0e4', 'VISBECK_MAX_SLOPE = 0.01', 'EADY_GROWTH_RATE_D_SCALE = 300.0', &
-      'EADY_GROWTH_RATE_CROPPING_DISTANCE = 50.0', 'KD_SMOOTH = 2.0e-6' ])
+      'EADY_GROWTH_RATE_CROPPING_DISTANCE = 50.0', 'KD_SMOOTH = 2.0e-6' ]))
   call set_state(fx, st, 0.5, 0.0)
   call init_varmix(fx, st)
   call check(error, st%CS%use_variable_mixing, .true., more="Visbeck mixing enables variable mixing")
@@ -329,8 +367,8 @@ subroutine test_init_visbeck(error)
   call test_fixture_end(fx)
 
   ! A negative length scale is a factor that multiplies the grid cell area
-  call test_fixture_init(fx, "varmix_visbeck_area", [ character(len=60) :: eos_lines, &
-      'KHTR_SLOPE_CFF = 0.1', 'VISBECK_L_SCALE = -0.5' ])
+  call test_fixture_init(fx, "varmix_visbeck_area", ([ character(len=60) :: eos_lines, &
+      'KHTR_SLOPE_CFF = 0.1', 'VISBECK_L_SCALE = -0.5' ]))
   call set_state(fx, st, 0.5, 0.0)
   call init_varmix(fx, st)
   call check(error, st%CS%use_stored_slopes .or. st%CS%use_simpler_Eady_growth_rate, .false., &
@@ -356,10 +394,10 @@ subroutine test_init_resoln(error)
                                 ! the expected beta term [m s-1]
   integer :: i, j
 
-  call test_fixture_init(fx, "varmix_resoln", [ character(len=60) :: eos_lines, &
+  call test_fixture_init(fx, "varmix_resoln", ([ character(len=60) :: eos_lines, &
       'RESOLN_SCALED_KH = True', 'RESOLN_SCALED_KHTH = True', 'KH_RES_SCALE_COEF = 2.0', 'KH_RES_FN_POWER = 4', &
       'GILL_EQUATORIAL_LD = False', 'VISC_RES_SCALE_COEF = 3.0', 'VISC_RES_FN_POWER = 6', &
-      'VERY_SMALL_FREQUENCY = 1.0e-9' ])
+      'VERY_SMALL_FREQUENCY = 1.0e-9' ]))
   call set_state(fx, st, 0.5, 0.0)
   call init_varmix(fx, st)
   call check(error, st%CS%Resoln_scaling_used .and. st%CS%calculate_res_fns .and. st%CS%calculate_Rd_dx .and. &
@@ -413,8 +451,8 @@ subroutine test_init_resoln(error)
 
   ! With the Gill equatorial deformation radius the beta term is doubled, and with interpolation the
   ! viscosity parameters must match those for the thickness diffusivity.
-  call test_fixture_init(fx, "varmix_resoln_gill", [ character(len=60) :: eos_lines, &
-      'RESOLN_SCALED_KHTR = True', 'GILL_EQUATORIAL_LD = True', 'INTERPOLATE_RES_FN = True' ])
+  call test_fixture_init(fx, "varmix_resoln_gill", ([ character(len=60) :: eos_lines, &
+      'RESOLN_SCALED_KHTR = True', 'GILL_EQUATORIAL_LD = True', 'INTERPOLATE_RES_FN = True' ]))
   call set_state(fx, st, 0.5, 0.0)
   call init_varmix(fx, st)
   call check(error, st%CS%interpolate_Res_fn, .true., more="INTERPOLATE_RES_FN is read")
@@ -451,9 +489,9 @@ subroutine resoln_case(error, name, coef, power, interp)
   integer :: i, j, ii
 
   lab = trim(name)//" coef="//to_string(coef)//" p="//to_string(power)//" interp="//merge("T", "F", interp)
-  call test_fixture_init(fx, name, [ character(len=60) :: eos_lines, 'RESOLN_SCALED_KH = True', &
+  call test_fixture_init(fx, name, ([ character(len=60) :: eos_lines, 'RESOLN_SCALED_KH = True', &
       'KH_RES_SCALE_COEF = '//to_string(coef), 'KH_RES_FN_POWER = '//to_string(power), &
-      flag('INTERPOLATE_RES_FN', interp), 'INTERNAL_WAVE_SPEED_TOL = 1.0e-9' ])
+      flag('INTERPOLATE_RES_FN', interp), 'INTERNAL_WAVE_SPEED_TOL = 1.0e-9' ]))
   call set_state(fx, st, 0.0, 0.0, drho=[0.0, 1.0, 0.0, 0.0])
   call init_varmix(fx, st)
   call calc_resoln_function(st%h, st%tv, fx%G, fx%GV, fx%US, st%CS, st%MEKE, OBC, 0.0)
@@ -541,10 +579,10 @@ subroutine test_ebt_struct(error)
 
   do iuse=1,2
     lab = merge("RESOLN_USE_EBT true ", "RESOLN_USE_EBT false", iuse == 2)
-    call test_fixture_init(fx, "varmix_ebt"//to_string(iuse), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_ebt"//to_string(iuse), ([ character(len=60) :: eos_lines, &
         'KHTH_USE_EBT_STRUCT = True', 'KHTR_USE_EBT_STRUCT = True', 'KD_GL90_USE_EBT_STRUCT = True', &
         'BACKSCAT_EBT_POWER = 2.0', 'RESOLN_SCALED_KH = True', 'INTERNAL_WAVE_SPEED_TOL = 1.0e-9', &
-        flag('RESOLN_USE_EBT', iuse == 2) ])
+        flag('RESOLN_USE_EBT', iuse == 2) ]))
     call set_state(fx, st, 0.0, 0.0, drho=[1.0, 1.0, 1.0, 1.0])
     call init_varmix(fx, st)
     call check(error, allocated(st%CS%ebt_struct) .and. allocated(st%CS%khth_struct) .and. &
@@ -620,8 +658,51 @@ real function sqg_expect(fx, i, j, K, expo, Le_m, gp)
   enddo
 end function sqg_expect
 
+!> The expected SQG structure at the tracer point (isc,jsc) for a column with layers of thickness hk, temperature T,
+!! salinity S and specific volume 1/rho, under a surface pressure ps.  The derivatives of density are those of the
+!! equation of state at the mean temperature and salinity of the layers around an interface and the pressure there,
+!! which is ps plus g Rho0 times the thickness of the layers above, and N**2 dz**2 = g SpV drho dz, where SpV is the
+!! mean specific volume of the two layers and dz the distance between their centers.
+subroutine sqg_expect_eos(fx, st, hk, T, S, rho, ps, expo, Le_m, sqg)
+  type(test_fixture_type), intent(in)  :: fx     !< The model setup
+  type(vm_state),          intent(in)  :: st     !< The state, whose equation of state is used
+  real,                    intent(in)  :: hk(5)  !< The layer thicknesses [m]
+  real,                    intent(in)  :: T(5)   !< The layer temperatures [degC]
+  real,                    intent(in)  :: S(5)   !< The layer salinities [ppt]
+  real,                    intent(in)  :: rho(5) !< The inverse of the specific volumes of the layers [kg m-3]
+  real,                    intent(in)  :: ps     !< The surface pressure [Pa]
+  real,                    intent(in)  :: expo   !< The exponent [nondim]
+  real,                    intent(in)  :: Le_m   !< The eddy length scale [m]
+  real,                    intent(out) :: sqg(5) !< The structure in each layer [nondim]
+  ! Local variables
+  real :: g_m      ! The gravitational acceleration [m s-2]
+  real :: p_pa     ! The pressure at an interface [Pa]
+  real :: dRdT, dRdS ! The derivatives of density with temperature and salinity [R C-1 ~> kg m-3 degC-1] and
+                     ! [R S-1 ~> kg m-3 ppt-1]
+  real :: drdk     ! The density difference across an interface [kg m-3]
+  real :: gspv     ! The gravitational acceleration times the specific volume [m4 s-2 kg-1]
+  integer :: k
+
+  g_m = fx%GV%g_Earth_Z_T2 * fx%US%Z_to_m * fx%US%s_to_T**2
+  p_pa = ps
+  sqg(1) = 1.0
+  do k=2,5
+    p_pa = p_pa + g_m * (fx%GV%Rho0 * fx%US%R_to_kg_m3) * hk(k-1)
+    call calculate_density_derivs(0.5*(T(k-1) + T(k)) * fx%US%degC_to_C, 0.5*(S(k-1) + S(k)) * fx%US%ppt_to_S, &
+                                  p_pa * fx%US%Pa_to_RL2_T2, dRdT, dRdS, st%tv%eqn_of_state)
+    drdk = max((dRdT * fx%US%R_to_kg_m3 * fx%US%degC_to_C) * (T(k) - T(k-1)) + &
+               (dRdS * fx%US%R_to_kg_m3 * fx%US%ppt_to_S) * (S(k) - S(k-1)), 0.0)
+    gspv = g_m * 0.5 * (1.0 / rho(k) + 1.0 / rho(k-1))
+    sqg(k) = sqg(k-1) * exp(-expo * sqrt(gspv * drdk * 0.5 * (hk(k-1) + hk(k))) / &
+                            (f_at_h(fx, fx%G%isc, fx%G%jsc) * Le_m))
+  enddo
+end subroutine sqg_expect_eos
+
 !> Check the SQG structure with the eddy length scale from the grid or from MEKE, with the reduced gravity of the
-!! layers, with an exponent of zero, and its use by the different diffusivities
+!! layers, with an exponent of zero, and its use by the different diffusivities.  The last case uses a nonlinear
+!! equation of state, a surface pressure, layers of uneven thickness and a specific volume that changes with depth,
+!! so that the pressure at each interface, the mean specific volume of the layers around it and the distance between
+!! their centers all change the result.
 subroutine test_sqg_struct(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -630,6 +711,14 @@ subroutine test_sqg_struct(error)
   type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
   real :: gp_set(4) ! The reduced gravity at the interfaces for a state without an equation of state [m s-2]
   real :: Le_m, expo ! The eddy length scale [m] and the exponent [nondim]
+  real, parameter :: hk6(5) = [100.0, 300.0, 200.0, 250.0, 150.0] ! The layer thicknesses of case 6 [m]
+  real, parameter :: T6(5) = [20.0, 15.0, 10.0, 6.0, 3.0]  ! The layer temperatures of case 6 [degC]
+  real, parameter :: S6(5) = [34.5, 34.8, 35.0, 35.1, 35.2] ! The layer salinities of case 6 [ppt]
+  real, parameter :: rho6(5) = [1022.0, 1024.0, 1026.0, 1027.0, 1028.0] ! The inverse of the specific volumes of
+                                                                       ! the layers in case 6 [kg m-3]
+  real, parameter :: ps6 = 1.0e5 ! The surface pressure of case 6 [Pa]
+  real :: sqg6(5) ! The expected structure in case 6 [nondim]
+  character(len=60) :: elines(4) ! The lines that set the equation of state
   logical :: all_users ! If true, the thickness and tracer diffusivities and GL90 use the structure
   integer :: i, j, k, icase
   character(len=40) :: lab
@@ -642,14 +731,16 @@ subroutine test_sqg_struct(error)
       case (3) ; lab = "zero exponent"
       case (4) ; lab = "reduced gravity"
       case (5) ; lab = "backscatter only, expo 0.5"
-      case (6) ; lab = "surface pressure and specific volume"
+      case (6) ; lab = "nonlinear EOS, pressure and specific volume"
     end select
+    elines = eos_lines
+    if (icase == 6) elines = [ character(len=60) :: 'EQN_OF_STATE = "WRIGHT"', '! no linear', '! parameters', '!' ]
     expo = 1.5 ; if (icase == 3) expo = 0.0 ; if (icase == 5) expo = 0.5
     all_users = (icase /= 5)
-    call test_fixture_init(fx, "varmix_sqg"//to_string(icase), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_sqg"//to_string(icase), ([ character(len=60) :: elines, &
         flag('KHTH_USE_SQG_STRUCT', all_users), flag('KHTR_USE_SQG_STRUCT', all_users), &
         flag('KD_GL90_USE_SQG_STRUCT', all_users), flag('BS_USE_SQG_STRUCT', icase == 1 .or. icase == 5), &
-        'SQG_EXPO = '//to_string(expo) ])
+        'SQG_EXPO = '//to_string(expo) ]))
     call set_state(fx, st, 0.0, 0.0, use_EOS=(icase /= 4))
     Le_m = sqrt(fx%G%areaT(fx%G%isc,fx%G%jsc)) * fx%US%L_to_m
     if (icase == 2) then
@@ -663,9 +754,16 @@ subroutine test_sqg_struct(error)
       enddo
     endif
     if (icase == 6) then
-      ! The specific volume of a Boussinesq model is 1 / Rho0, so these do not change the result
-      allocate(st%tv%SpV_avg(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke), source=1.0/fx%GV%Rho0)
-      allocate(st%tv%p_surf(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=1.0e5*fx%US%Pa_to_RL2_T2)
+      ! Uneven layers with their own temperatures and salinities, a surface pressure and specific volumes that are
+      ! not 1 / Rho0 and change with depth.
+      allocate(st%tv%SpV_avg(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke))
+      allocate(st%tv%p_surf(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=ps6*fx%US%Pa_to_RL2_T2)
+      do k=1,fx%GV%ke
+        st%h(:,:,k) = hk6(k) * fx%GV%m_to_H
+        st%T(:,:,k) = T6(k) * fx%US%degC_to_C ; st%S(:,:,k) = S6(k) * fx%US%ppt_to_S
+        st%tv%SpV_avg(:,:,k) = 1.0 / (rho6(k) * fx%US%kg_m3_to_R)
+      enddo
+      call sqg_expect_eos(fx, st, hk6, T6, S6, rho6, ps6, expo, Le_m, sqg6)
     endif
     call init_varmix(fx, st)
     call calc_resoln_function(st%h, st%tv, fx%G, fx%GV, fx%US, st%CS, st%MEKE, OBC, 0.0)
@@ -675,6 +773,11 @@ subroutine test_sqg_struct(error)
       elseif (icase == 4) then
         call check_real(error, st%CS%sqg_struct(i,j,k), sqg_expect(fx, i, j, k, expo, Le_m, gp_set), thr=1.0e-10, &
                         more=trim(lab)//": structure from g'")
+      elseif (icase == 6) then
+        ! The structure at an interface depends on the latitude through f, which sqg_expect_eos takes at (isc,jsc)
+        call check_real(error, st%CS%sqg_struct(i,j,k), &
+                        sqg6(k)**(f_at_h(fx, fx%G%isc, fx%G%jsc) / f_at_h(fx, i, j)), thr=1.0e-10, &
+                        more=trim(lab)//": structure at k="//to_string(k))
       else
         call check_real(error, st%CS%sqg_struct(i,j,k), sqg_expect(fx, i, j, k, expo, Le_m), thr=1.0e-10, &
                         more=trim(lab)//": structure")
@@ -715,8 +818,8 @@ subroutine test_sqg_interpolated(error)
   real :: Le_m ! The eddy length scale [m]
   integer :: i, j, k
 
-  call test_fixture_init(fx, "varmix_sqg_interp", [ character(len=60) :: eos_lines, &
-      'KHTH_USE_SQG_STRUCT = True', 'INTERPOLATED_SQG_STRUCTURE = True', 'SQG_EXPO = 1.0', 'KD_SMOOTH = 0.0' ])
+  call test_fixture_init(fx, "varmix_sqg_interp", ([ character(len=60) :: eos_lines, &
+      'KHTH_USE_SQG_STRUCT = True', 'INTERPOLATED_SQG_STRUCTURE = True', 'SQG_EXPO = 1.0', 'KD_SMOOTH = 0.0' ]))
   call set_state(fx, st, 0.0, 0.0)
   call init_varmix(fx, st)
   call check(error, allocated(st%CS%slope_x) .and. allocated(st%CS%slope_y), .true., &
@@ -752,10 +855,10 @@ subroutine test_flat_isopycnals(error)
       case (2) ; lab = "old Visbeck coefficients"
       case (3) ; lab = "growth rate from interfaces"
     end select
-    call test_fixture_init(fx, "varmix_flat"//to_string(icase), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_flat"//to_string(icase), ([ character(len=60) :: eos_lines, &
         'KHTH_SLOPE_CFF = 0.1', 'VISBECK_L_SCALE = 1.0e4', &
         flag('USE_STORED_SLOPES', icase <= 2), &
-        flag('USE_SIMPLER_EADY_GROWTH_RATE', icase == 1) ])
+        flag('USE_SIMPLER_EADY_GROWTH_RATE', icase == 1) ]))
     call set_state(fx, st, 0.0, 0.0)
     call init_varmix(fx, st)
     call calc_slope_functions(st%h, st%tv, 0.0, fx%G, fx%GV, fx%US, st%CS, OBC)
@@ -775,8 +878,9 @@ subroutine test_flat_isopycnals(error)
 end subroutine test_flat_isopycnals
 
 !> Check the slopes of isopycnals with density gradients along the layers, and the Eady growth rate from the simpler
-!! calculation, with zonal and meridional gradients, a land point, the Stanley parameterization with no variance and
-!! the diagnostic of the squared slope
+!! calculation, with zonal and meridional gradients, a land point, and the Stanley parameterization with zero
+!! temperature variance, which must leave the slopes unchanged.  test_stanley checks that a temperature variance
+!! does change them.
 subroutine test_eady_simpler(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -791,13 +895,13 @@ subroutine test_eady_simpler(error)
     select case (icase)
       case (1) ; lab = "zonal and meridional gradients"
       case (2) ; lab = "with a land point"
-      case (3) ; lab = "Stanley with no variance"
+      case (3) ; lab = "Stanley with zero variance"
     end select
-    call test_fixture_init(fx, "varmix_eady"//to_string(icase), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_eady"//to_string(icase), ([ character(len=60) :: eos_lines, &
         'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', 'USE_SIMPLER_EADY_GROWTH_RATE = True', &
         'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4', &
         flag('USE_STANLEY_ISO', icase == 3), &
-        flag('STOCH_EOS', icase == 3) ])
+        flag('STOCH_EOS', icase == 3) ]))
     call set_state(fx, st, gx, gy)
     if (icase == 3) st%tv%varT => st%varT
     call init_varmix(fx, st)
@@ -836,10 +940,78 @@ subroutine test_eady_simpler(error)
   enddo
 end subroutine test_eady_simpler
 
+!> Check that the Stanley parameterization changes the isopycnal slopes in proportion to the zonal gradient of the
+!! subgrid temperature variance.  With a nonlinear equation of state the mean density of a cell with a temperature
+!! variance differs from the density at its mean temperature by 0.5 d2rho/dT2 varT, so a temperature variance that
+!! increases to the east makes the density decrease to the east along layers with no gradients of temperature or
+!! salinity, since d2rho/dT2 < 0 in seawater, and the slopes become negative.  The slopes without the parameterization
+!! are zero, and twice the gradient of the variance doubles them, as the slopes are small.
+subroutine test_stanley(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(vm_state), target :: st
+  type(ocean_OBC_type), pointer :: OBC => NULL()
+  real, parameter :: T_k(5) = [20.0, 15.0, 10.0, 6.0, 3.0] ! The layer temperatures [degC]
+  real, parameter :: dvar = 0.5 ! The change of the temperature variance per grid cell [degC2]
+  real :: sl(3,2:5) ! The zonal slopes at the interfaces 2 to 5 at (isc,jsc) in the three passes [nondim]
+  integer :: ipass, i, k
+
+  do ipass=1,3
+    call test_fixture_init(fx, "varmix_stanley"//to_string(ipass), ([ character(len=60) :: &
+        'EQN_OF_STATE = "WRIGHT"', 'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', &
+        'USE_SIMPLER_EADY_GROWTH_RATE = True', 'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4', &
+        flag('USE_STANLEY_ISO', ipass > 1), flag('STOCH_EOS', ipass > 1) ]))
+    call set_state(fx, st, 0.0, 0.0)
+    do k=1,fx%GV%ke
+      st%T(:,:,k) = T_k(k) * fx%US%degC_to_C
+      do i=fx%G%isd,fx%G%ied
+        st%varT(i,:,k) = real(max(ipass-1, 1)) * dvar * real(i - fx%G%isd) * fx%US%degC_to_C**2
+      enddo
+    enddo
+    st%tv%varT => st%varT
+    call init_varmix(fx, st)
+    call calc_slope_functions(st%h, st%tv, 0.0, fx%G, fx%GV, fx%US, st%CS, OBC)
+    do k=2,fx%GV%ke
+      sl(ipass,k) = st%CS%slope_x(fx%G%isc,fx%G%jsc,k) * fx%US%Z_to_L
+    enddo
+    call VarMix_end(st%CS)
+    call test_fixture_end(fx)
+  enddo
+  do k=2,5
+    call check_real(error, sl(1,k), 0.0, thr=0.0, &
+                    more="no slope without the Stanley parameterization, K="//to_string(k))
+    call check(error, sl(2,k) < -1.0e-9, .true., more="the Stanley parameterization gives a negative slope, K="// &
+               to_string(k)//", slope "//to_string(sl(2,k)))
+    call check_real(error, sl(3,k), 2.0*sl(2,k), thr=1.0e-8*abs(sl(2,k)), &
+                    more="twice the gradient of the variance doubles the slope, K="//to_string(k))
+  enddo
+end subroutine test_stanley
+
 !> Check the weights that the Eady growth rate puts on each interface: the depth scale and the distance over which
-!! interfaces near the surface and the bottom are faded out
+!! interfaces near the surface and the bottom are faded out.  The meridional pass is only checked where all of the
+!! weights are 0 or 1, as calc_Eady_growth_rate_2D squares the weights of the meridional component (#74), which
+!! test_eady_weights_bug74 checks.
 subroutine test_eady_weights(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call eady_weights_cases(error, .false.)
+end subroutine test_eady_weights
+
+!> Check that the weights of the interfaces in the meridional component of the Eady growth rate are those of the
+!! zonal component.  This fails on purpose while calc_Eady_growth_rate_2D squares the weights of the meridional
+!! component (#74).
+subroutine test_eady_weights_bug74(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call eady_weights_cases(error, .true.)
+end subroutine test_eady_weights_bug74
+
+!> Run the cases of the weights of the Eady growth rate, either all of the bug-free checks or only the meridional
+!! checks with fractional weights, which see bug #74
+subroutine eady_weights_cases(error, bug_checks)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  logical,                       intent(in)  :: bug_checks !< If true, check only the meridional pass with weights
+                                                           !! that are not all 0 or 1, which bug #74 changes
   type(test_fixture_type), target :: fx
   type(vm_state), target :: st
   type(ocean_OBC_type), pointer :: OBC => NULL()
@@ -871,9 +1043,12 @@ subroutine test_eady_weights(error)
         w = [1.0, 1.0, 1.0, 1.0]
     end select
     do ipass=1,2
-      call test_fixture_init(fx, "varmix_eady_w"//to_string(icase)//to_string(ipass), [ character(len=60) :: &
+      ! The meridional pass is only checked where the weights are 0 or 1, unless the bug is checked.
+      if ((ipass == 1) .and. bug_checks) cycle
+      if ((ipass == 2) .and. (bug_checks .neqv. any((w > 0.0) .and. (w < 1.0)))) cycle
+      call test_fixture_init(fx, "varmix_eady_w"//to_string(icase)//to_string(ipass), ([ character(len=60) :: &
           eos_lines, 'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', 'USE_SIMPLER_EADY_GROWTH_RATE = True', &
-          'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4', dline, cline ])
+          'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4', dline, cline ]))
       if (ipass == 1) then
         call set_state(fx, st, gx, 0.0)
       else
@@ -886,21 +1061,20 @@ subroutine test_eady_weights(error)
         SNx = sn_column(fx, gx, dxm, w)
         call check_SN(error, fx, st%CS, SNx, 0.0, trim(lab))
       else
-        ! A production bug in calc_Eady_growth_rate_2D (src/parameterizations/lateral/MOM_lateral_mixing_coeffs.F90,
-        ! lines 1142 and 1154): the meridional integral of S*N has the square of the weight of the layer, where the
-        ! zonal one has the weight, so with a weight that is not 0 or 1 the meridional average is not the weighted
-        ! mean.  This pins the current behavior, so that this pass gives the same result as pass 1 for the weights
-        ! of 0 and 1 and a smaller one for the others.
-        SNy = sn_column(fx, gx, dxm, w, square_weights=.true.)
-        call check_SN(error, fx, st%CS, 0.0, SNy, trim(lab)//", meridional")
+        ! The meridional component has the same weights as the zonal one.  calc_Eady_growth_rate_2D
+        ! (src/parameterizations/lateral/MOM_lateral_mixing_coeffs.F90, lines 1142 and 1154) squares the weight of
+        ! each layer in the meridional integral of S*N (#74), so with a weight that is not 0 or 1 this fails.
+        SNy = sn_column(fx, gx, dxm, w)
+        call check_SN(error, fx, st%CS, 0.0, SNy, trim(lab)//", meridional (#74 if the weights are fractional)")
       endif
       call VarMix_end(st%CS)
       call test_fixture_end(fx)
     enddo
   enddo
-end subroutine test_eady_weights
+end subroutine eady_weights_cases
 
-!> Check the old Visbeck coefficients, with and without a limit on the slope
+!> Check the old Visbeck coefficients, with and without a limit on the slope, and with layers of uneven thickness, in
+!! which the interfaces are weighted by the geometric mean of the thicknesses of the layers above and below them
 subroutine test_visbeck_old(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -909,48 +1083,59 @@ subroutine test_visbeck_old(error)
   real, parameter :: gx = 0.5, gy = 0.3, smax = 1.0e-3 ! Density changes per cell [kg m-3] and the slope limit [nondim]
   real :: dxm, sx, sy, S2, N2, SNu, SNv ! Spacing [m], slopes [nondim], S**2 [nondim], N**2 [s-2] and S*N [s-1]
   real :: mv, mu ! The numbers of the four surrounding unmasked v and u points [nondim]
+  real :: hk(5)  ! The thicknesses of the layers [m]
+  real :: dzk, hg, hsum ! The distance between the centers of the layers around an interface, the geometric mean
+                        ! of their thicknesses and the sum of the geometric means [m]
   integer :: icase, i, j, k
   character(len=40) :: lab
 
-  do icase=1,2
-    lab = merge("with a slope limit", "no slope limit    ", icase == 2)
-    call test_fixture_init(fx, "varmix_visbeck_old"//to_string(icase), [ character(len=60) :: eos_lines, &
+  do icase=1,3
+    select case (icase)
+      case (1) ; lab = "with a slope limit"
+      case (2) ; lab = "no slope limit"
+      case (3) ; lab = "uneven layers, no slope limit"
+    end select
+    hk(:) = dz_m ; if (icase == 3) hk = [100.0, 300.0, 200.0, 250.0, 150.0]
+    call test_fixture_init(fx, "varmix_visbeck_old"//to_string(icase), ([ character(len=60) :: eos_lines, &
         'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', 'USE_SIMPLER_EADY_GROWTH_RATE = False', &
         'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4', &
-        'VISBECK_MAX_SLOPE = '//merge('0.0   ', '1.0e-3', icase == 2) ])
-    call set_state(fx, st, gx, gy)
+        'VISBECK_MAX_SLOPE = '//merge('1.0e-3', '0.0   ', icase == 1) ]))
+    call set_state(fx, st, gx, gy, dzs=hk)
     call init_varmix(fx, st)
     call calc_slope_functions(st%h, st%tv, 0.0, fx%G, fx%GV, fx%US, st%CS, OBC)
     dxm = fx%G%dxCu(fx%G%isc,fx%G%jsc) * fx%US%L_to_m
     ! In the interior the squared slope at a u point is the sum of the squares of the zonal slope and the mean of
     ! the squares of the meridional slopes, S2' = S2 smax**2 / (S2 + smax**2) when it is limited, and the result
-    ! is the thickness-weighted mean of S*N over the interfaces, with N**2 = g/rho0 drho / dz, and the weights are
-    ! the same at all interfaces.
+    ! is the mean of S*N over the interfaces, with N**2 = g/rho0 drho / dz, weighted by the geometric mean of the
+    ! thicknesses of the layers above and below each interface.  The slopes and N**2 use the distance between the
+    ! centers of these layers.
     do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
       mv = fx%G%mask2dCv(i,j) + fx%G%mask2dCv(i+1,j-1) + fx%G%mask2dCv(i+1,j) + fx%G%mask2dCv(i,j-1)
-      SNu = 0.0
+      SNu = 0.0 ; hsum = 0.0
       do k=2,fx%GV%ke
-        sx = sigma_slope(gx, dxm, drho_k(k-1)) ; sy = sigma_slope(gy, dxm, drho_k(k-1))
+        dzk = 0.5 * (hk(k-1) + hk(k)) ; hg = sqrt(hk(k-1) * hk(k))
+        sx = sigma_slope(gx, dxm, drho_k(k-1), dzk) ; sy = sigma_slope(gy, dxm, drho_k(k-1), dzk)
         S2 = sx**2 ; if (mv > 0.0) S2 = S2 + sy**2
         if (icase == 1) S2 = S2 * smax**2 / (S2 + smax**2)
-        N2 = g_over_rho0(fx) * drho_k(k-1) / dz_m * fx%G%mask2dCu(i,j)
-        SNu = SNu + sqrt(S2 * N2)
+        N2 = g_over_rho0(fx) * drho_k(k-1) / dzk * fx%G%mask2dCu(i,j)
+        SNu = SNu + sqrt(S2 * N2) * hg ; hsum = hsum + hg
       enddo
-      SNu = fx%G%OBCmaskCu(i,j) * SNu / real(fx%GV%ke-1)
+      SNu = fx%G%OBCmaskCu(i,j) * SNu / hsum
       call check_real(error, st%CS%SN_u(i,j) * fx%US%s_to_T, SNu, thr=1.0e-8*SNu, &
                       more=trim(lab)//": S*N at u points")
     enddo ; enddo
     do j=fx%G%jsc-1,fx%G%jec ; do i=fx%G%isc,fx%G%iec
       mu = fx%G%mask2dCu(i,j) + fx%G%mask2dCu(i-1,j+1) + fx%G%mask2dCu(i,j+1) + fx%G%mask2dCu(i-1,j)
-      SNv = 0.0
+      SNv = 0.0 ; hsum = 0.0
       do k=2,fx%GV%ke
-        sx = sigma_slope(gx, dxm, drho_k(k-1)) ; sy = sigma_slope(gy, dxm, drho_k(k-1))
+        dzk = 0.5 * (hk(k-1) + hk(k)) ; hg = sqrt(hk(k-1) * hk(k))
+        sx = sigma_slope(gx, dxm, drho_k(k-1), dzk) ; sy = sigma_slope(gy, dxm, drho_k(k-1), dzk)
         S2 = sy**2 ; if (mu > 0.0) S2 = S2 + sx**2
         if (icase == 1) S2 = S2 * smax**2 / (S2 + smax**2)
-        N2 = g_over_rho0(fx) * drho_k(k-1) / dz_m * fx%G%mask2dCv(i,j)
-        SNv = SNv + sqrt(S2 * N2)
+        N2 = g_over_rho0(fx) * drho_k(k-1) / dzk * fx%G%mask2dCv(i,j)
+        SNv = SNv + sqrt(S2 * N2) * hg ; hsum = hsum + hg
       enddo
-      SNv = fx%G%OBCmaskCv(i,j) * SNv / real(fx%GV%ke-1)
+      SNv = fx%G%OBCmaskCv(i,j) * SNv / hsum
       call check_real(error, st%CS%SN_v(i,j) * fx%US%s_to_T, SNv, thr=1.0e-8*SNv, &
                       more=trim(lab)//": S*N at v points")
     enddo ; enddo
@@ -969,7 +1154,9 @@ subroutine test_just_e(error)
   type(ocean_OBC_type), pointer :: OBC => NULL()
   type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
   real, parameter :: tilt_m = 20.0 ! The change in the height of the interface from one cell to the next [m]
-  real, parameter :: gp_m = 0.01   ! The reduced gravity at all interfaces [m s-2]
+  real, parameter :: gp_m(6) = [9.8, 0.02, 0.01, 0.03, 0.04, 0.05] ! The reduced gravity at the interfaces [m s-2]
+  real :: top_m    ! The thickness of the top layer [m]
+  real :: dztot_m  ! The thickness of the water column [m]
   real :: dxm, tl, tr, hdn, hup, hgeom, Ex, expect ! Spacing [m], interface displacements [m], harmonic mean
                                                     ! thicknesses [m], interface slope [nondim] and S*N [s-1]
   integer :: icase, i, j, k, io, i0, j0
@@ -984,11 +1171,15 @@ subroutine test_just_e(error)
       case (3) ; lab = "tilt of interface 2, VARMIX_KTOP=3"
       case (4) ; lab = "tilt of interface 3, one shallow cell"
     end select
-    call test_fixture_init(fx, "varmix_just_e"//to_string(icase), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_just_e"//to_string(icase), ([ character(len=60) :: eos_lines, &
         'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = False', 'VISBECK_L_SCALE = 1.0e4', &
         'VARMIX_KTOP = '//merge('3', '2', icase == 3), &
-        flag('FULL_DEPTH_EADY_GROWTH_RATE', icase == 2) ])
-    call set_state(fx, st, 0.0, 0.0)
+        flag('FULL_DEPTH_EADY_GROWTH_RATE', icase == 2) ]))
+    ! In the full depth average the top layer is 100 m thicker, so that the sea surface is 100 m above the mean sea
+    ! level and the thickness of the water column, by which that average divides, differs from the depth.
+    top_m = dz_m ; if (icase == 2) top_m = dz_m + 100.0
+    dztot_m = depth_m + (top_m - dz_m)
+    call set_state(fx, st, 0.0, 0.0, dzs=[top_m, dz_m, dz_m, dz_m, dz_m])
     io = fx%G%isc + 2
     ! Move interface 3 (or 2) up by tilt_m * (i - io) in each column, taking the thickness from the layer below
     ! the interface and giving it to the layer above.
@@ -1003,7 +1194,11 @@ subroutine test_just_e(error)
     i0 = fx%G%isc + 3 ; j0 = fx%G%jsc + 2
     meanSL_save = fx%G%meanSL(i0,j0)
     if (icase == 4) fx%G%meanSL(i0,j0) = -fx%G%bathyT(i0,j0)
-    fx%GV%g_prime(:) = gp_m * fx%US%m_to_L**2 * fx%US%Z_to_m * fx%US%T_to_s**2
+    ! The reduced gravities differ from interface to interface, so that only that of the tilted interface 3 gives
+    ! the expected values.
+    do k=1,fx%GV%ke+1
+      fx%GV%g_prime(k) = gp_m(k) * fx%US%m_to_L**2 * fx%US%Z_to_m * fx%US%T_to_s**2
+    enddo
     call init_varmix(fx, st)
     call calc_slope_functions(st%h, st%tv, 0.0, fx%G, fx%GV, fx%US, st%CS, OBC)
     dxm = fx%G%dxCu(fx%G%isc,fx%G%jsc) * fx%US%L_to_m
@@ -1016,7 +1211,7 @@ subroutine test_just_e(error)
         hdn = 2.0 * (dz_m + tl) * (dz_m - tl) / (2.0 * dz_m)
         hup = 2.0 * (dz_m + tr) * (dz_m - tr) / (2.0 * dz_m)
         hgeom = sqrt(hdn * hup)
-        expect = sqrt(hgeom * Ex**2 * gp_m / max(hdn, hup) / depth_m)
+        expect = sqrt(hgeom * Ex**2 * gp_m(3) / max(hdn, hup) / merge(dztot_m, depth_m, icase == 2))
       endif
       shallow = (icase == 4) .and. (j == j0) .and. ((i == i0-1) .or. (i == i0))
       if (shallow) expect = 0.0
@@ -1031,7 +1226,7 @@ subroutine test_just_e(error)
         ! surrounding u points is the same value, so S**2 = Ex**2.
         tl = tilt_m * real(i - io)
         hdn = 2.0 * (dz_m + tl) * (dz_m - tl) / (2.0 * dz_m)
-        expect = sqrt(hdn * Ex**2 * gp_m / hdn / depth_m)
+        expect = sqrt(hdn * Ex**2 * gp_m(3) / hdn / merge(dztot_m, depth_m, icase == 2))
       endif
       shallow = (icase == 4) .and. (i == i0) .and. ((j == j0-1) .or. (j == j0))
       if (shallow) expect = 0.0
@@ -1066,7 +1261,7 @@ subroutine set_up_obc(fx, OBCt)
 end subroutine set_up_obc
 
 !> Check that the resolution function at open boundary faces uses only the values from inside the domain.  The speeds
-!! vary from column to column so that the one-sided and centered values differ.
+!! vary from column to column and from row to row so that the one-sided and centered values differ.
 subroutine test_obc_resoln(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -1078,17 +1273,18 @@ subroutine test_obc_resoln(error)
                              ! and the expected value at the face [nondim]
   real, parameter :: coef = 10.0 ! The resolution scale coefficient [nondim]
   real, parameter :: dstep = 0.2 ! The change in density below the second layer per column [kg m-3]
-  integer :: icase, i, j, n, ioff
+  real, parameter :: dstep_y = 0.1 ! The change in density below the second layer per row [kg m-3]
+  integer :: icase, i, j, n, ioff, joff
   logical :: interp
   character(len=40) :: lab
 
   do icase=1,2
     interp = (icase == 2)
     lab = merge("interpolated    ", "not interpolated", interp)
-    call test_fixture_init(fx, "varmix_obc_resoln"//to_string(icase), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_obc_resoln"//to_string(icase), ([ character(len=60) :: eos_lines, &
         'RESOLN_SCALED_KH = True', 'KH_RES_SCALE_COEF = '//to_string(coef), 'KH_RES_FN_POWER = 2', &
-        flag('INTERPOLATE_RES_FN', interp), 'RESOLN_FUNCTION_OBC_BUG = False', 'INTERNAL_WAVE_SPEED_TOL = 1.0e-9' ])
-    call set_state(fx, st, 0.0, 0.0, drho=[0.0, 1.0, 0.0, 0.0], dstep=dstep)
+        flag('INTERPOLATE_RES_FN', interp), 'RESOLN_FUNCTION_OBC_BUG = False', 'INTERNAL_WAVE_SPEED_TOL = 1.0e-9' ]))
+    call set_state(fx, st, 0.0, 0.0, drho=[0.0, 1.0, 0.0, 0.0], dstep=dstep, dstep_y=dstep_y)
     call init_varmix(fx, st)
     call set_up_obc(fx, OBCt)
     OBC => OBCt
@@ -1096,8 +1292,9 @@ subroutine test_obc_resoln(error)
     ! The speeds are c**2 = g' h1 h2 / (h1 + h2), with g' proportional to the density step across the interface
     do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
       call check_real(error, st%CS%cg1(i,j) * fx%US%L_T_to_m_s, &
-                      sqrt(g_over_rho0(fx) * (1.0 + dstep*real(i-fx%G%isc)) * (2.0*dz_m) * (3.0*dz_m) / (5.0*dz_m)), &
-                      thr=1.0e-8, rel=.true., more=trim(lab)//": speeds change from column to column")
+                      sqrt(g_over_rho0(fx) * (1.0 + dstep*real(i-fx%G%isc) + dstep_y*real(j-fx%G%jsc)) * &
+                           (2.0*dz_m) * (3.0*dz_m) / (5.0*dz_m)), &
+                      thr=1.0e-8, rel=.true., more=trim(lab)//": speeds change from column to column and row to row")
     enddo ; enddo
     ! The eastern face at (isc+1,jsc+1) takes the value from the tracer point to its west, and the western face
     ! at (isc+2,jsc+2) takes the value from the point to its east.
@@ -1120,7 +1317,7 @@ subroutine test_obc_resoln(error)
       call check(error, abs(st%CS%Res_fn_u(i,j) - 0.5*(rf(0) + rf(1))) > 1.0e-4, .true., &
                  more=trim(lab)//": the value at the face differs from the centered value")
       ! The same for the v faces, where the northern face at (isc+1,jsc+1) uses the point to its south and the
-      ! southern face at (isc+2,jsc+2) uses the point to its north.  The speeds do not vary in this direction.
+      ! southern face at (isc+2,jsc+2) uses the point to its north.
       do ioff = 0, 1
         dxt = (st%CS%f2_dx2_h(i,j+ioff) + st%CS%cg1(i,j+ioff) * st%CS%beta_dx2_h(i,j+ioff)) * fx%US%L_T_to_m_s**2
         rf(ioff) = resfn_expected(coef * st%CS%cg1(i,j+ioff) * fx%US%L_T_to_m_s / sqrt(dxt), 2)
@@ -1128,17 +1325,75 @@ subroutine test_obc_resoln(error)
       if (interp) then
         want = merge(rf(0), rf(1), n == 1)
       else
-        dxt = (st%CS%f2_dx2_v(i,j) + st%CS%cg1(i,j) * st%CS%beta_dx2_v(i,j)) * fx%US%L_T_to_m_s**2
-        want = resfn_expected(coef * st%CS%cg1(i,j) * fx%US%L_T_to_m_s / sqrt(dxt), 2)
+        joff = merge(0, 1, n == 1)
+        dxt = (st%CS%f2_dx2_v(i,j) + st%CS%cg1(i,j+joff) * st%CS%beta_dx2_v(i,j)) * fx%US%L_T_to_m_s**2
+        want = resfn_expected(coef * st%CS%cg1(i,j+joff) * fx%US%L_T_to_m_s / sqrt(dxt), 2)
       endif
       call check_real(error, st%CS%Res_fn_v(i,j), want, thr=1.0e-8, &
                       more=trim(lab)//": v face takes the value from inside the domain")
+      call check(error, abs(st%CS%Res_fn_v(i,j) - 0.5*(rf(0) + rf(1))) > 1.0e-4, .true., &
+                 more=trim(lab)//": the value at the v face differs from the centered value")
     enddo
     call VarMix_end(st%CS)
     deallocate(OBCt%segnum_u, OBCt%segnum_v)
     call test_fixture_end(fx)
   enddo
 end subroutine test_obc_resoln
+
+!> Check the resolution function at the vertices, where the speed is the mean of the speeds of the four surrounding
+!! cells, except at the vertices next to an open boundary face, where it is the mean over the cells that are not
+!! masked out.  The cell outside the eastern face at (isc+1,jsc+1) is masked out.  Three of its corners, (isc+1,jsc)
+!! and (isc+1,jsc+1) at the ends of that face and (isc+2,jsc+1) at the end of the western face at (isc+2,jsc+2), are
+!! next to open boundary faces and average three speeds, and its fourth corner averages all four, including the
+!! speed of the masked cell.
+subroutine test_obc_resoln_q(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(vm_state), target :: st
+  type(ocean_OBC_type), target :: OBCt
+  type(ocean_OBC_type), pointer :: OBC
+  type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
+  real :: cq, wsum ! The expected speed at a vertex [m s-1] and the number of cells in its mean [nondim]
+  real :: m(4), c(4) ! The masks [nondim] and speeds [m s-1] of the four cells around a vertex
+  real :: dxt, want ! The dx_term at a vertex [m2 s-2] and the expected resolution function [nondim]
+  real, parameter :: coef = 10.0 ! The resolution scale coefficient [nondim]
+  integer :: i, j, nobc, nmasked
+  logical :: at_obc
+
+  call test_fixture_init(fx, "varmix_obc_resoln_q", ([ character(len=60) :: eos_lines, &
+      'RESOLN_SCALED_KH = True', 'KH_RES_SCALE_COEF = '//to_string(coef), 'KH_RES_FN_POWER = 2', &
+      'RESOLN_FUNCTION_OBC_BUG = False', 'INTERNAL_WAVE_SPEED_TOL = 1.0e-9' ]))
+  call set_state(fx, st, 0.0, 0.0, drho=[0.0, 1.0, 0.0, 0.0], dstep=0.2, dstep_y=0.1)
+  call init_varmix(fx, st)
+  call set_up_obc(fx, OBCt)
+  OBC => OBCt
+  call save_shared_grid(fx, gcopy)
+  fx%G%mask2dT(fx%G%isc+2,fx%G%jsc+1) = 0.0
+  call calc_resoln_function(st%h, st%tv, fx%G, fx%GV, fx%US, st%CS, st%MEKE, OBC, 0.0)
+  nobc = 0 ; nmasked = 0
+  do j=fx%G%jsc-1,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
+    at_obc = (OBCt%segnum_u(i,j) /= 0) .or. (OBCt%segnum_u(i,j+1) /= 0) .or. &
+             (OBCt%segnum_v(i,j) /= 0) .or. (OBCt%segnum_v(i+1,j) /= 0)
+    c = [st%CS%cg1(i,j), st%CS%cg1(i+1,j+1), st%CS%cg1(i+1,j), st%CS%cg1(i,j+1)] * fx%US%L_T_to_m_s
+    m = 1.0
+    if (at_obc) m = [fx%G%mask2dT(i,j), fx%G%mask2dT(i+1,j+1), fx%G%mask2dT(i+1,j), fx%G%mask2dT(i,j+1)]
+    wsum = sum(m)
+    cq = sum(m * c) / wsum
+    if (at_obc) nobc = nobc + 1
+    if (at_obc .and. (wsum < 4.0)) nmasked = nmasked + 1
+    dxt = (st%CS%f2_dx2_q(i,j) + (cq * fx%US%m_s_to_L_T) * st%CS%beta_dx2_q(i,j)) * fx%US%L_T_to_m_s**2
+    want = resfn_expected(st%CS%Res_coef_visc * cq / sqrt(dxt), 2)
+    call check_real(error, st%CS%Res_fn_q(i,j), want, thr=1.0e-8, &
+                    more="Res_fn_q at I="//to_string(i)//" J="//to_string(j)//", at an open boundary: "// &
+                    merge("yes", "no ", at_obc))
+  enddo ; enddo
+  call check(error, nmasked, 3, more="the number of open boundary vertices next to the masked cell")
+  call check(error, nobc > nmasked, .true., more="there are open boundary vertices with four unmasked cells")
+  call restore_shared_grid(fx, gcopy)
+  call VarMix_end(st%CS)
+  deallocate(OBCt%segnum_u, OBCt%segnum_v)
+  call test_fixture_end(fx)
+end subroutine test_obc_resoln_q
 
 !> Check that the old Visbeck coefficients are unchanged by open boundary faces when all of the fields are uniform,
 !! since the weights that use only the interior thicknesses then equal those that use all four.
@@ -1151,8 +1406,8 @@ subroutine test_obc_visbeck(error)
   real, allocatable :: SNu(:,:), SNv(:,:)
   integer :: i, j
 
-  call test_fixture_init(fx, "varmix_obc_visbeck", [ character(len=60) :: eos_lines, &
-      'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', 'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4' ])
+  call test_fixture_init(fx, "varmix_obc_visbeck", ([ character(len=60) :: eos_lines, &
+      'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', 'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4' ]))
   call set_state(fx, st, 0.5, 0.3)
   call init_varmix(fx, st)
   call check(error, st%CS%OBC_friendly, .true., more="the open boundary friendly calculation is the default")
@@ -1189,8 +1444,8 @@ subroutine test_depth_function(error)
   real :: ratio ! The ratio of the mean depth to the reference depth [nondim]
   integer :: ic, jc
 
-  call test_fixture_init(fx, "varmix_depth", [ character(len=60) :: eos_lines, 'DEPTH_SCALED_KHTH = True', &
-      'DEPTH_SCALED_KHTH_H0 = 2000.0', 'DEPTH_SCALED_KHTH_EXP = 2.0' ])
+  call test_fixture_init(fx, "varmix_depth", ([ character(len=60) :: eos_lines, 'DEPTH_SCALED_KHTH = True', &
+      'DEPTH_SCALED_KHTH_H0 = 2000.0', 'DEPTH_SCALED_KHTH_EXP = 2.0' ]))
   call set_state(fx, st, 0.0, 0.0)
   call init_varmix(fx, st)
   call check(error, st%CS%calculate_depth_fns .and. allocated(st%CS%Depth_fn_u) .and. allocated(st%CS%Depth_fn_v), &
@@ -1223,8 +1478,8 @@ subroutine test_depth_function(error)
   call test_fixture_end(fx)
 
   ! A reference depth that is less than the depth gives a function of 1
-  call test_fixture_init(fx, "varmix_depth_deep", [ character(len=60) :: eos_lines, 'DEPTH_SCALED_KHTH = True', &
-      'DEPTH_SCALED_KHTH_H0 = 500.0' ])
+  call test_fixture_init(fx, "varmix_depth_deep", ([ character(len=60) :: eos_lines, 'DEPTH_SCALED_KHTH = True', &
+      'DEPTH_SCALED_KHTH_H0 = 500.0' ]))
   call set_state(fx, st, 0.0, 0.0)
   call init_varmix(fx, st)
   call check_real(error, st%CS%depth_scaled_khth_exp, 3.0, thr=0.0, more="the default exponent is 3")
@@ -1250,8 +1505,8 @@ subroutine test_qg_slopes(error)
   real :: dxm ! The grid spacing [m]
   integer :: i, j, k
 
-  call test_fixture_init(fx, "varmix_qg_slopes", [ character(len=60) :: eos_lines, 'USE_QG_LEITH_GM = True', &
-      'USE_STORED_SLOPES = True', 'KD_SMOOTH = 0.0' ])
+  call test_fixture_init(fx, "varmix_qg_slopes", ([ character(len=60) :: eos_lines, 'USE_QG_LEITH_GM = True', &
+      'USE_STORED_SLOPES = True', 'KD_SMOOTH = 0.0' ]))
   call set_state(fx, st, gx, gy)
   call init_varmix(fx, st)
   allocate(slope_x(fx%G%IsdB:fx%G%IedB, fx%G%jsd:fx%G%jed, fx%GV%ke+1), source=0.0)
@@ -1275,9 +1530,27 @@ subroutine test_qg_slopes(error)
 end subroutine test_qg_slopes
 
 !> Check the QG Leith viscosity, the contribution of the slopes to the gradient of the vorticity, and the limit
-!! by the beta effect.
+!! by the beta effect.  The limit is only checked to be active and between 3 beta and 3 sqrt(2) beta, as
+!! calc_QG_Leith_viscosity overestimates beta at the faces by sqrt(2) (#75), which test_qg_leith_bug75 checks.
 subroutine test_qg_leith(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call qg_leith_cases(error, .false.)
+end subroutine test_qg_leith
+
+!> Check that the beta limit of the QG Leith viscosity is 3 beta L3 / pi**3 for the uniform beta of the grid.  This
+!! fails on purpose while calc_QG_Leith_viscosity overestimates beta at the faces by sqrt(2) (#75).
+subroutine test_qg_leith_bug75(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call qg_leith_cases(error, .true.)
+end subroutine test_qg_leith_bug75
+
+!> Run the cases of the QG Leith viscosity, either all of the bug-free checks or only the check of the beta limit
+!! that bug #75 changes
+subroutine qg_leith_cases(error, bug_checks)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  logical,                       intent(in)  :: bug_checks !< If true, check only the value of the beta limit
   type(test_fixture_type), target :: fx
   type(vm_state), target :: st
   real, allocatable :: div_dx(:,:), div_dy(:,:), vort_dx(:,:), vort_dy(:,:), slope_x(:,:,:), slope_y(:,:,:)
@@ -1287,20 +1560,23 @@ subroutine test_qg_leith(error)
   real :: L3, c3, fx_m, fy_m, qx, qy, kh_free, kh_u, kh_v, kh_lim ! The Leith length factor [m3], that over pi**3
       ! [m3], Coriolis parameters [s-1], changes in the vorticity gradients per Coriolis parameter [m-1], and
       ! viscosities [m2 s-1]
+  real :: kh_lim_bug ! The viscosity with the beta limit of #75 [m2 s-1]
+  real :: dsdz ! The centered difference of the zonal slope across layer 3 [m-1]
   real :: beta_m ! The meridional gradient of the Coriolis parameter [m-1 s-1]
   integer :: i, j, icase
   character(len=40) :: lab
 
   beta_m = 1.0e-11
   do icase=1,3
+    if (bug_checks .and. (icase /= 2)) cycle
     select case (icase)
       case (1) ; lab = "no beta limit" ; vy = 2.0e-10 ; dv = 3.0e-10
       case (2) ; lab = "beta limit" ; vy = 2.0e-7 ; dv = 3.0e-7
       case (3) ; lab = "beta limit not reached" ; vy = 1.0e-12 ; dv = 1.5e-12
     end select
-    call test_fixture_init(fx, "varmix_leith"//to_string(icase), [ character(len=60) :: eos_lines, &
+    call test_fixture_init(fx, "varmix_leith"//to_string(icase), ([ character(len=60) :: eos_lines, &
         'USE_QG_LEITH_GM = True', 'USE_STORED_SLOPES = True', 'KD_SMOOTH = 0.0', &
-        'LEITH_LAP_CONST = '//to_string(leith), flag('USE_BETA_IN_LEITH', icase /= 1) ])
+        'LEITH_LAP_CONST = '//to_string(leith), flag('USE_BETA_IN_LEITH', icase /= 1) ]))
     call set_state(fx, st, 0.0, 0.0)
     call init_varmix(fx, st)
     associate (G => fx%G, US => fx%US)
@@ -1323,17 +1599,24 @@ subroutine test_qg_leith(error)
     call check_real(error, maxval(vort_dy), vy * (US%L_to_m * US%T_to_s), thr=0.0, &
                     more=trim(lab)//": vorticity y-gradient is unchanged, largest value")
     kh_free = (vy + dv) * c3
-    kh_lim = ((3.0 * sqrt(2.0)) * beta_m) * c3
+    kh_lim = (3.0 * beta_m) * c3
+    kh_lim_bug = ((3.0 * sqrt(2.0)) * beta_m) * c3
     call check_real(error, st%CS%Laplac3_const_u(G%isc,G%jsc) * US%L_to_m**3, L3, thr=1.0e-10*L3, rel=.false., &
                     more=trim(lab)//": the Leith length factor")
     do j=G%jsc,G%jec ; do i=G%isc-1,G%iec
       kh_u = st%CS%KH_u_QG(i,j,1) * US%L_to_m**2 * US%s_to_T
       if (icase == 2) then
-        ! The limit is 3 beta at the face.  A production bug in calc_QG_Leith_viscosity (src/parameterizations/lateral/
+        ! The limit is 3 beta at the face.  calc_QG_Leith_viscosity (src/parameterizations/lateral/
         ! MOM_lateral_mixing_coeffs.F90, lines 1482 and 1498) takes 0.5*(a+b)**2 instead of (0.5*(a+b))**2 in beta
-        ! at the faces, so that for the uniform beta of the grid beta at the face is sqrt(2) beta, and this pins it.
-        call check_real(error, kh_u, kh_lim, thr=1.0e-10*kh_lim, rel=.false., &
-                        more=trim(lab)//": viscosity at u points is limited to 3 sqrt(2) beta (bug)")
+        ! at the faces (#75), so that for the uniform beta of the grid beta at the face is sqrt(2) beta.
+        if (bug_checks) then
+          call check_real(error, kh_u, kh_lim, thr=1.0e-10*kh_lim, rel=.false., &
+                          more=trim(lab)//": viscosity at u points is limited to 3 beta (#75)")
+        else
+          call check(error, (kh_u > kh_lim*(1.0 - 1.0e-10)) .and. (kh_u < kh_lim_bug*(1.0 + 1.0e-10)), .true., &
+                     more=trim(lab)//": viscosity at u points is limited to between 3 and 3 sqrt(2) beta, "// &
+                     to_string(kh_u)//" m2 s-1")
+        endif
       else
         call check_real(error, kh_u, kh_free, thr=1.0e-10*kh_free, more=trim(lab)//": viscosity at u points")
       endif
@@ -1342,9 +1625,16 @@ subroutine test_qg_leith(error)
       kh_v = st%CS%KH_v_QG(i,j,1) * US%L_to_m**2 * US%s_to_T
       if (icase == 2) then
         ! The v-points at the walls use beta from halo points that are not set, so only the interior is checked.
-        if ((j >= G%jsc) .and. (j < G%jec)) &
-          call check_real(error, kh_v, kh_lim, thr=1.0e-10*kh_lim, rel=.false., &
-                          more=trim(lab)//": viscosity at v points is limited to 3 sqrt(2) beta (bug)")
+        if ((j >= G%jsc) .and. (j < G%jec)) then
+          if (bug_checks) then
+            call check_real(error, kh_v, kh_lim, thr=1.0e-10*kh_lim, rel=.false., &
+                            more=trim(lab)//": viscosity at v points is limited to 3 beta (#75)")
+          else
+            call check(error, (kh_v > kh_lim*(1.0 - 1.0e-10)) .and. (kh_v < kh_lim_bug*(1.0 + 1.0e-10)), .true., &
+                       more=trim(lab)//": viscosity at v points is limited to between 3 and 3 sqrt(2) beta, "// &
+                       to_string(kh_v)//" m2 s-1")
+          endif
+        endif
       else
         call check_real(error, kh_v, kh_free, thr=1.0e-10*kh_free, more=trim(lab)//": viscosity at v points")
       endif
@@ -1384,13 +1674,57 @@ subroutine test_qg_leith(error)
       call check(error, qx > 0.0, .true., &
                  more=trim(lab)//": the vorticity gradient increases where slopes increase downward")
       call check_real(error, qy, 2.0 * qx, thr=1.0e-8*abs(qx), more=trim(lab)//": y slopes change twice as fast")
+      ! The change is -f times the vertical derivative of the slope in layer 3, whose centered difference across the
+      ! layer is (s3 - s4) / h = -7e-3 / 200 m.  calc_QG_Leith_viscosity has twice this, as it divides the
+      ! difference of the slopes by the sum of half-harmonic means of the thicknesses around the two interfaces,
+      ! each of which is h/2 for uniform layers, and multiplies by 2.  Whether that factor of 2 is intended is not
+      ! documented, so both values are accepted.  A thickness or Z_to_H conversion that is missing or wrong would
+      ! give a value outside this range in the rescaled and non-Boussinesq drivers.
+      dsdz = -(1.0e-3 * 9.0 - 1.0e-3 * 16.0) / dz_m
+      call check(error, (qx > dsdz*(1.0 - 1.0e-8)) .and. (qx < 2.0*dsdz*(1.0 + 1.0e-8)), .true., &
+                 more=trim(lab)//": the change of the vorticity gradient per f, "//to_string(qx)// &
+                 " m-1, is between 1 and 2 times the vertical derivative of the slope, "//to_string(dsdz)//" m-1")
     endif
     deallocate(div_dx, div_dy, vort_dx, vort_dy, slope_x, slope_y, dz)
     end associate
     call VarMix_end(st%CS)
     call test_fixture_end(fx)
   enddo
-end subroutine test_qg_leith
+end subroutine qg_leith_cases
+
+!> Check the static factors of the Leith viscosity, Leith_Lap_const (dx dy)**1.5, at u and v points on a grid of
+!! rectangles, on which they differ from Leith_Lap_const dx**3 and Leith_Lap_const dy**3
+subroutine test_leith_const_rect(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(vm_state), target :: st
+  real, parameter :: leith = 0.5 ! The Leith coefficient [nondim]
+  real :: want, dxm, dym ! The expected factor [m3] and the grid spacings [m]
+  integer :: i, j
+
+  call test_fixture_init(fx, "varmix_leith_rect", ([ character(len=60) :: eos_lines, &
+      'USE_QG_LEITH_GM = True', 'USE_STORED_SLOPES = True', 'KD_SMOOTH = 0.0', &
+      'LEITH_LAP_CONST = '//to_string(leith) ]))
+  call set_state(fx, st, 0.0, 0.0)
+  call init_varmix(fx, st)
+  associate (G => fx%G, US => fx%US)
+  dxm = G%dxCu(G%isc,G%jsc) * US%L_to_m ; dym = G%dyCu(G%isc,G%jsc) * US%L_to_m
+  call check(error, abs(dxm - dym) > 0.1 * dxm, .true., more="the cells are not square, dx = "//to_string(dxm)// &
+             " m, dy = "//to_string(dym)//" m")
+  do j=G%jsc,G%jec ; do i=G%isc-1,G%iec
+    want = leith * ((G%dxCu(i,j) * G%dyCu(i,j)) * US%L_to_m**2)**1.5
+    call check_real(error, st%CS%Laplac3_const_u(i,j) * US%L_to_m**3, want, thr=1.0e-10*want, rel=.false., &
+                    more="the Leith length factor at u point I="//to_string(i)//" j="//to_string(j))
+  enddo ; enddo
+  do j=G%jsc-1,G%jec ; do i=G%isc,G%iec
+    want = leith * ((G%dxCv(i,j) * G%dyCv(i,j)) * US%L_to_m**2)**1.5
+    call check_real(error, st%CS%Laplac3_const_v(i,j) * US%L_to_m**3, want, thr=1.0e-10*want, rel=.false., &
+                    more="the Leith length factor at v point i="//to_string(i)//" J="//to_string(j))
+  enddo ; enddo
+  end associate
+  call VarMix_end(st%CS)
+  call test_fixture_end(fx)
+end subroutine test_leith_const_rect
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Diagnostics
@@ -1399,6 +1733,10 @@ end subroutine test_qg_leith
 !> Check that the diagnostics of all of the calculations are registered, and that posting them does not change the
 !! results, which are compared with the results of the same calculations with the diagnostics turned off.  The
 !! zonal and meridional components of S*N from the first calculation are also compared with their expected values.
+!! The diagnostic manager is then closed, which writes the posted values to the file unit_test_diags.nc, and the
+!! values of the diagnostics at tracer and u points, which are not masked, are read back and compared with the
+!! results.  The diag_table of the fixture asks for instantaneous values, so the file holds those of the last post,
+!! which for S*N is that of the old Visbeck calculation.
 subroutine test_diagnostics(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -1409,14 +1747,18 @@ subroutine test_diagnostics(error)
   real, allocatable :: SNu(:,:,:), SNv(:,:,:), res(:,:,:), sqg(:,:,:), khu(:,:,:), khv(:,:,:), rdx(:,:,:)
   real, allocatable :: slope_x(:,:,:), slope_y(:,:,:), div_dx(:,:), div_dy(:,:), vort_dx(:,:), vort_dy(:,:)
   real, allocatable :: dz(:,:,:)
+  real, allocatable :: snu_post(:,:), res_post(:,:), rdx_post(:,:), sqg_post(:,:,:), khu_post(:,:,:)
+    ! The values that the first pass posts last: S*N at u points [s-1], the resolution function and the ratio of
+    ! the deformation radius to the grid spacing [nondim], the SQG structure [nondim] and the viscosity [m2 s-1]
   real :: dxm ! The grid spacing [m]
-  integer :: ipass, k
+  type(time_type) :: t_post ! The time of the posts, the end of the first output interval
+  integer :: ipass, k, ncid, ierr, is, ie, js, je, Isq, nz
 
-  call test_fixture_init(fx, "varmix_diags", [ character(len=60) :: eos_lines, &
+  call test_fixture_init(fx, "varmix_diags", ([ character(len=60) :: eos_lines, &
       'KHTH_SLOPE_CFF = 0.1', 'USE_STORED_SLOPES = True', 'USE_SIMPLER_EADY_GROWTH_RATE = True', 'KD_SMOOTH = 0.0', &
       'VISBECK_L_SCALE = 1.0e4', 'RESOLN_SCALED_KH = True', 'USE_QG_LEITH_GM = True', 'LEITH_LAP_CONST = 0.5', &
       'KHTH_USE_SQG_STRUCT = True', 'KHTR_USE_SQG_STRUCT = True', 'KD_GL90_USE_SQG_STRUCT = True', &
-      'BS_USE_SQG_STRUCT = True', 'INTERPOLATED_SQG_STRUCTURE = True' ])
+      'BS_USE_SQG_STRUCT = True', 'INTERPOLATED_SQG_STRUCTURE = True' ]))
   call set_state(fx, st, gx, gy)
   call init_varmix(fx, st)
   associate (CS => st%CS)
@@ -1443,6 +1785,8 @@ subroutine test_diagnostics(error)
   allocate(vort_dy(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed), source=1.0e-12*fx%US%L_to_m*fx%US%T_to_s)
   allocate(dz(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,fx%GV%ke), source=dz_m*fx%US%m_to_Z)
   dxm = fx%G%dxCu(fx%G%isc,fx%G%jsc) * fx%US%L_to_m
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec ; Isq = fx%G%IscB ; nz = fx%GV%ke
+  t_post = set_time(post_secs)
 
   do ipass=1,2
     if (ipass == 2) then
@@ -1454,10 +1798,14 @@ subroutine test_diagnostics(error)
       CS%id_kdgl90_struct = -1
       CS%use_simpler_Eady_growth_rate = .true.
     endif
-    call enable_averaging(dt_s, fx%Time, fx%diag)
+    call enable_averaging(dt_s, t_post, fx%diag)
     call calc_resoln_function(st%h, st%tv, fx%G, fx%GV, fx%US, CS, st%MEKE, OBC, 0.0)
     res(ipass,:,:) = CS%Res_fn_h(:,:) ; rdx(ipass,:,:) = CS%Rd_dx_h(:,:)
     sqg(ipass,:,:) = CS%sqg_struct(:,:,fx%GV%ke)
+    if (ipass == 1) then
+      res_post = CS%Res_fn_h(is:ie,js:je) ; rdx_post = CS%Rd_dx_h(is:ie,js:je)
+      sqg_post = CS%sqg_struct(is:ie,js:je,:)
+    endif
     call calc_slope_functions(st%h, st%tv, 0.0, fx%G, fx%GV, fx%US, CS, OBC)
     if (ipass == 1) then
       call check_SN(error, fx, CS, sn_column(fx, gx, dxm, [1.0, 1.0, 1.0, 1.0]), &
@@ -1467,6 +1815,7 @@ subroutine test_diagnostics(error)
     ! The old Visbeck calculation posts the depth averaged squared slopes
     CS%use_simpler_Eady_growth_rate = .false.
     call calc_slope_functions(st%h, st%tv, 0.0, fx%G, fx%GV, fx%US, CS, OBC)
+    if (ipass == 1) snu_post = CS%SN_u(Isq:ie,js:je) * fx%US%s_to_T
     CS%use_simpler_Eady_growth_rate = .true.
     call calc_QG_slopes(st%h, st%tv, 0.0, fx%G, fx%GV, fx%US, slope_x, slope_y, CS, OBC)
     do k=1,fx%GV%ke
@@ -1475,6 +1824,7 @@ subroutine test_diagnostics(error)
     enddo
     khu(ipass,:,:) = CS%KH_u_QG(:,:,fx%GV%ke)
     khv(ipass,:,:) = CS%KH_v_QG(:,:,fx%GV%ke)
+    if (ipass == 1) khu_post = CS%KH_u_QG(Isq:ie,js:je,:) * (fx%US%L_to_m**2 * fx%US%s_to_T)
     call disable_averaging(fx%diag)
     vort_dx(:,:) = 0.0 ; vort_dy(:,:) = 1.0e-12*fx%US%L_to_m*fx%US%T_to_s
   enddo
@@ -1489,10 +1839,46 @@ subroutine test_diagnostics(error)
   call check(error, maxval(abs(SNu(1,:,:))) > 0.0 .and. maxval(abs(khu(1,:,:))) > 0.0 .and. &
              minval(res(1,fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec)) > 0.0, .true., &
              more="there are non-zero results to compare")
+
+  ! Close the diagnostics, which writes the output, and read it back.
+  call diag_mediator_end(t_post, fx%diag, end_diag_manager=.true.)
+  ierr = nf90_open("unit_test_diags.nc", nf90_nowrite, ncid)
+  call check(error, ierr == nf90_noerr, more="the diagnostic file can be opened")
+  if (ierr == nf90_noerr) then
+    call check(error, all(fx%G%mask2dT(is:ie,js:je) > 0.0) .and. all(fx%G%mask2dCu(Isq:ie,js:je) > 0.0), .true., &
+               more="every tracer and u point is ocean, so no value in the file is masked")
+    call check_posted(error, ncid, "SN_u", pack(snu_post, .true.))
+    call check_posted(error, ncid, "Res_fn", pack(res_post, .true.))
+    call check_posted(error, ncid, "Rd_dx", pack(rdx_post, .true.))
+    call check_posted(error, ncid, "sqg_struct", pack(sqg_post, .true.))
+    call check_posted(error, ncid, "khth_struct", pack(sqg_post, .true.))
+    call check_posted(error, ncid, "KH_u_QG", pack(khu_post, .true.))
+    call check(error, maxval(abs(khu_post(:,:,2:nz-1))) > 0.0 .and. maxval(snu_post) > 0.0, .true., &
+               more="the posted viscosity and S*N are not zero")
+    ierr = nf90_close(ncid)
+  endif
   end associate
   call VarMix_end(st%CS)
   call test_fixture_end(fx)
 end subroutine test_diagnostics
+
+!> Check that the values of a diagnostic in the file, which has single precision, are within a relative difference of
+!! 1e-6 of the expected values at every point
+subroutine check_posted(error, ncid, name, want)
+  type(error_type), allocatable, intent(inout) :: error   !< All failures, if any
+  integer,                       intent(in)    :: ncid    !< The netCDF file
+  character(len=*),              intent(in)    :: name    !< The name of the diagnostic
+  real,                          intent(in)    :: want(:) !< The expected values in the order of the file [a]
+  ! Local variables
+  real, allocatable :: vals(:) ! The values in the file [a]
+  integer :: n ! The number of values in the file
+
+  call read_var(ncid, name, vals, n)
+  call check(error, n, size(want), more="the number of values of "//trim(name)//" in the file")
+  if (n /= size(want)) return
+  call check(error, count(abs(vals - want) > 1.0e-6*abs(want)), 0, &
+             more="the number of values of "//trim(name)//" in the file that differ from the expected values")
+end subroutine check_posted
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Debugging
@@ -1541,10 +1927,10 @@ contains
     character(len=*),       intent(in)    :: debug_line !< The line that sets the DEBUG parameter
     type(vm_state), target, intent(out)   :: st   !< The state and results
 
-    call test_fixture_init(fx, name, [ character(len=60) :: eos_lines, 'KHTH_SLOPE_CFF = 0.1', &
+    call test_fixture_init(fx, name, ([ character(len=60) :: eos_lines, 'KHTH_SLOPE_CFF = 0.1', &
         'USE_STORED_SLOPES = True', 'KD_SMOOTH = 0.0', 'VISBECK_L_SCALE = 1.0e4', &
         flag('USE_SIMPLER_EADY_GROWTH_RATE', kind == 1), &
-        flag('RESOLN_SCALED_KH', kind == 3), debug_line ])
+        flag('RESOLN_SCALED_KH', kind == 3), debug_line ]))
     call set_state(fx, st, 0.5, 0.3)
     call init_varmix(fx, st)
     if (kind <= 2) then

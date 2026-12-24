@@ -3,8 +3,9 @@
 ! SPDX-License-Identifier: Apache-2.0
 
 !> Tests of the diagnostics mediator with downsampled diagnostics and eastern and northern open boundary faces
-!! everywhere.  This is in its own program because downsampled diagnostics have the same axis names as the
-!! full-resolution ones, so FMS cannot write them to the same file.
+!! everywhere.  With symmetric memory the check of the means over the faces fails because of MOM6 bug #30.  This
+!! is in its own program because downsampled diagnostics have the same axis names as the full-resolution ones, so
+!! FMS cannot write them to the same file.
 program test_MOM_diag_mediator_dsamp_obce
 
 use MOM_diag_mediator_remap_tests, only : collect_tests, set_remap_dsamp, set_remap_grid_params, set_remap_obc

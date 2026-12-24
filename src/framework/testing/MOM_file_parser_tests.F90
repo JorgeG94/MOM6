@@ -1827,6 +1827,8 @@ subroutine test_get_param_old_name_char_array
   lines(1) = string(old_param_name // ' = "abc", "def"')
   call create_test_file(param_filename, lines)
   call open_param_file(param_filename, param)
+  ! get_param writes the value through an unallocated array whenever old_name is given (#23), so whether this
+  ! call passes, corrupts memory or stops with a segmentation fault depends on the build and the platform.
   call get_param(param, module_name, sample_param_name, sample, old_name=old_param_name)
   call close_param_file(param)
   call assert(all(sample == ["abc", "def"]), 'The string array is not read via its old name')

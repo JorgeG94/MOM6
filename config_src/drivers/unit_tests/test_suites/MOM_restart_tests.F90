@@ -35,7 +35,7 @@ use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
 
-public :: collect_tests
+public :: collect_tests, collect_checksum_tests
 
 !> The arrays that are registered for restarts in the tests, all with the target attribute
 type :: rst_fields
@@ -62,7 +62,7 @@ subroutine collect_tests(testsuite)
   testsuite = [ &
       new_unittest("save and restore fields of every rank", test_roundtrip), &
       new_unittest("save and restore with the indexing rotated by a half turn", test_rotated), &
-      new_unittest("registry: locking, obsolete fields and unknown names", test_registry), &
+      new_unittest("registry: unlocking, obsolete fields and unknown names", test_registry), &
       new_unittest("restart files: existence, new runs, several files and explicit names", test_files), &
       new_unittest("read a variable from the restart files without a registry", test_only_read), &
       new_unittest("checksums in the files and the options that change them", test_checksums), &
@@ -71,10 +71,22 @@ subroutine collect_tests(testsuite)
       new_unittest("time-stamped file names, replaced names and unsigned zeros", test_names_and_parallel), &
       new_unittest("initialized flags set and queried with arrays that are not registered", test_pointer_flags), &
       new_unittest("time stamps of far years and verbose output", test_far_years_and_pes), &
-      new_unittest("restart files written by the PEs separately", test_parallel_files), &
+      new_unittest("restart files with PARALLEL_RESTARTFILES on one PE", test_parallel_files), &
       new_unittest("a pair of 4-d fields", test_pair_4d) &
       ]
 end subroutine collect_tests
+
+!> Collect the tests of the checksums that restart files hold, which fail until #296 and
+!! #297 are fixed.  These are run by test_MOM_restart_checksums, so that test_MOM_restart
+!! still checks everything else.
+subroutine collect_checksum_tests(testsuite)
+  type(unittest_type), allocatable, intent(out) :: testsuite(:) !< The tests
+
+  testsuite = [ &
+      new_unittest("checksums of staggered fields cover the faces of the compute domain", test_staggered_checksums), &
+      new_unittest("the checksum with RESTART_UNSIGNED_ZEROS is that of the values in the file", test_zeros_checksum) &
+      ]
+end subroutine collect_checksum_tests
 
 !> Allocate the arrays of a set of fields with the sizes of the grid, and set them to zero
 subroutine alloc_fields(F, G, nk)
@@ -154,8 +166,10 @@ subroutine register_fields(F, CS, fx, mandatory)
   call register_restart_pair(F%u3, F%v3, vu3, vv3, mandatory, CS, conversion=fx%US%L_T_to_m_s)
   call register_restart_field(F%prof, "prof", mandatory, CS, units="m", conversion=fx%US%Z_to_m)
   call register_restart_field(F%s0, "s0d", mandatory, CS, units="s", conversion=fx%US%T_to_s)
-  ! save_restart only passes the extra axes of the last field of a file on to the file, so the fields with extra
-  ! axes are registered last, with the field that has both of the axes at the very end.
+  ! save_restart only passes the extra axes of the last field of a file on to the file, and it stops with a FATAL
+  ! error ("Unable to find a match for dimension cat") if a field with extra axes is followed by one without
+  ! (#298).  So that the other tests can run, the fields with extra axes are registered last, with
+  ! the field that has both of the axes at the very end.  This is a workaround, not the intended behavior.
   call register_restart_field(F%e3, "e3d", mandatory, CS, units="1", extra_axes=ex(1:1))
   call register_restart_field(F%t4, "t4d", mandatory, CS, units="1", extra_axes=ex)
   call delete_axis_info(ex)
@@ -301,8 +315,8 @@ subroutine test_rotated(error)
   type(rst_fields), target :: F1, F2
   type(time_type) :: t_read
   character(len=*), parameter :: fn = "rst_rotated.nc"
-  integer :: nk, rh(4), ru(4), rv(4), i, j, k, n
-  real, allocatable :: want(:)
+  integer :: nk, rh(4), ru(4), rv(4), i, j, k, m, n
+  real, allocatable :: want(:) ! The values expected in the file [various]
 
   call test_fixture_init(fx, "rst_rotated", [character(len=60) :: 'RESTARTFILE = rst_rotated', &
                          'ROTATE_INDEX = True', 'INDEX_TURNS = 2'])
@@ -338,6 +352,12 @@ subroutine test_rotated(error)
     n = n + 1 ; want(n) = fv(G%isd + G%ied - i, G%jsd + G%jed - j, k, 4.0)
   enddo ; enddo ; enddo
   call check_var(error, fn, "h3d", [4, 3, nk, 1], want)
+  ! A 4-d field is rotated in the horizontal, and its extra axes are unchanged
+  deallocate(want) ; allocate(want(12*6)) ; n = 0
+  do m=1,3 ; do k=1,2 ; do j=rh(3),rh(4) ; do i=rh(1),rh(2)
+    n = n + 1 ; want(n) = fv4(G%isd + G%ied - i, G%jsd + G%jed - j, k, m, 9.0)
+  enddo ; enddo ; enddo ; enddo
+  call check_var(error, fn, "t4d", [4, 3, 2, 3, 1], want)
 
   call restart_init(fx%PF, CS2)
   call register_fields(F2, CS2, fx, .true.)
@@ -386,7 +406,13 @@ subroutine test_registry(error)
   before_set = query_initialized(c2, "nobody", CS)
   call check(error, before_set, .false., more="an unknown name and array are not initialized")
 
-  ! Fields can be registered again after the registry is locked and then unlocked
+  ! Fields can be registered again after the registry is locked and then unlocked.  The protections of the registry
+  ! and of restore_state all end in a FATAL error, which stops this program because MOM_infra_init has started MPI:
+  ! registering a field while the registry is locked, restoring from a file with a field that is registered as
+  ! obsolete, restoring without a mandatory field, and a checksum that does not match.  They cannot be tested here,
+  ! and the lock is not visible from outside the module, so only the unlocking is tested.  Each of the four was
+  ! checked to stop with its FATAL error in a separate program; a driver that checks the exit status of such cases
+  ! would need a rule of its own in .testing/Makefile.
   call restart_registry_lock(CS)
   call restart_registry_lock(CS, unlocked=.true.)
   call register_restart_field(c1, "c1", .false., CS, hor_grid='1', z_grid='1', units="1")
@@ -439,13 +465,15 @@ subroutine test_files(error)
   call check(error, restart_files_exist('F', './', G, CSn), .false., more="no restart files exist before saving with F")
   call restart_end(CSn)
 
-  ! Two files, the second with the numbered suffix of the first.  The second is saved a day later.
+  ! Two files, the second with the numbered suffix of the first.  The second is saved a day later, and it also has
+  ! a2d, with other values, so that a field that is in both files is read from the first one in the list.
   call restart_init(fx%PF, CSa, restart_root="rst_files")
   call register_restart_field(Fa%a2, "a2d", .true., CSa, units="m", conversion=fx%US%Z_to_m, hor_grid='h', z_grid='1')
   call register_restart_field(Fa%s0, "s0d", .true., CSa, units="s", conversion=fx%US%T_to_s)
   call save_restart('./', set_time(43200, 3), G, CSa)
   call restart_init(fx%PF, CSb, restart_root="rst_files_1")
   call register_restart_field(Fb%h3, "h3d", .true., CSb, units="m", conversion=fx%GV%H_to_MKS)
+  call register_restart_field(Fb%a2, "a2d", .true., CSb, units="m", conversion=fx%US%Z_to_m, hor_grid='h', z_grid='1')
   call save_restart('./', set_time(43200, 4), G, CSb, GV=fx%GV)
   call check(error, file_exists("rst_files.nc"), .true., more="the first restart file exists")
   call check(error, file_exists("rst_files_1.nc"), .true., more="the second restart file exists")
@@ -464,7 +492,8 @@ subroutine test_files(error)
   call register_restart_field(Fr%s0, "s0d", .true., CSr, units="s", conversion=fx%US%T_to_s)
   call register_restart_field(Fr%h3, "h3d", .true., CSr, units="m", conversion=fx%GV%H_to_MKS)
   call restore_state('F', './', t_read, G, CSr)
-  call check(error, nd2(Fr%a2, Fa%a2, rh) + nd3(Fr%h3, Fb%h3, rh), 0, more="fields restored from two files, bitwise")
+  call check(error, nd2(Fr%a2, Fa%a2, rh) + nd3(Fr%h3, Fb%h3, rh), 0, &
+             more="fields restored from two files, a2d from the first, bitwise")
   call check(error, Fr%s0 == Fa%s0, .true., more="the scalar restored from the first file")
   call check_real(error, time_type_to_real(t_read), 302400.0, more="the time is that of the first file [s]", thr=0.0)
   call check(error, query_initialized("h3d", CSr), .true., more="the field of the second file is initialized")
@@ -477,7 +506,9 @@ subroutine test_files(error)
   call register_restart_field(Fr%s0, "s0d", .true., CSr, units="s", conversion=fx%US%T_to_s)
   call register_restart_field(Fr%h3, "h3d", .true., CSr, units="m", conversion=fx%GV%H_to_MKS)
   call restore_state('rst_files_1.nc rst_files', './', t_read, G, CSr)
-  call check(error, nd2(Fr%a2, Fa%a2, rh) + nd3(Fr%h3, Fb%h3, rh), 0, more="fields restored from named files, bitwise")
+  call check(error, nd2(Fr%a2, Fb%a2, rh) + nd3(Fr%h3, Fb%h3, rh), 0, &
+             more="fields restored from named files, a2d from the first named one, bitwise")
+  call check(error, Fr%s0 == Fa%s0, .true., more="the scalar restored from the second named file")
   call check_real(error, time_type_to_real(t_read), 388800.0, &
              more="the time is that of the first named file [s]", thr=0.0)
   call restart_end(CSr) ; call restart_end(CSa) ; call restart_end(CSb)
@@ -535,6 +566,14 @@ subroutine test_only_read(error)
   call only_read_from_restarts(u3, v3, "u3d", "v3d", G, CSr, directory="./", success=ok)
   call check(error, ok, .true., more="a pair of variables is found")
   call check(error, nbad3(u3, ru, 6.0, 1.0) + nbad3(v3, rv, 7.0, 1.0), 0, more="a pair of velocity components, bitwise")
+  u3(:,:,:) = 0.0 ; v3(:,:,:) = 0.0
+  call only_read_from_restarts(u3, v3, "u3d", "v3d", G, CSr, directory="./", success=ok, scale=2.0)
+  call check(error, ok, .true., more="a pair of variables is found when read with a scale")
+  call check(error, nbad3(u3, ru, 6.0, 2.0) + nbad3(v3, rv, 7.0, 2.0), 0, &
+             more="a pair of velocity components read with a scale of 2, bitwise")
+  ! On one PE every restart file is a global file, so this cannot check that the first of a pair is read with the
+  ! kind of its own file (only_read_restart_pair_3d passes global_b for both).  With decomposed files on two PEs
+  ! only_read_from_restarts does not find the variables at all with the FMS2 infrastructure (#299).
 
   ! The same variable read as a pair at the tracer points and at the corners, with the codes of the staggering
   allocate(pa(G%isd:G%ied, G%jsd:G%jed, nk), source=0.0) ; allocate(pb, source=pa)
@@ -569,75 +608,84 @@ subroutine test_checksums(error)
   type(test_fixture_type), target :: fx
   type(ocean_grid_type), pointer :: G => NULL()
   type(MOM_restart_CS), pointer :: CS => NULL(), CSr => NULL()
-  real, allocatable, target :: a2(:,:), v2(:,:), h3(:,:,:), a2r(:,:), v2r(:,:), h3r(:,:,:)
-  real, allocatable :: vm(:,:), am(:,:), hm(:,:,:)
+  real, allocatable, target :: a2(:,:), a2r(:,:) ! Fields at tracer points that are saved and restored [Z ~> m]
+  real, allocatable, target :: u2(:,:), u2r(:,:) ! Fields at u-points that are saved and restored [L T-1 ~> m s-1]
+  real, allocatable, target :: v2(:,:), v2r(:,:) ! Fields at v-points that are saved and restored [L T-1 ~> m s-1]
+  real, allocatable, target :: h3(:,:,:)  ! A layer field that is saved [H ~> m or kg m-2]
+  real, allocatable :: am(:,:,:), hm(:,:,:) ! The values of a2 and h3 in the compute domain in MKS units [m]
+  type(vardesc) :: vu, vv
   type(time_type) :: t_read
-  character(len=16) :: want
-  character(len=:), allocatable :: val
+  character(len=:), allocatable :: chk_a, chk_b ! The checksums of a field in two files
   character(len=*), parameter :: fa = "rst_chk_a.nc", fb = "rst_chk_b.nc", fc = "rst_chk_c.nc"
-  integer :: nk, rh(4), rv(4), i, j, k, ncid, vid, ierr, j0
-  logical :: found
+  integer :: nk, rh(4), ru(4), rv(4), i, j, k, ncid, vid, ierr
+  logical :: found_a, found_b
 
   call test_fixture_init(fx, "rst_chk_a", [character(len=60) :: 'RESTARTFILE = rst_chk_a'])
-  call remove_files([character(len=40) :: &
-    "rst_chk_a.nc", &
-    "rst_chk_b.nc", &
-    "rst_chk_c.nc"])
-  G => fx%G ; nk = fx%GV%ke ; rh = crange(G, CENTER) ; rv = crange(G, NORTH_FACE)
-  allocate(a2(G%isd:G%ied, G%jsd:G%jed), v2(G%isd:G%ied, G%JsdB:G%JedB), h3(G%isd:G%ied, G%jsd:G%jed, nk))
-  call fill2(a2, 0.0, fx%US%m_to_Z) ; call fill2(v2, 3.0, fx%US%m_s_to_L_T) ; call fill3(h3, 4.0, 1.0 / fx%GV%H_to_MKS)
-  ! The checksums sum over the 1-based indices from jsc-jsd+1 to jec-jsd+1 of the array that is registered, which for a
-  ! v-point array that starts at JsdB is the rows j0 to j0+2 here, and with symmetric checksums also the row before.
-  j0 = G%JsdB + (G%jsc - G%jsd)
-  allocate(am(4,3), hm(4,3,nk), vm(4,3))
+  call remove_files([character(len=40) :: fa, fb, fc])
+  G => fx%G ; nk = fx%GV%ke ; rh = crange(G, CENTER) ; ru = crange(G, EAST_FACE) ; rv = crange(G, NORTH_FACE)
+  allocate(a2(G%isd:G%ied, G%jsd:G%jed), h3(G%isd:G%ied, G%jsd:G%jed, nk))
+  allocate(u2(G%IsdB:G%IedB, G%jsd:G%jed), v2(G%isd:G%ied, G%JsdB:G%JedB))
+  call fill2(a2, 0.0, fx%US%m_to_Z) ; call fill3(h3, 4.0, 1.0 / fx%GV%H_to_MKS)
+  call fill2(u2, 2.0, fx%US%m_s_to_L_T) ; call fill2(v2, 3.0, fx%US%m_s_to_L_T)
+  allocate(am(4,3,1), hm(4,3,nk))
   do j=1,3 ; do i=1,4
-    am(i,j) = fv(rh(1)+i-1, rh(3)+j-1, 0, 0.0) ; vm(i,j) = fv(rh(1)+i-1, j0+j-1, 0, 3.0)
+    am(i,j,1) = fv(rh(1)+i-1, rh(3)+j-1, 0, 0.0)
     do k=1,nk ; hm(i,j,k) = fv(rh(1)+i-1, rh(3)+j-1, k, 4.0) ; enddo
   enddo ; enddo
+  vu = var_desc("u2d", units="m s-1", hor_grid='u', z_grid='1')
+  vv = var_desc("v2d", units="m s-1", hor_grid='v', z_grid='1')
 
   call restart_init(fx%PF, CS)
   call register_restart_field(a2, "a2d", .true., CS, units="m", conversion=fx%US%Z_to_m, hor_grid='h', z_grid='1')
-  call register_restart_field(v2, "v2d", .true., CS, units="m s-1", &
-             conversion=fx%US%L_T_to_m_s, hor_grid='v', z_grid='1')
+  call register_restart_pair(u2, v2, vu, vv, .true., CS, conversion=fx%US%L_T_to_m_s)
   call register_restart_field(h3, "h3d", .true., CS, units="m", conversion=fx%GV%H_to_MKS)
   call save_restart('./', set_time(0, 1), G, CS, GV=fx%GV)
   call restart_end(CS)
-  write(want, '(Z16)') field_checksum(am)
-  call read_attribute(fa, "checksum", val, varname="a2d", found=found)
-  call check(error, found .and. (trim(adjustl(val)) == trim(adjustl(want))), .true., &
-             more="stored checksum of a 2-d field")
-  write(want, '(Z16)') field_checksum(hm)
-  call read_attribute(fa, "checksum", val, varname="h3d", found=found)
-  call check(error, found .and. (trim(adjustl(val)) == trim(adjustl(want))), .true., &
-             more="stored checksum of a 3-d field")
-  write(want, '(Z16)') field_checksum(vm)
-  call read_attribute(fa, "checksum", val, varname="v2d", found=found)
-  call check(error, found .and. (trim(adjustl(val)) == trim(adjustl(want))), .true., &
-             more="stored checksum of a v-point field covers the rows from jsc-jsd+1")
+  call check_checksum(error, fa, "a2d", am)
+  call check_checksum(error, fa, "h3d", hm)
+  ! With symmetric memory the checksums of the fields at u- and v-points are one row off (#296),
+  ! so they are not checked here.  The intended values are checked by test_MOM_restart_checksums, which fails until
+  ! this is fixed.
   call test_fixture_end(fx)
 
-  ! With symmetric checksums the southern edge of a field at v-points, which is not reentrant, is also included
+  ! With symmetric checksums the western edge of a field at u-points and the southern edge of a field at v-points,
+  ! which are not reentrant here, are also included, so their checksums change.
   call test_fixture_init(fx, "rst_chk_b", [character(len=60) :: 'RESTARTFILE = rst_chk_b', &
-                         'RESTART_SYMMETRIC_CHECKSUMS = True'])
+                         'RESTART_SYMMETRIC_CHECKSUMS = True', 'REENTRANT_X = False'])
   call restart_init(fx%PF, CS)
   call register_restart_field(a2, "a2d", .true., CS, units="m", conversion=fx%US%Z_to_m, hor_grid='h', z_grid='1')
-  call register_restart_field(v2, "v2d", .true., CS, units="m s-1", &
-             conversion=fx%US%L_T_to_m_s, hor_grid='v', z_grid='1')
+  call register_restart_pair(u2, v2, vu, vv, .true., CS, conversion=fx%US%L_T_to_m_s)
   call save_restart('./', set_time(0, 1), G, CS, GV=fx%GV)
   call restart_end(CS)
-  deallocate(vm) ; allocate(vm(4,4))
-  do j=1,4 ; do i=1,4 ; vm(i,j) = fv(rh(1)+i-1, j0+j-2, 0, 3.0) ; enddo ; enddo
-  write(want, '(Z16)') field_checksum(vm)
-  call read_attribute(fb, "checksum", val, varname="v2d", found=found)
-  call check(error, found .and. (trim(adjustl(val)) == trim(adjustl(want))), .true., &
-             more="with symmetric checksums the stored checksum of a v-point field includes the southern edge")
-  write(want, '(Z16)') field_checksum(am)
-  call read_attribute(fb, "checksum", val, varname="a2d", found=found)
-  call check(error, found .and. (trim(adjustl(val)) == trim(adjustl(want))), .true., &
-             more="with symmetric checksums the checksum of a tracer-point field is unchanged")
+  call check_checksum(error, fb, "a2d", am)
+  call read_attribute(fa, "checksum", chk_a, varname="u2d", found=found_a)
+  call read_attribute(fb, "checksum", chk_b, varname="u2d", found=found_b)
+  call check(error, found_a .and. found_b, .true., more="the checksums of u2d are in both files")
+  if (found_a .and. found_b) call check(error, trim(adjustl(chk_a)) /= trim(adjustl(chk_b)), .true., &
+                                        more="symmetric checksums change the checksum of a u-point field")
+  call read_attribute(fa, "checksum", chk_a, varname="v2d", found=found_a)
+  call read_attribute(fb, "checksum", chk_b, varname="v2d", found=found_b)
+  call check(error, found_a .and. found_b, .true., more="the checksums of v2d are in both files")
+  if (found_a .and. found_b) call check(error, trim(adjustl(chk_a)) /= trim(adjustl(chk_b)), .true., &
+                                        more="symmetric checksums change the checksum of a v-point field")
+
+  ! The file is restored with the checksums required.  The halos are not read, and the checksums of u and v cover a
+  ! halo row (#296), which stops restore_state with a FATAL error unless the halos hold the
+  ! values that were saved.  So the arrays start as copies of the saved ones with the compute domain set to zero.
+  allocate(a2r, mold=a2) ; a2r(:,:) = 0.0
+  allocate(u2r, source=u2) ; u2r(ru(1):ru(2),ru(3):ru(4)) = 0.0
+  allocate(v2r, source=v2) ; v2r(rv(1):rv(2),rv(3):rv(4)) = 0.0
+  call restart_init(fx%PF, CSr)
+  call register_restart_field(a2r, "a2d", .true., CSr, units="m", conversion=fx%US%Z_to_m, hor_grid='h', z_grid='1')
+  call register_restart_pair(u2r, v2r, vu, vv, .true., CSr, conversion=fx%US%L_T_to_m_s)
+  call restore_state('r', './', t_read, G, CSr)
+  call check(error, nd2(a2r, a2, rh) + nd2(u2r, u2, ru) + nd2(v2r, v2, rv), 0, &
+             more="fields restored with symmetric checksums, bitwise")
+  call restart_end(CSr)
   call test_fixture_end(fx)
 
-  ! A value in the file is changed, which is not noticed if the checksums are not required
+  ! A value in the file is changed, which is not noticed if the checksums are not required.  If they are required,
+  ! restore_state stops with a FATAL error, which cannot be tested in this program (see test_registry).
   call test_fixture_init(fx, "rst_chk_c", [character(len=60) :: 'RESTARTFILE = rst_chk_c', &
                          'RESTART_CHECKSUMS_REQUIRED = False'])
   call restart_init(fx%PF, CS)
@@ -645,16 +693,19 @@ subroutine test_checksums(error)
   call save_restart('./', set_time(0, 1), G, CS, GV=fx%GV)
   call restart_end(CS)
   ierr = nf90_open(fc, nf90_write, ncid)
+  call check(error, ierr, nf90_noerr, more="the file of the checksum test is opened to be changed")
   ierr = nf90_inq_varid(ncid, "a2d", vid)
+  call check(error, ierr, nf90_noerr, more="a2d is found in the file to be changed")
   ierr = nf90_put_var(ncid, vid, [999.0], start=[2, 2, 1], count=[1, 1, 1])
+  call check(error, ierr, nf90_noerr, more="a value of a2d is changed in the file")
   ierr = nf90_close(ncid)
-  allocate(a2r, mold=a2) ; a2r(:,:) = 0.0
+  call check(error, ierr, nf90_noerr, more="the changed file is closed")
+  a2r(:,:) = 0.0
   call restart_init(fx%PF, CSr)
   call register_restart_field(a2r, "a2d", .true., CSr, units="m", conversion=fx%US%Z_to_m, hor_grid='h', z_grid='1')
   call restore_state('r', './', t_read, G, CSr)
   call check_real(error, a2r(rh(1)+1, rh(3)+1), 999.0*fx%US%m_to_Z, &
-             more="the changed value is read when checksums are not required", &
-                  thr=0.0)
+                  more="the changed value is read when checksums are not required", thr=0.0)
   call check_real(error, a2r(rh(1), rh(3)), a2(rh(1), rh(3)), more="a value that is not changed is read", thr=0.0)
   call restart_end(CSr)
   call test_fixture_end(fx)
@@ -680,8 +731,8 @@ subroutine copy_case(error, turn)
   integer :: nk, rh(4), ru(4), rv(4), i, j, k, nbad
 
   block
-    call test_fixture_init(fx, "rst_copy", [character(len=60) :: 'RESTARTFILE = rst_copy', &
-                           'ROTATE_INDEX = '//merge('True ', 'False', turn == 2), 'INDEX_TURNS = 2'])
+    call test_fixture_init(fx, "rst_copy", ([character(len=60) :: 'RESTARTFILE = rst_copy', &
+                           'ROTATE_INDEX = '//merge('True ', 'False', turn == 2), 'INDEX_TURNS = 2']))
     G => fx%G ; nk = fx%GV%ke
     rh = crange(G, CENTER) ; ru = crange(G, EAST_FACE) ; rv = crange(G, NORTH_FACE)
     call alloc_fields(F, G, nk) ; call fill_fields(F, fx, 0.0)
@@ -759,17 +810,19 @@ subroutine test_optional(error)
   call register_fields(F1, CS, fx, .true.)
   call save_restart('./', set_time(0, 1), G, CS, GV=fx%GV)
 
-  ! Only some of the fields of the file are registered, and an additional one that is not mandatory is not in the file
+  ! Only some of the fields of the file are registered, and an additional one that is not mandatory is not in the file.
+  ! The names are matched without regard to case, so a2d is registered as A2D.
   allocate(extra(G%isd:G%ied, G%jsd:G%jed)) ; extra(:,:) = -7.0
   call restart_init(fx%PF, CSr)
-  call register_restart_field(F2%a2, "a2d", .true., CSr, units="m", conversion=fx%US%Z_to_m, hor_grid='h', z_grid='1')
+  call register_restart_field(F2%a2, "A2D", .true., CSr, units="m", conversion=fx%US%Z_to_m, hor_grid='h', z_grid='1')
   call register_restart_field(F2%h3, "h3d", .true., CSr, units="m", conversion=fx%GV%H_to_MKS)
   call register_restart_field(extra, "not_in_file", .false., CSr, units="1", hor_grid='h', z_grid='1')
   call register_restart_field_as_obsolete("a_retired_field", "a2d", CSr)
   call restore_state('r', './', t_read, G, CSr)
   call check(error, nd2(F2%a2, F1%a2, rh) + nd3(F2%h3, F1%h3, rh), 0, &
              more="the registered fields are restored, bitwise")
-  call check(error, query_initialized("a2d", CSr), .true., more="a registered field of the file is initialized")
+  call check(error, query_initialized("A2D", CSr), .true., &
+             more="a registered field of the file is initialized, with its name in another case")
   call check(error, query_initialized("not_in_file", CSr), .false., &
              more="a field that is not mandatory and not in the file")
   call check_real(error, extra(rh(1),rh(3)), -7.0, more="a field that is not in the file is not changed", thr=0.0)
@@ -787,7 +840,7 @@ subroutine test_names_and_parallel(error)
   type(MOM_restart_CS), pointer :: CS => NULL(), CSr => NULL()
   type(rst_fields), target :: F1, F2
   type(time_type) :: t_save, t_read
-  real, allocatable :: vals(:)
+  real, allocatable :: vals(:) ! The values of a variable in a file [m]
   integer :: nk, rh(4), nfiles, cal, i
   integer, allocatable :: dims(:)
 
@@ -796,6 +849,7 @@ subroutine test_names_and_parallel(error)
     "rst_names.nc", &
     "rst_names_Y2001_D064_S21600.nc", &
     "rst_names_other.nc", &
+    "rst_signed.nc", &
     "rst_zeros.nc"])
   G => fx%G ; nk = fx%GV%ke ; rh = crange(G, CENTER)
   call alloc_fields(F1, G, nk) ; call alloc_fields(F2, G, nk)
@@ -824,16 +878,37 @@ subroutine test_names_and_parallel(error)
   call restart_end(CS) ; call restart_end(CSr)
   call test_fixture_end(fx)
 
-  ! Negative zeros are only written as zeros without a sign if RESTART_UNSIGNED_ZEROS is set
-  call test_fixture_init(fx, "rst_zeros", [character(len=60) :: 'RESTARTFILE = rst_zeros', &
-                         'RESTART_UNSIGNED_ZEROS = True'])
+  ! By default a negative zero keeps its sign in the file, and when it is restored
+  call test_fixture_init(fx, "rst_signed", [character(len=60) :: 'RESTARTFILE = rst_signed'])
   F1%a2(rh(1),rh(3)) = sign(0.0, -1.0) ; F1%a2(rh(1)+1,rh(3)) = 2.0
   call restart_init(fx%PF, CS)
-  call register_restart_field(F1%a2, "a2d", .true., CS, units="m", hor_grid='h', z_grid='1')
+  call register_restart_field(F1%a2, "a2d", .true., CS, units="m", conversion=fx%US%Z_to_m, hor_grid='h', z_grid='1')
+  call save_restart('./', set_time(0, 1), G, CS, GV=fx%GV)
+  call read_raw("rst_signed.nc", "a2d", vals, dims)
+  call check(error, count([(is_neg_zero(vals(i)), i=1,size(vals))]), 1, &
+             more="a negative zero keeps its sign in the file by default")
+  F2%a2(:,:) = 1.0
+  call restart_init(fx%PF, CSr)
+  call register_restart_field(F2%a2, "a2d", .true., CSr, units="m", conversion=fx%US%Z_to_m, hor_grid='h', z_grid='1')
+  call restore_state('r', './', t_read, G, CSr)
+  call check(error, is_neg_zero(F2%a2(rh(1),rh(3))), .true., more="a negative zero is restored with its sign")
+  call check(error, nd2(F2%a2, F1%a2, rh), 0, more="a field with a negative zero is restored, bitwise")
+  call restart_end(CS) ; call restart_end(CSr)
+  call test_fixture_end(fx)
+
+  ! Negative zeros are only written as zeros without a sign if RESTART_UNSIGNED_ZEROS is set.  The checksum in the
+  ! file is that of the values with the negative zeros, so restoring this file stops with a FATAL error
+  ! (#297).  It is not restored here; test_MOM_restart_checksums checks its checksum.
+  call test_fixture_init(fx, "rst_zeros", [character(len=60) :: 'RESTARTFILE = rst_zeros', &
+                         'RESTART_UNSIGNED_ZEROS = True'])
+  call restart_init(fx%PF, CS)
+  call register_restart_field(F1%a2, "a2d", .true., CS, units="m", conversion=fx%US%Z_to_m, hor_grid='h', z_grid='1')
   call save_restart('./', set_time(0, 1), G, CS, GV=fx%GV)
   call read_raw("rst_zeros.nc", "a2d", vals, dims)
+  call check(error, size(vals), 12, more="the number of values of a2d in the file with RESTART_UNSIGNED_ZEROS")
   call check(error, count([(is_neg_zero(vals(i)), i=1,size(vals))]), 0, &
              more="no negative zeros in the file with RESTART_UNSIGNED_ZEROS")
+  call check(error, count(vals == 0.0), 1, more="the negative zero is written as a zero")
   call restart_end(CS)
   call test_fixture_end(fx)
 end subroutine test_names_and_parallel
@@ -932,8 +1007,11 @@ subroutine test_far_years_and_pes(error)
   call test_fixture_end(fx)
 end subroutine test_far_years_and_pes
 
-!> Restart files written with the layout of the IO PEs are found and restored.  With one PE the file has the usual
-!! name with the number of the PE, and the contents are those of the fields.
+!> Restart files that are saved and restored with PARALLEL_RESTARTFILES set.  This program runs on one PE, whose
+!! I/O domain has only that PE, so the file has the usual name without the number of a PE, and restore_state finds
+!! it as a global file.  Only the parameter is exercised: the search for decomposed files in restore_state is not
+!! reached, and writing a single file whatever the parameter says would also pass.  Decomposed files need more than
+!! one PE and an IO_LAYOUT with more than one I/O domain.
 subroutine test_parallel_files(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -952,11 +1030,12 @@ subroutine test_parallel_files(error)
   call restart_init(fx%PF, CS)
   call register_fields(F1, CS, fx, .true.)
   call save_restart('./', set_time(0, 4), G, CS, GV=fx%GV)
-  call check(error, restart_files_exist('r', './', G, CS), .true., more="restart files of each PE are found")
+  call check(error, file_exists("rst_parallel.nc"), .true., more="on one PE the file has the usual name")
+  call check(error, restart_files_exist('r', './', G, CS), .true., more="the restart files are found")
   call restart_init(fx%PF, CSr)
   call register_fields(F2, CSr, fx, .true.)
   call restore_state('r', './', t_read, G, CSr)
-  call check(error, ndiff_fields(F1, F2, G), 0, more="fields saved in files of each PE are restored, bitwise")
+  call check(error, ndiff_fields(F1, F2, G), 0, more="fields saved with PARALLEL_RESTARTFILES are restored, bitwise")
   call restart_end(CS) ; call restart_end(CSr)
   call remove_files([character(len=40) :: "rst_parallel.nc"])
   call test_fixture_end(fx)
@@ -978,7 +1057,7 @@ subroutine test_pair_4d(error)
   integer :: ru(4), rv(4), i, j, k, m, nbad
 
   call test_fixture_init(fx, "rst_pair4", [character(len=60) :: 'RESTARTFILE = rst_pair4'])
-  call remove_files([character(len=40) :: fn])
+  call remove_files(([character(len=40) :: fn]))
   G => fx%G ; ru = crange(G, EAST_FACE) ; rv = crange(G, NORTH_FACE)
   allocate(u4(G%IsdB:G%IedB, G%jsd:G%jed, 2, 3), source=0.0)
   allocate(v4(G%isd:G%ied, G%JsdB:G%JedB, 2, 3), source=0.0)
@@ -1020,8 +1099,106 @@ subroutine test_pair_4d(error)
              more="both of the 4-d pair are initialized")
   call delete_axis_info(ex)
   call restart_end(CS1) ; call restart_end(CS2)
-  call remove_files([character(len=40) :: fn])
+  call remove_files(([character(len=40) :: fn]))
   call test_fixture_end(fx)
 end subroutine test_pair_4d
+
+!> The values of the pattern of the tests over a range of indices, as a 3-d array with one level [a]
+function pattern3(is, ie, js, je, off) result(vals)
+  integer, intent(in) :: is  !< The first index in i
+  integer, intent(in) :: ie  !< The last index in i
+  integer, intent(in) :: js  !< The first index in j
+  integer, intent(in) :: je  !< The last index in j
+  real,    intent(in) :: off !< The offset of the pattern [a]
+  real :: vals(ie-is+1, je-js+1, 1) !< The values of the pattern [a]
+  integer :: i, j
+
+  do j=js,je ; do i=is,ie ; vals(i-is+1, j-js+1, 1) = fv(i, j, 0, off) ; enddo ; enddo
+end function pattern3
+
+!> Test that the checksums of fields at u-, v- and q-points cover the faces that belong to the compute domain:
+!! the eastern and northern faces of its cells, I=isc..iec and J=jsc..jec, as with non-symmetric memory, and with
+!! RESTART_SYMMETRIC_CHECKSUMS also the western and southern edges of a domain that is not reentrant.  With
+!! symmetric memory the ranges are one row too far west and south (#296), so this fails.
+subroutine test_staggered_checksums(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(ocean_grid_type), pointer :: G => NULL()
+  type(MOM_restart_CS), pointer :: CS => NULL()
+  real, allocatable, target :: u2(:,:), v2(:,:) ! Fields at u- and v-points [L T-1 ~> m s-1]
+  real, allocatable, target :: q2(:,:) ! A field at corners [nondim]
+  type(vardesc) :: vu, vv
+  character(len=*), parameter :: fa = "rst_stagger_a.nc", fb = "rst_stagger_b.nc"
+  integer :: isc, iec, jsc, jec, isw, jss
+
+  call test_fixture_init(fx, "rst_stagger_a", [character(len=60) :: 'RESTARTFILE = rst_stagger_a'])
+  call remove_files([character(len=40) :: fa, fb])
+  G => fx%G ; isc = G%isc ; iec = G%iec ; jsc = G%jsc ; jec = G%jec
+  allocate(u2(G%IsdB:G%IedB, G%jsd:G%jed), v2(G%isd:G%ied, G%JsdB:G%JedB), q2(G%IsdB:G%IedB, G%JsdB:G%JedB))
+  call fill2(u2, 2.0, fx%US%m_s_to_L_T) ; call fill2(v2, 3.0, fx%US%m_s_to_L_T) ; call fill2(q2, 1.0, 1.0)
+  vu = var_desc("u2d", units="m s-1", hor_grid='u', z_grid='1')
+  vv = var_desc("v2d", units="m s-1", hor_grid='v', z_grid='1')
+
+  call restart_init(fx%PF, CS)
+  call register_restart_pair(u2, v2, vu, vv, .true., CS, conversion=fx%US%L_T_to_m_s)
+  call register_restart_field(q2, "q2d", .true., CS, units="1", hor_grid='q', z_grid='1')
+  call save_restart('./', set_time(0, 1), G, CS)
+  call restart_end(CS)
+  call check_checksum(error, fa, "u2d", pattern3(isc, iec, jsc, jec, 2.0))
+  call check_checksum(error, fa, "v2d", pattern3(isc, iec, jsc, jec, 3.0))
+  call check_checksum(error, fa, "q2d", pattern3(isc, iec, jsc, jec, 1.0))
+  call test_fixture_end(fx)
+
+  ! The western and southern edges are added on the PEs that have them
+  call test_fixture_init(fx, "rst_stagger_b", [character(len=60) :: 'RESTARTFILE = rst_stagger_b', &
+                         'RESTART_SYMMETRIC_CHECKSUMS = True', 'REENTRANT_X = False'])
+  isw = isc ; if (isc + G%idg_offset == 1) isw = isc - 1
+  jss = jsc ; if (jsc + G%jdg_offset == 1) jss = jsc - 1
+  call restart_init(fx%PF, CS)
+  call register_restart_pair(u2, v2, vu, vv, .true., CS, conversion=fx%US%L_T_to_m_s)
+  call register_restart_field(q2, "q2d", .true., CS, units="1", hor_grid='q', z_grid='1')
+  call save_restart('./', set_time(0, 1), G, CS)
+  call restart_end(CS)
+  call check_checksum(error, fb, "u2d", pattern3(isw, iec, jsc, jec, 2.0))
+  call check_checksum(error, fb, "v2d", pattern3(isc, iec, jss, jec, 3.0))
+  call check_checksum(error, fb, "q2d", pattern3(isw, iec, jss, jec, 1.0))
+  call remove_files([character(len=40) :: fa, fb])
+  call test_fixture_end(fx)
+end subroutine test_staggered_checksums
+
+!> Test that the checksum of a field written with RESTART_UNSIGNED_ZEROS is that of the values in the file, which
+!! have no negative zeros.  It is that of the values with their negative zeros (#297), so this
+!! fails, and restoring the file stops with a FATAL error.
+subroutine test_zeros_checksum(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(ocean_grid_type), pointer :: G => NULL()
+  type(MOM_restart_CS), pointer :: CS => NULL()
+  real, allocatable, target :: a2(:,:) ! A field at tracer points [Z ~> m]
+  real, allocatable :: vals(:) ! The values of a2d in the file [m]
+  integer, allocatable :: dims(:)
+  character(len=*), parameter :: fn = "rst_zeros_chk.nc"
+  integer :: i
+
+  call test_fixture_init(fx, "rst_zeros_chk", [character(len=60) :: 'RESTARTFILE = rst_zeros_chk', &
+                         'RESTART_UNSIGNED_ZEROS = True'])
+  call remove_files([character(len=40) :: fn])
+  G => fx%G
+  allocate(a2(G%isd:G%ied, G%jsd:G%jed))
+  call fill2(a2, 0.0, fx%US%m_to_Z)
+  a2(G%isc,G%jsc) = sign(0.0, -1.0)
+  call restart_init(fx%PF, CS)
+  call register_restart_field(a2, "a2d", .true., CS, units="m", conversion=fx%US%Z_to_m, hor_grid='h', z_grid='1')
+  call save_restart('./', set_time(0, 1), G, CS)
+  call restart_end(CS)
+  call read_raw(fn, "a2d", vals, dims)
+  call check(error, size(dims), 3, more="a2d is read from the file with RESTART_UNSIGNED_ZEROS")
+  if (size(dims) == 3) then
+    call check(error, count([(is_neg_zero(vals(i)), i=1,size(vals))]), 0, more="no negative zeros in the file")
+    call check_checksum(error, fn, "a2d", reshape(vals, [dims(1), dims(2), 1]))
+  endif
+  call remove_files([character(len=40) :: fn])
+  call test_fixture_end(fx)
+end subroutine test_zeros_checksum
 
 end module MOM_restart_tests

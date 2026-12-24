@@ -24,7 +24,11 @@ subroutine collect_tests(tests)
     new_unittest("uniform stratification modes", test_uniform_stratification_modes), &
     new_unittest("near extremum column convergence", test_near_extremum_column), &
     new_unittest("tridiagonal solver with a lambda that is an exact pole", test_tdma6_exact_pole), &
-    new_unittest("determinant rescaling leaves the ratio of det to ddet", test_det_rescaling) ]
+    new_unittest("tridiagonal solver with 5 rows and a zero pivot in row 3", test_tdma6_five_rows), &
+    new_unittest("determinant rescaling leaves the ratio of det to ddet", test_det_rescaling), &
+    new_unittest("determinant of an uneven matrix agrees with its pivots", test_det_uneven_matrix), &
+    new_unittest("determinant rescaling with nonzero off-diagonals", test_det_rescaling_offdiag), &
+    new_unittest("roots of an uneven column agree with the pivot count", test_uneven_column_roots) ]
 end subroutine collect_tests
 
 !> Check the edge cases of a single bracketed Newton-bisection step.
@@ -68,11 +72,14 @@ subroutine test_newton_step_edge_cases(error)
   call check_real(error, lam_n, 1.2, more="1e (interior Newton) lam_n", thr=tol_num)
   call check_real(error, dlam, 0.2, more="1e (interior Newton) dlam", thr=tol_num)
 
-  ! 1f. Large rescaled det/ddet where det*ddet would overflow: sign test must not overflow
+  ! 1f. Very large det and ddet, as the rescaled determinant can have: the Newton step must still be taken.
+  ! The sign test does not multiply the linearized determinants at the two ends of the bracket.  If it did, the
+  ! product would overflow to -Infinity here, which still has the right sign, so this case only shows that
+  ! large values give no NaN or spurious bisection.  Case 1h tells a product apart from the sign test.
   big_val = sqrt(huge(1.0))
   xl_b = 1.0 ; xr_b = 1.5 ; lam_n = 1.0
   call bracketed_newton_step(lam_n, -10.0 * big_val, 100.0 * big_val, .false., 1, xl_b, xr_b, dlam)
-  call check_real(error, lam_n, 1.1, more="1f (overflow safety) lam_n", thr=tol_num)
+  call check_real(error, lam_n, 1.1, more="1f (large det and ddet) lam_n", thr=tol_num)
 
   ! 1g. Active bracket shrinking on itt > 1 (both right and left shrink cases)
   xl_b = 1.0 ; xr_b = 1.5 ; lam_n = 1.3
@@ -83,6 +90,45 @@ subroutine test_newton_step_edge_cases(error)
   call bracketed_newton_step(lam_n, -0.1, 1.0, .false., 2, xl_b, xr_b, dlam)
   call check_real(error, xl_b, 1.2, more="1g-left xl_b", thr=tol_num)
   call check_real(error, lam_n, 1.3, more="1g-left lam_n", thr=tol_num)
+
+  ! 1h. Very small det and ddet: the Newton step to 1.1 must be taken.  The product of the linearized
+  ! determinants at the two ends of the bracket, 1e-170 * (-4e-170), would underflow to 0 and give bisection (1.25).
+  xl_b = 1.0 ; xr_b = 1.5 ; lam_n = 1.0
+  call bracketed_newton_step(lam_n, -1.0e-170, 1.0e-169, .false., 1, xl_b, xr_b, dlam)
+  call check_real(error, lam_n, 1.1, more="1h (small det and ddet) lam_n", thr=tol_num)
+
+  ! 1i. On the first iteration the bracket is left alone, even though det(lam_n) > 0 would otherwise move xr_b.
+  xl_b = 1.0 ; xr_b = 1.5 ; lam_n = 1.3
+  call bracketed_newton_step(lam_n, 0.1, 1.0, .false., 1, xl_b, xr_b, dlam)
+  call check_real(error, xl_b, 1.0, more="1i (first iteration) xl_b", thr=0.)
+  call check_real(error, xr_b, 1.5, more="1i (first iteration) xr_b", thr=0.)
+  call check_real(error, lam_n, 1.2, more="1i (first iteration) lam_n", thr=tol_num)
+
+  ! 1j. A determinant that falls through the root (det_bl_pos = .true.): the Newton step must be taken.
+  xl_b = 1.0 ; xr_b = 1.5 ; lam_n = 1.0
+  call bracketed_newton_step(lam_n, 0.2, -1.0, .true., 1, xl_b, xr_b, dlam)
+  call check_real(error, lam_n, 1.2, more="1j (falling det) lam_n", thr=tol_num)
+  call check_real(error, dlam, 0.2, more="1j (falling det) dlam", thr=tol_num)
+  ! With a negative det at lam_n = 1.3 the root is to the left, so xr_b moves to 1.3 before the Newton step.
+  xl_b = 1.0 ; xr_b = 1.5 ; lam_n = 1.3
+  call bracketed_newton_step(lam_n, -0.1, -1.0, .true., 2, xl_b, xr_b, dlam)
+  call check_real(error, xl_b, 1.0, more="1j-right (falling det) xl_b", thr=0.)
+  call check_real(error, xr_b, 1.3, more="1j-right (falling det) xr_b", thr=tol_num)
+  call check_real(error, lam_n, 1.2, more="1j-right (falling det) lam_n", thr=tol_num)
+
+  ! 1k. Bisection after the bracket has shrunk to (1.0, 1.4): dlam is the step from lam_n, not from xl_b.
+  xl_b = 1.0 ; xr_b = 1.5 ; lam_n = 1.4
+  call bracketed_newton_step(lam_n, 0.1, 0.0, .false., 2, xl_b, xr_b, dlam)
+  call check_real(error, xr_b, 1.4, more="1k (bisection from inside) xr_b", thr=tol_num)
+  call check_real(error, lam_n, 1.2, more="1k (bisection from inside) lam_n", thr=tol_num)
+  call check_real(error, dlam, -0.2, more="1k (bisection from inside) dlam", thr=tol_num)
+
+  ! 1l. A Newton step that rounds onto the end of the bracket must bisect, as it does not land strictly inside
+  ! (xl_b, xr_b), which is how the source documents the safeguard.  From lam_n = 1 + 2**-52 the step of
+  ! -(1 - 2**-10) * 2**-52 passes the sign test, as f_l = 2**-62 > 0, but 1 + 2**-62 rounds to xl_b = 1.0.
+  xl_b = 1.0 ; xr_b = 1.5 ; lam_n = 1.0 + epsilon(1.0)
+  call bracketed_newton_step(lam_n, (1.0 - 2.0**(-10)) * epsilon(1.0), 1.0, .false., 1, xl_b, xr_b, dlam)
+  call check_real(error, lam_n, 1.25, more="1l (Newton step onto xl_b) lam_n", thr=tol_num)
 end subroutine test_newton_step_edge_cases
 
 !> Check that the solver finds the analytical eigenvalues of modes 2 to 4 for uniform stratification.
@@ -160,8 +206,10 @@ subroutine test_near_extremum_column(error)
   real :: arg                ! Nondimensional Gaussian depth argument [nondim]
   real :: N2_val             ! Buoyancy frequency squared [s-2]
   real :: eps_list(4)        ! Relative offsets past local minimum [nondim]
+  real :: ratio              ! The reference value of det/ddet, which is not used here [s2 m-2]
   logical :: det_bl_pos      ! True if det(xbl) > 0
   character(len=16) :: eps_label ! A label for the offset being tested
+  integer :: n_below_l, n_below_r ! The numbers of eigenvalues below lam_n -/+ the tolerance
   integer :: k, itt, ieps
 
   Hc(1) = 200.0
@@ -251,6 +299,12 @@ subroutine test_near_extremum_column(error)
     call check(error, lam_n > lam_1, more="eigenvalue exceeds the mode-1 eigenvalue, "//trim(eps_label))
     call check(error, .not.((det_l /= 0.0) .and. (det_r /= 0.0) .and. ((det_l > 0.0) .eqv. (det_r > 0.0))), &
                more="determinant changes sign across the root, "//trim(eps_label))
+    ! The root is that of mode 2: one eigenvalue lies below it and two below the far side of it.
+    call pivot_reference(Igu_p, Igl_p, 2, kc_path, lam_n - (tol_solve * lam_1), ratio, n_below_l)
+    call pivot_reference(Igu_p, Igl_p, 2, kc_path, lam_n + (tol_solve * lam_1), ratio, n_below_r)
+    call check(error, n_below_l, 1, more="number of eigenvalues below the mode 2 root, "//trim(eps_label))
+    call check(error, n_below_r, 2, more="number of eigenvalues below the far side of the mode 2 root, "// &
+               trim(eps_label))
   enddo
 end subroutine test_near_extremum_column
 
@@ -288,6 +342,51 @@ subroutine test_tdma6_exact_pole(error)
   call check_real(error, y(2), x2, thr=1.0e-8*abs(x2), more="tdma6 exact pole in row 1, x2")
 end subroutine test_tdma6_exact_pole
 
+!> Check tdma6 for a system of 5 rows by the residual of the system.  In the first case the third pivot is
+!! exactly zero, so that the earlier rows are redone with the perturbed scalar before the solution continues, and
+!! the back substitution uses the values for rows other than the first.  The second case takes the normal path.
+subroutine test_tdma6_five_rows(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  real :: a(5), c(5)   ! The lower and upper diagonals [s2 m-2]
+  real :: rhs(5)       ! The right hand side [nondim]
+  real :: y(5)         ! The right hand side on entry and the solution on exit [m2 s-2]
+  real :: lam_use      ! The value of lam for which the system is solved [s2 m-2]
+  real :: res_max      ! The largest magnitude of the residual of the system [nondim]
+  real :: tol_res      ! The tolerance for the residual relative to the largest solution value [s2 m-2]
+  character(len=24) :: label ! A label for the case being tested
+  integer :: k, icase
+
+  rhs = [1., -2., 0.5, 3., -1.]
+  do icase=1,2
+    a = [1., 3., 2., 1.5, 0.7] ; c = [2., 2., 3., 0.8, 1.1]
+    if (icase == 1) then
+      ! The pivots are (a1+c1)-lam = 2, (a2+c2)-lam - a2*c1/2 = 1 and (a3+c3)-lam - a3*c2/1 = 0 exactly, so lam is
+      ! perturbed to (1 + 1e-5) lam.  The third pivot then becomes about -1.1e-4 and the fourth about 4.1e4, so the
+      ! rounding errors in the residual can be of order epsilon * 4e4 times the solution.
+      label = "zero pivot in row 3"
+      lam_use = (1. + 1.e-5) * 1.0
+      tol_res = 1.0e-10
+    else
+      ! The pivots are 2, 1, 1, -4.7 and about 0.92, with no perturbation of lam.
+      label = "no zero pivot"
+      c(3) = 4.
+      lam_use = 1.0
+      tol_res = 1.0e-13
+    endif
+    y(:) = rhs(:)
+    call tdma6(5, a, c, 1.0, y)
+    call check(error, all(abs(y(:)) <= huge(1.0)), more="tdma6 solution is finite, "//trim(label))
+    ! The matrix has (a(k)+c(k)) - lam on the diagonal, -a(k) below it and -c(k) above it.
+    res_max = abs(rhs(1) - ((((a(1)+c(1)) - lam_use) * y(1)) - (c(1) * y(2))))
+    do k=2,4
+      res_max = max(res_max, abs(rhs(k) - ((((a(k)+c(k)) - lam_use) * y(k)) - ((a(k) * y(k-1)) + (c(k) * y(k+1))))))
+    enddo
+    res_max = max(res_max, abs(rhs(5) - ((((a(5)+c(5)) - lam_use) * y(5)) - (a(5) * y(4)))))
+    call check_real(error, res_max, 0.0, thr=tol_res * maxval(abs(y(:))), more="tdma6 residual for 5 rows, "// &
+                    trim(label))
+  enddo
+end subroutine test_tdma6_five_rows
+
 !> Check that the dynamic rescaling of the determinant in tridiag_det, which is triggered by determinants that
 !! are larger or smaller than 2**40, leaves the ratio det/ddet that is used by the Newton iteration unchanged.
 !! For a diagonal matrix with n equal diagonal elements d, det/ddet = -d/n.
@@ -308,5 +407,197 @@ subroutine test_det_rescaling(error)
                merge("large", "small", ie == 1))
   enddo
 end subroutine test_det_rescaling
+
+!> Set up an uneven 14-row matrix and nine values of lam on either side of its eigenvalues, for the tests of
+!! the determinant against its pivots.
+subroutine uneven_matrix(a, c, lams)
+  real, intent(out) :: a(14)   !< The lower diagonal [s2 m-2]
+  real, intent(out) :: c(14)   !< The upper diagonal [s2 m-2]
+  real, intent(out) :: lams(9) !< Values of lam below, between and above the eigenvalues [s2 m-2]
+
+  a = [0.8, 2.5, 1.3, 3.1, 0.6, 1.9, 2.2, 0.9, 1.6, 2.8, 1.1, 0.7, 2.4, 1.5]
+  c = [1.7, 0.9, 2.6, 1.2, 3.0, 0.8, 1.4, 2.1, 0.5, 1.8, 2.7, 1.3, 0.6, 2.0]
+  ! The eigenvalues are between 0.04 and 7.3, so there are from 0 to all 14 (or 13) eigenvalues below these.
+  lams = [-0.5, 0.05, 0.3, 1.0, 2.0, 3.0, 4.5, 6.0, 9.0]
+end subroutine uneven_matrix
+
+!> Check the determinant of an uneven matrix and its derivative from tridiag_det against its pivots, for
+!! rows starting at 1 and 2 and nine values of lam.  The off-diagonal entries of the matrix all differ, so an error
+!! in the indices of the off-diagonal terms changes the results.
+subroutine test_det_uneven_matrix(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  real :: a(14), c(14) ! The lower and upper diagonals [s2 m-2]
+  real :: lams(9)      ! The values of lam [s2 m-2]
+  integer :: ks, il
+
+  call uneven_matrix(a, c, lams)
+  do ks=1,2 ; do il=1,9
+    call check_det_against_pivots(error, a, c, ks, 14, lams(il), 1.0)
+  enddo ; enddo
+end subroutine test_det_uneven_matrix
+
+!> Check that the rescaling of the determinant in tridiag_det also leaves det/ddet unchanged when the
+!! off-diagonal terms are not zero, so that the rescaled values of the determinant and its derivative for the
+!! previous row are used.  A row scale of 2**20 makes the determinant too large every two rows, and 2**-20 makes it
+!! too small.
+subroutine test_det_rescaling_offdiag(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  real :: a(14), c(14) ! The lower and upper diagonals [s2 m-2]
+  real :: lams(9)      ! The values of lam [s2 m-2]
+  real :: scales(2)    ! The row scales [nondim]
+  integer :: ks, il, is
+
+  call uneven_matrix(a, c, lams)
+  scales = [2.0**20, 2.0**(-20)]
+  do is=1,2 ; do ks=1,2 ; do il=1,9
+    call check_det_against_pivots(error, a, c, ks, 14, lams(il), scales(is))
+  enddo ; enddo ; enddo
+end subroutine test_det_rescaling_offdiag
+
+!> Compare det/ddet from tridiag_det with 1 / sum(p'(k)/p(k)) from the pivots p(k), check that det has the sign of
+!! the product of the pivots and that det is within the range that the rescaling keeps it in.
+subroutine check_det_against_pivots(error, a, c, ks, ke, lam, row_scale)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  real,    intent(in) :: a(:)      !< The lower diagonal [s2 m-2]
+  real,    intent(in) :: c(:)      !< The upper diagonal [s2 m-2]
+  integer, intent(in) :: ks        !< The first row
+  integer, intent(in) :: ke        !< The last row
+  real,    intent(in) :: lam       !< The value subtracted from the diagonal [s2 m-2]
+  real,    intent(in) :: row_scale !< The row scale [nondim]
+  ! Local variables
+  real :: det, ddet   ! The determinant and its derivative in rescaled units [various]
+  real :: ratio       ! The reference value of det/ddet [s2 m-2]
+  integer :: n_below  ! The number of negative pivots, which is the number of eigenvalues below lam
+  character(len=48) :: label ! A label for the case being tested
+
+  write(label, '("ks=",i0,", lam=",f5.2,", row_scale=",es8.1)') ks, lam, row_scale
+  call tridiag_det(a, c, ks, ke, lam, det, ddet, row_scale)
+  call pivot_reference(a, c, ks, ke, lam, ratio, n_below)
+  ! The reference agrees to about 3e-14 of the ratio, which is between 7e-4 and 1.4 in magnitude here.
+  call check_real(error, det/ddet, ratio, thr=1.0e-12, rel=.true., more="det/ddet, "//trim(label))
+  call check(error, (det < 0.0) .eqv. (mod(n_below, 2) == 1), more="sign of det, "//trim(label))
+  call check(error, (abs(det) <= 2.0**40) .and. (abs(det) >= 2.0**(-40)), &
+             more="det is within the rescaling limits, "//trim(label))
+end subroutine check_det_against_pivots
+
+!> Find the pivots p(k) of the matrix with diagonal (a(k)+c(k)) - lam, lower diagonal -a(k) and upper diagonal
+!! -c(k-1), from rows ks to ke, and return 1 / sum(p'(k)/p(k)), which is det/ddet, and the number of negative
+!! pivots.  As a(k)*c(k-1) > 0 the matrix is similar to a symmetric one, so the number of negative pivots is the
+!! number of eigenvalues below lam (Sylvester's law of inertia).
+subroutine pivot_reference(a, c, ks, ke, lam, ratio, n_neg)
+  real,    intent(in)  :: a(:)  !< The lower diagonal [s2 m-2]
+  real,    intent(in)  :: c(:)  !< The upper diagonal [s2 m-2]
+  integer, intent(in)  :: ks    !< The first row
+  integer, intent(in)  :: ke    !< The last row
+  real,    intent(in)  :: lam   !< The value subtracted from the diagonal [s2 m-2]
+  real,    intent(out) :: ratio !< The ratio of the determinant to its derivative with lam [s2 m-2]
+  integer, intent(out) :: n_neg !< The number of negative pivots
+  ! Local variables
+  real :: piv      ! The pivot of the current row [s2 m-2]
+  real :: dpiv     ! The derivative of the pivot with lam [nondim]
+  real :: sum_rel  ! The sum of dpiv/piv over the rows so far [m2 s-2]
+  real :: off_prod ! The product of the off-diagonal terms a(k)*c(k-1) [s4 m-4]
+  integer :: k
+
+  piv = (a(ks) + c(ks)) - lam
+  dpiv = -1.0
+  sum_rel = dpiv / piv
+  n_neg = 0 ; if (piv < 0.0) n_neg = 1
+  do k=ks+1,ke
+    off_prod = a(k) * c(k-1)
+    ! p(k) = (a(k)+c(k)) - lam - a(k)*c(k-1)/p(k-1), so p'(k) = -1 + a(k)*c(k-1)*p'(k-1)/p(k-1)**2.
+    dpiv = -1.0 + ((off_prod * dpiv) / (piv * piv))
+    piv = ((a(k) + c(k)) - lam) - (off_prod / piv)
+    sum_rel = sum_rel + (dpiv / piv)
+    if (piv < 0.0) n_neg = n_neg + 1
+  enddo
+  ratio = 1.0 / sum_rel
+end subroutine pivot_reference
+
+!> Check that the safeguarded Newton iteration finds the eigenvalues of modes 2 to 5 of an uneven 20-layer column
+!! to a tight tolerance and in a few iterations, against eigenvalues found by bisection with the number of
+!! negative pivots.  The determinant rises through the roots of modes 2 and 4 and falls through those of modes 3
+!! and 5.  Bisection alone would need about 35 iterations for this tolerance.
+subroutine test_uneven_column_roots(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  integer, parameter :: kc = 20        ! Number of layers
+  integer, parameter :: max_itt = 30   ! Maximum root-finding iterations
+  integer, parameter :: itt_limit = 10 ! The largest number of iterations that passes; at most 7 are needed
+  real, parameter :: tol_solve = 1.0e-8 ! Fractional eigenvalue tolerance [nondim]
+  real, parameter :: c2_scale = 1.0 / (4096.0 * 4096.0) ! Row scaling factor [nondim]
+  real :: Igu(kc), Igl(kc)   ! Tridiagonal off-diagonals [s2 m-2]
+  real :: Hc(kc)             ! Layer thicknesses [m]
+  real :: gprime(kc)         ! Interface reduced gravities [m s-2]
+  real :: lam_ref(6)         ! The eigenvalues of modes 1 to 6 found by bisection [s2 m-2]
+  real :: lam_lo, lam_hi     ! The ends of the bisection interval [s2 m-2]
+  real :: lam_mid            ! The middle of the bisection interval [s2 m-2]
+  real :: lam_n              ! Mode-n eigenvalue estimate [s2 m-2]
+  real :: dlam               ! Eigenvalue update increment [s2 m-2]
+  real :: xl_b, xr_b         ! Active bracket endpoints [s2 m-2]
+  real :: xbl, xbr           ! Initial bracket endpoints [s2 m-2]
+  real :: det, ddet          ! Determinant and derivative in dynamically rescaled units [A]
+  real :: ratio              ! The reference value of det/ddet, which is not used here [s2 m-2]
+  logical :: det_bl_pos      ! True if det(xbl) > 0
+  character(len=16) :: mode_label ! A label for the mode being tested
+  integer :: n_below         ! The number of eigenvalues below a value of lam
+  integer :: k, m, itt, n_itt
+
+  Igu(:) = 0.0 ; Igl(:) = 0.0
+  do k=1,kc
+    Hc(k) = 20.0 + 15.0 * real(mod(7*k, 11))
+  enddo
+  do k=2,kc
+    gprime(k) = (1.0e-3 * (0.2 + (0.3 * real(mod(5*k, 9))))) * exp(-real(k) / 8.0)
+    Igl(k) = 1.0 / (gprime(k) * Hc(k))
+    Igu(k) = 1.0 / (gprime(k) * Hc(k-1))
+  enddo
+
+  ! Find the eigenvalue of mode m as the smallest lam with m eigenvalues at or below it.
+  do m=1,6
+    lam_lo = 0.0 ; lam_hi = 1.0
+    do itt=1,60
+      call pivot_reference(Igu, Igl, 2, kc, lam_hi, ratio, n_below)
+      if (n_below >= m) exit
+      lam_hi = 2.0 * lam_hi
+    enddo
+    do itt=1,100
+      lam_mid = 0.5 * (lam_lo + lam_hi)
+      call pivot_reference(Igu, Igl, 2, kc, lam_mid, ratio, n_below)
+      if (n_below >= m) then
+        lam_hi = lam_mid
+      else
+        lam_lo = lam_mid
+      endif
+    enddo
+    lam_ref(m) = lam_hi
+  enddo
+
+  do m=2,5
+    write(mode_label, '("mode ",i0)') m
+    ! The initial bracket runs between the midpoints to the eigenvalues of the neighboring modes.
+    xbl = 0.5 * (lam_ref(m-1) + lam_ref(m))
+    xbr = 0.5 * (lam_ref(m) + lam_ref(m+1))
+    call tridiag_det(Igu, Igl, 2, kc, xbl, det, ddet, row_scale=c2_scale)
+    det_bl_pos = (det > 0.0)
+    xl_b = xbl ; xr_b = xbr ; lam_n = xbl
+    n_itt = max_itt + 1
+    do itt=1,max_itt
+      call tridiag_det(Igu, Igl, 2, kc, lam_n, det, ddet, row_scale=c2_scale)
+      call bracketed_newton_step(lam_n, det, ddet, det_bl_pos, itt, xl_b, xr_b, dlam)
+      if (abs(dlam) < tol_solve * lam_ref(1)) then
+        n_itt = itt ; exit
+      endif
+    enddo
+    ! The root is within the last step of lam_n, which is a Newton step, so it is within the solver tolerance;
+    ! the agreement is usually about 1e-15.  Bisection alone would need about 26 iterations for this tolerance.
+    ! The tolerance is not tighter because once lam_n is at the root to within rounding, the next Newton step
+    ! is less than half a unit in the last place, rounds onto the end of the bracket, and is replaced by a
+    ! bisection of the whole bracket (see #432).  With a tolerance of 1e-10, mode 3 reached
+    ! the root at its 4th iteration with a step just above the tolerance, and then bisected for 26 iterations.
+    call check_real(error, lam_n, lam_ref(m), thr=tol_solve * lam_ref(1), &
+                    more=trim(mode_label)//" eigenvalue agrees with bisection")
+    call check(error, n_itt <= itt_limit, more=trim(mode_label)//" converges in at most 10 iterations")
+  enddo
+end subroutine test_uneven_column_roots
 
 end module MOM_wave_speed_tests

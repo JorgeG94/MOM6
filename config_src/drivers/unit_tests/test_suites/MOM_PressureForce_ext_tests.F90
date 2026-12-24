@@ -27,6 +27,9 @@
 !!    as the layer below has the same geopotential at every pressure.
 !!  - Tidal forcing and self-attraction and loading with a flat sea surface add the gradient of the tide to the
 !!    force, with the weights of the interface-shifting form or the form that adds the gradient directly.
+!!  - With a reduced gravity at the top interface (GFS < 1), the Boussinesq form does not scale the gradient of the
+!!    atmospheric pressure by GFS, while the non-Boussinesq form scales it with the rest of the surface Montgomery
+!!    potential (MOM_PressureForce_FV.F90:1854 and 856), as test_gfs_eos pins.
 !! Accelerations are compared in MKS units, so a driver with dimensional rescaling tests dimensional consistency.
 module MOM_PressureForce_ext_tests
 
@@ -37,7 +40,7 @@ use MOM_PressureForce_tests, only : layer_mks, g_mks, dx_mks, rho_eos, S_ref_ppt
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
 use MOM_testdrive_utils, only : check, check_real, to_string, remove_file
 use MOM_tidal_forcing, only : calc_tidal_forcing
-use testdrive, only : error_type, new_unittest, unittest_type
+use testdrive, only : error_type, new_unittest, skip_test, unittest_type
 
 implicit none ; private
 
@@ -114,7 +117,8 @@ function get_opt(n) result(o)
                                 'MASS_WEIGHT_IN_PGF_VANISHED_ONLY = True' ]
     case (7) ; o%lines(1:2) = [ character(len=60) :: 'MASS_WEIGHT_IN_PRESSURE_GRADIENT = True', &
                                 'MASS_WEIGHT_IN_PRESSURE_GRADIENT_TOP = False' ]
-    case (8) ; o%lines(1:2) = [ character(len=60) :: 'USE_INACCURATE_PGF_RHO_ANOM = True', 'RHO_PGF_REF = 1030.0' ]
+    case (8) ; o%recon = 1 ; o%bous_only = .true.
+               o%lines(1:2) = [ character(len=60) :: 'USE_INACCURATE_PGF_RHO_ANOM = True', 'RHO_PGF_REF = 1030.0' ]
     case (9) ; o%lines(1:3) = [ character(len=60) :: 'CORRECTION_INTXPA = True', 'RESET_INTXPA_INTEGRAL = True', &
                                 'MASS_WEIGHT_IN_PRESSURE_GRADIENT = True' ]
     case (10) ; o%lines(1) = 'SSH_IN_EOS_PRESSURE_FOR_PGF = True'
@@ -268,6 +272,31 @@ function get_scn(n, use_patm) result(sc)
   end select
 end function get_scn
 
+!> True if option set n changes the force of symmetry scenario m from that of option set 1 by clearly more than
+!! round-off.  The changes were measured in every driver, relative to the largest acceleration with option set 1,
+!! for both the analytic and quadrature integrals.  The pairs selected here change the force by at least 5.8e-8 in
+!! every driver, while the threshold of test_symmetry is 1e-9 and round-off is about 1e-15:
+!!  - CORRECTION_INTXPA alone (set 2) only acts where the atmospheric pressure balances most of the hydrostatic
+!!    pressure change along a sloping surface, which is scenario 6 (5.8e-8 with the Boussinesq equations and
+!!    2.9e-7 without).  It makes no difference in scenarios 1 to 4, and in scenario 5 it acts only without the
+!!    Boussinesq equations.
+!!  - RESET_INTXPA_INTEGRAL (sets 3, 4 and 9) acts with the steps and the cliff of scenarios 3 to 5 (at least 5.1e-6).
+!!  - Mass weighting (set 5) acts where layers change thickness steeply, in scenarios 3 and 5 (at least 8.3e-7).
+!!    In scenario 4 it changes the Boussinesq force by only 1e-11, so that pair is not tested.
+!! Scenarios 1 and 2 are gentle, so the options change the force by less than 1e-6 or not at all, and these pairs
+!! are not tested.
+logical function option_acts(n, m)
+  integer, intent(in) :: n !< The number of the set of options
+  integer, intent(in) :: m !< The number of the scenario
+
+  select case (n)
+    case (2) ; option_acts = (m == 6)
+    case (3, 4, 9) ; option_acts = (m >= 3) .and. (m <= 5)
+    case (5) ; option_acts = (m == 3) .or. (m == 5)
+    case default ; option_acts = .false.
+  end select
+end function option_acts
+
 !> The largest absolute difference between two arrays [m s-2]
 real function max_diff(a, b)
   real, intent(in) :: a(:,:) !< The first array [m s-2]
@@ -301,7 +330,8 @@ subroutine test_resting(error)
     endif
     call run_pf(fx, st)
     a_max = max(maxval(abs(u_faces(fx, st))), maxval(abs(v_faces(fx, st))))
-    call check_real(error, a_max, 0.0, thr=1.0e-9, &
+    ! The columns are identical, so the force is found to be exactly zero in every driver.
+    call check_real(error, a_max, 0.0, thr=1.0e-14, &
                     more="a resting state has no force, option set "//to_string(n/10)//to_string(mod(n,10))// &
                          merge(" with a uniform atmospheric pressure", "                                    ", m==1))
     call finish_pf(fx, st)
@@ -310,7 +340,8 @@ end subroutine test_resting
 
 !> The force of states with horizontal variations of temperature, salinity, thickness and atmospheric pressure is the
 !! same for a state that varies in y as for a state that varies in x, and changes sign when the state is reflected
-!! in x, for every set of options.
+!! in x, for every set of options.  The options that should act in a scenario (see option_acts) must also change
+!! the force from that of the default options.
 subroutine test_symmetry(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
@@ -319,9 +350,13 @@ subroutine test_symmetry(error)
   type(opt_type) :: o ! The options
   real :: a_x(-1:7,5), a_y(0:4,5), a_m(-1:7,5), a_r(-1:7,5) ! The accelerations of the states that vary in x, in y
                            ! and reflected in x, and the reflection of the last [m s-2]
+  real :: a_x1(-1:7,5) ! The accelerations of the state that varies in x with option set 1 [m s-2]
   real :: scale ! The largest acceleration [m s-2]
+  real, parameter :: opt_thr = 1.0e-9 ! The smallest change of the force by an option that acts, relative to the
+                           ! largest acceleration with option set 1 [nondim]
   integer :: n, m, k, s, q
   logical :: use_patm
+  logical :: bug94 ! True for the cases that fail because of bug #94
   character(len=60) :: label
 
   do q=1,2 ; do m=1,n_scn
@@ -339,14 +374,18 @@ subroutine test_symmetry(error)
         call finish_pf(fx, st)
         cycle
       endif
-      ! The analytic integrals of specific volume with the Wright equation of state do not apply the mass weighting
-      ! in y (MOM_EOS_Wright.F90, int_spec_vol_dp_wright and its relatives), so with the non-Boussinesq equations
-      ! the symmetry in direction does not hold with mass weighting, and the quadrature form is used instead.
-      if ((q == 1) .and. (.not.fx%GV%Boussinesq) .and. any(index(o%lines, 'MASS_WEIGHT') > 0)) then
-        call finish_pf(fx, st)
-        cycle
-      endif
+      ! Known bug #94: the analytic integrals of specific volume with the Wright equation of state interpolate T, S
+      ! and p in y with wt_L and wt_R instead of the mass weights wtT_L and wtT_R (int_spec_vol_dp_wright in
+      ! MOM_EOS_Wright.F90:878-880, int_spec_vol_dp_wright_full in MOM_EOS_Wright_full.F90:895 and
+      ! int_spec_vol_dp_wright_red in MOM_EOS_Wright_red.F90:897), so with the non-Boussinesq equations and mass
+      ! weighting the meridional force differs from the zonal one.  These cases fail until #94 is fixed.
+      bug94 = (q == 1) .and. (.not.fx%GV%Boussinesq) .and. any(index(o%lines, 'MASS_WEIGHT') > 0)
+      if (bug94) label = trim(label)//" (bug #94)"
       call apply_scn(fx, st, sc, 1, .false.) ; call run_pf(fx, st) ; a_x = u_faces(fx, st)
+      if (n == 1) a_x1(:,:) = a_x(:,:)
+      if (option_acts(n, m)) &
+        call check(error, max_diff(a_x, a_x1) > opt_thr*maxval(abs(a_x1)), &
+                   more="the option changes the force, "//trim(label))
       call apply_scn(fx, st, sc, 2, .false.) ; call run_pf(fx, st) ; a_y = v_faces(fx, st)
       call apply_scn(fx, st, sc, 1, .true.) ; call run_pf(fx, st) ; a_m = u_faces(fx, st)
       scale = maxval(abs(a_x))
@@ -470,7 +509,8 @@ subroutine test_internal_tilt(error)
       o = get_opt(n)
       if (o%recon > 0) cycle
       sc%dS_k = 2.0
-      ! Without an equation of state the options that correct the integrals for it are turned off by USE_EOS.
+      ! Without an equation of state (m == 0) the options of sets 2 to 10 are turned off by USE_EOS or are not used,
+      ! so this half of the loop repeats the default options.
       if (m == 0) then
         call open_opt(fx, st, "pf_ext_interface", o, [ character(len=60) :: 'USE_EOS = False' ], .false., no_eos=.true.)
       else
@@ -506,10 +546,11 @@ subroutine test_internal_tilt(error)
 end subroutine test_internal_tilt
 
 !> The tidal and self-attraction and loading forcing of a flat sea surface with equal layers.  The geopotential
-!! anomaly e of the tides, from the tidal forcing routine, adds the acceleration g*de/dx to every layer if its gradient
-!! is added directly (BOUSSINESQ_SAL_TIDES, or the non-Boussinesq equations), and shifts all of the interfaces down
-!! by e otherwise, which adds (rho_k/Rho0)*g*de/dx to a Boussinesq layer of density rho_k.  Every answer date, and
-!! tides with and without self-attraction and loading, give the same acceleration.
+!! anomaly e of the tides, the sum of the equilibrium tide and the tidal SAL from the tidal forcing routine, adds the
+!! acceleration g*de/dx to every layer if its gradient is added directly (BOUSSINESQ_SAL_TIDES, or the
+!! non-Boussinesq equations), and shifts all of the interfaces down by e otherwise, which adds (rho_k/Rho0)*g*de/dx
+!! to a Boussinesq layer of density rho_k.  The scalar SAL of the uniform sea surface height adds no gradient, so
+!! every answer date, and tides with and without self-attraction and loading, give the same acceleration.
 subroutine test_tides(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The test fixture
@@ -519,27 +560,37 @@ subroutine test_tides(error)
   real :: a(-1:7,5), expect(0:4,5), scale ! The accelerations, the expected values [m s-2] and the scale of the tide
   real :: rho(5) ! The layer densities [kg m-3]
   integer, parameter :: dates(4) = [20230630, 20240101, 20250131, 20251231] ! The answer dates
-  integer :: n, bq, sal, s, k
+  integer :: n, bq, sal, s, k, i, j
+  logical :: bug_tides ! True for the case that fails because of bug #161
   character(len=80) :: label
 
   do n=1,4 ; do bq=0,1 ; do sal=0,1
     label = "date "//trim(to_string(dates(n)))//", gradient form "//to_string(bq)//", SAL "//to_string(sal)
-    call init_pf(fx, st, "pf_ext_tides", [ character(len=60) :: 'TIDES = True', 'TIDE_M2 = True', 'TIDE_K1 = True', &
+    call init_pf(fx, st, "pf_ext_tides", ([ character(len=60) :: 'TIDES = True', 'TIDE_M2 = True', 'TIDE_K1 = True', &
                  'TIDES_ANSWER_DATE = '//trim(to_string(dates(n))), &
                  merge('BOUSSINESQ_SAL_TIDES = True ', 'BOUSSINESQ_SAL_TIDES = False', bq == 1), &
                  merge('CALCULATE_SAL = True ', 'CALCULATE_SAL = False', sal == 1), &
-                 'SAL_SCALAR_APPROX = True', 'SAL_SCALAR_VALUE = 0.1' ], use_sal=(sal == 1), use_tides=.true.)
-    ! BOUSSINESQ_SAL_TIDES only applies to the Boussinesq equations and to answer dates after 20250131.  With earlier
-    ! dates the code both shifts the interfaces by the tide and adds its gradient, so the cases are skipped.
-    if ((bq == 1) .and. ((.not.fx%GV%Boussinesq) .or. (dates(n) <= 20250131))) then
+                 'SAL_SCALAR_APPROX = True', 'SAL_SCALAR_VALUE = 0.1' ]), use_sal=(sal == 1), use_tides=.true.)
+    ! BOUSSINESQ_SAL_TIDES only applies to the Boussinesq equations.  Known bug #161: with TIDES_ANSWER_DATE from
+    ! 20230701 to 20250131, the old form shifts the bottom interface by the tide and SAL, gated only on the date
+    ! (lines 1154-1188 of MOM_PressureForce_FV.F90), and the new form also adds their gradients if
+    ! BOUSSINESQ_SAL_TIDES is true, gated on dates after 20230630 (lines 1814 and 1827), so they are applied twice.
+    ! The returned eta also keeps the shift by the tide, as the flag skips its removal (lines 1886-1904), so it is
+    ! not uniform.  With dates up to 20230630 the flag is ignored in the force.  One case of the double counting,
+    ! date 20240101 without SAL, is run and its force and eta fail until the bug is fixed; the other cases with the
+    ! flag and dates up to 20250131 are skipped.
+    bug_tides = (bq == 1) .and. (dates(n) == 20240101) .and. (sal == 0)
+    if ((bq == 1) .and. ((.not.fx%GV%Boussinesq) .or. ((dates(n) <= 20250131) .and. (.not.bug_tides)))) then
       call finish_pf(fx, st)
       cycle
     endif
+    if (bug_tides) label = trim(label)//" (bug #161, tide applied twice)"
     allocate(e_eq(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), e_sal(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed))
     call calc_tidal_forcing(fx%Time, e_eq, e_sal, fx%G, fx%US, st%tides)
     do k=1,5 ; rho(k) = fx%GV%Rlay(k) / fx%GV%Rho0 ; enddo
     do k=1,5 ; do s=0,4
-      expect(s,k) = g_mks(fx) * (e_eq(fx%G%isc+s+1,fx%G%jsc) - e_eq(fx%G%isc+s,fx%G%jsc)) * fx%US%Z_to_m / dx_mks(fx)
+      i = fx%G%isc + s ; j = fx%G%jsc
+      expect(s,k) = g_mks(fx) * ((e_eq(i+1,j) + e_sal(i+1,j)) - (e_eq(i,j) + e_sal(i,j))) * fx%US%Z_to_m / dx_mks(fx)
       if (fx%GV%Boussinesq .and. (bq == 0)) expect(s,k) = expect(s,k) * rho(k)
     enddo ; enddo
     scale = maxval(abs(expect))
@@ -558,10 +609,9 @@ subroutine test_tides(error)
 end subroutine test_tides
 
 !> Write a file of a uniform reference bottom pressure for the self-attraction and loading, which SAL_init reads
-!! from the file that this writes.  The fixture must be open, so this opens and closes a test.  (Setting
-!! SAL_REF_PBOT_CONFIG to "init"
-!! calls find_col_mass without its optional p_surf argument, and tests that argument with associated() in the
-!! same condition as present(), which is invalid when it is absent.)
+!! from the file that this writes.  The fixture must be open, so this opens and closes a test.  A file is used
+!! because SAL_REF_PBOT_CONFIG = "init" can crash the program, as find_col_mass tests associated() on its absent
+!! optional argument p_surf (bug #41).
 subroutine write_pbot(fx)
   type(test_fixture_type), intent(inout) :: fx !< The test fixture, which this opens and closes
   ! Local variables
@@ -594,43 +644,43 @@ subroutine test_sal_bpa(error)
   real :: a(5), a_u(-1:7,5), dm, de, s_sal ! The expected accelerations [m s-2], the change in thickness of the top
                            ! layer [m or kg m-2], the change in the SAL height [m] and the SAL scalar [nondim]
   real :: rho(5) ! The layer densities [kg m-3]
-  integer :: k, n
+  integer :: k
 
   s_sal = 0.1
-  do n=1,1
-    ! The reference bottom pressure is read from a file, which this writes after removing any file of an earlier run.
-    call remove_file("pf_ext_pbot.nc")
-    call write_pbot(fx)
-    call init_pf(fx, st, "pf_ext_bpa", [ character(len=60) :: 'CALCULATE_SAL = True', 'SAL_SCALAR_APPROX = True', &
-                 'SAL_SCALAR_VALUE = 0.1', 'SAL_USE_BPA = True', 'REF_PBOT_FILE = pf_ext_pbot.nc', &
-                 'TIDES_ANSWER_DATE = 20251231' ], use_sal=.true.)
-    sc%dh1 = 0.01
-    call apply_scn(fx, st, sc, 1, .false.)
-    dm = sc%dh1 * layer_mks(fx)
-    do k=1,5 ; rho(k) = fx%GV%Rlay(k) * fx%US%R_to_kg_m3 ; enddo
-    if (fx%GV%Boussinesq) then
-      de = s_sal * rho(1) * dm / (fx%GV%Rho0*fx%US%R_to_kg_m3)
-      a(:) = -(rho(1) / (fx%GV%Rho0*fx%US%R_to_kg_m3)) * g_mks(fx) * dm / dx_mks(fx) + &
-             (rho(:) / (fx%GV%Rho0*fx%US%R_to_kg_m3)) * g_mks(fx) * de / dx_mks(fx)
-    else
-      de = s_sal * dm / (fx%GV%Rho0*fx%US%R_to_kg_m3)
-      a(:) = -(g_mks(fx) * dm / dx_mks(fx)) / rho(:) + g_mks(fx) * de / dx_mks(fx)
-    endif
-    call run_pf(fx, st)
-    a_u = u_faces(fx, st)
-    do k=1,5
-      call check_real(error, maxval(abs(a_u(0:4,k) - a(k))) / abs(a(1)), 0.0, thr=1.0e-7, &
-                      more="acceleration with SAL from the bottom pressure, layer "//to_string(k))
-    enddo
-    call finish_pf(fx, st)
+  ! The reference bottom pressure is read from a file, which this writes after removing any file of an earlier run.
+  call remove_file("pf_ext_pbot.nc")
+  call write_pbot(fx)
+  call init_pf(fx, st, "pf_ext_bpa", [ character(len=60) :: 'CALCULATE_SAL = True', 'SAL_SCALAR_APPROX = True', &
+               'SAL_SCALAR_VALUE = 0.1', 'SAL_USE_BPA = True', 'REF_PBOT_FILE = pf_ext_pbot.nc', &
+               'TIDES_ANSWER_DATE = 20251231' ], use_sal=.true.)
+  sc%dh1 = 0.01
+  call apply_scn(fx, st, sc, 1, .false.)
+  dm = sc%dh1 * layer_mks(fx)
+  do k=1,5 ; rho(k) = fx%GV%Rlay(k) * fx%US%R_to_kg_m3 ; enddo
+  if (fx%GV%Boussinesq) then
+    de = s_sal * rho(1) * dm / (fx%GV%Rho0*fx%US%R_to_kg_m3)
+    a(:) = -(rho(1) / (fx%GV%Rho0*fx%US%R_to_kg_m3)) * g_mks(fx) * dm / dx_mks(fx) + &
+           (rho(:) / (fx%GV%Rho0*fx%US%R_to_kg_m3)) * g_mks(fx) * de / dx_mks(fx)
+  else
+    de = s_sal * dm / (fx%GV%Rho0*fx%US%R_to_kg_m3)
+    a(:) = -(g_mks(fx) * dm / dx_mks(fx)) / rho(:) + g_mks(fx) * de / dx_mks(fx)
+  endif
+  call run_pf(fx, st)
+  a_u = u_faces(fx, st)
+  do k=1,5
+    call check_real(error, maxval(abs(a_u(0:4,k) - a(k))) / abs(a(1)), 0.0, thr=1.0e-7, &
+                    more="acceleration with SAL from the bottom pressure, layer "//to_string(k))
   enddo
+  call finish_pf(fx, st)
   call remove_file("pf_ext_pbot.nc")
 end subroutine test_sal_bpa
 
 !> The Stanley parameterization adds the effect of the subgrid temperature variance varT, in the second derivative of
 !! the density with temperature, to the density in the integrals with a reconstruction in the vertical.  With a
 !! variance of zero it makes no difference, and with a linear equation of state, which has no curvature, the
-!! variance makes no difference, but with a nonlinear equation of state it does.
+!! variance makes no difference, but with a nonlinear equation of state it does.  The parameterization is only
+!! implemented with the Boussinesq equations, so with the semi-Boussinesq or non-Boussinesq equations the test is
+!! skipped.
 subroutine test_stanley(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
@@ -648,17 +698,19 @@ subroutine test_stanley(error)
     ! Case 1: no Stanley correction, 2: Stanley with zero variance, 3: Stanley with variance of 0.5 degC2, and
     ! 4: Stanley with twice that variance
     if (m == 1) then
-      call open_opt(fx, st, "pf_ext_stanley", o, [ character(len=60) :: wright_lines, &
-                    'STOCH_EOS = True', merge('USE_STANLEY_PGF = False', 'USE_STANLEY_PGF = True ', n==1)], .false.)
+      call open_opt(fx, st, "pf_ext_stanley", o, ([ character(len=60) :: wright_lines, &
+                    'STOCH_EOS = True', merge('USE_STANLEY_PGF = False', 'USE_STANLEY_PGF = True ', n==1)]), .false.)
     else
-      call open_opt(fx, st, "pf_ext_stanley", o, [ character(len=60) :: linear_lines, &
-                    'STOCH_EOS = True', merge('USE_STANLEY_PGF = False', 'USE_STANLEY_PGF = True ', n==1)], .false.)
+      call open_opt(fx, st, "pf_ext_stanley", o, ([ character(len=60) :: linear_lines, &
+                    'STOCH_EOS = True', merge('USE_STANLEY_PGF = False', 'USE_STANLEY_PGF = True ', n==1)]), .false.)
     endif
     bous = fx%GV%Boussinesq
     if (.not.bous) then
-      ! The Stanley parameterization is not implemented in the non-Boussinesq equations, where it is a fatal error.
+      ! The Stanley parameterization is not implemented in the non-Boussinesq equations, where it is a fatal error,
+      ! so the test is reported as skipped.  This is the first case, so no check has been made yet.
       call finish_pf(fx, st)
-      cycle
+      call skip_test(error, "The Stanley parameterization needs the Boussinesq equations.")
+      return
     endif
     allocate(st%tv%varT(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)
     if (n == 3) st%tv%varT(:,:,:) = 0.5 * fx%US%degC_to_C**2
@@ -709,7 +761,7 @@ subroutine test_gfs_eos(error)
 
   gfs = 0.5
   do n=1,2
-    call init_pf(fx, st, "pf_ext_gfs", [ character(len=60) :: linear_lines ], gfs=gfs)
+    call init_pf(fx, st, "pf_ext_gfs", ([ character(len=60) :: linear_lines ]), gfs=gfs)
     call set_eos_state(fx, st, 0.0, 0.4)
     sc%dh1 = 0.01 ; sc%dS_k = 0.4
     dp = 0.0
@@ -738,7 +790,8 @@ subroutine test_gfs_eos(error)
 end subroutine test_gfs_eos
 
 !> Writing the debugging checksums does not change the accelerations, in the cases with corrections of the integrals
-!! with and without a vertical reconstruction.
+!! with and without a vertical reconstruction.  The checksums do not change any arithmetic, so the accelerations
+!! must be bitwise identical.
 subroutine test_debug(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
@@ -760,7 +813,7 @@ subroutine test_debug(error)
     if (m == 0) then
       a_ref = u_faces(fx, st)
     else
-      call check_real(error, maxval(abs(u_faces(fx, st) - a_ref)) / maxval(abs(a_ref)), 0.0, thr=1.0e-12, &
+      call check_real(error, maxval(abs(u_faces(fx, st) - a_ref)) / maxval(abs(a_ref)), 0.0, thr=0.0, &
                       more="debugging output does not change the force, options "//to_string(n/10)// &
                           to_string(mod(n,10)))
     endif

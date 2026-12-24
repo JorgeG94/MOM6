@@ -704,13 +704,21 @@ subroutine test_monotonic(error)
 end subroutine test_monotonic
 
 !> Layers that are nearly vanished next to thick layers stay positive and conserve mass with the default positive
-!! definite scheme, as the limiter keeps the parabolas above the minimum thickness, in uniform and varying flows
+!! definite scheme, as the limiter keeps the parabolas above the minimum thickness, in uniform and varying flows.
+!! The solver puts floors of 0 and Angstrom_H on the thicknesses after the first and second directions, so the
+!! thicknesses that the transports give without these floors show whether the limiter did this: they are not
+!! negative, although they can be below Angstrom_H where the flow diverges from a thin cell.
 subroutine test_thin_layers(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(cont_state) :: st ! The state
+  real :: dt ! The time step [T ~> s]
+  real :: dh_x, dh_y ! The thickness changes from the zonal and meridional transports [H ~> m or kg m-2]
+  real :: h_raw ! The thickness that the transports give without any floor [H ~> m or kg m-2]
+  real :: h_raw_min ! The smallest value of h_raw [H ~> m or kg m-2]
+  real :: err_h ! The largest difference between h and the floored value of h_raw [H ~> m or kg m-2]
   character(len=40) :: name
-  integer :: uk, dir, n, k, is, ie, js, je
+  integer :: uk, dir, n, i, j, k, is, ie, js, je
 
   do n=1,2 ; do uk=2,3 ; do dir=0,1
     write(name, '("cont_thin_",i0,"_",i0,"_",i0)') n, uk, dir
@@ -718,12 +726,27 @@ subroutine test_thin_layers(error)
     call set_fields(fx, st, 3, uk, 1)
     call run_cont(fx, st, dir)
     is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
+    dt = dt_s * fx%US%s_to_T
     do k=1,fx%GV%ke
       call check_real(error, layer_mass(fx, st%h, k), layer_mass(fx, st%hin, k), rel=.true., thr=1.0e-12, &
                       more="mass of thin layers is conserved, "//trim(variants(n)))
     enddo
     call check(error, minval(st%h(is:ie,js:je,:)) >= fx%GV%Angstrom_H, &
                more="no thickness is below the minimum, "//trim(variants(n)))
+    ! The thicknesses from the returned transports, in the order of the solver, without the floors
+    h_raw_min = st%hin(is,js,1) ; err_h = 0.0
+    do k=1,fx%GV%ke ; do j=js,je ; do i=is,ie
+      dh_x = dt * fx%G%IareaT(i,j) * (st%uh(I,j,k) - st%uh(I-1,j,k))
+      dh_y = dt * fx%G%IareaT(i,j) * (st%vh(i,J,k) - st%vh(i,J-1,k))
+      if (dir == 0) then ; h_raw = (st%hin(i,j,k) - dh_x) - dh_y
+      else ; h_raw = (st%hin(i,j,k) - dh_y) - dh_x ; endif
+      h_raw_min = min(h_raw_min, h_raw)
+      err_h = max(err_h, abs(st%h(i,j,k) - max(h_raw, fx%GV%Angstrom_H)))
+    enddo ; enddo ; enddo
+    call check(error, h_raw_min >= 0.0, more="the limiter keeps the thicknesses non-negative without floors, "// &
+               trim(variants(n)))
+    call check_real(error, err_h, 0.0, thr=1.0e-14*maxval(st%hin), more="the thicknesses are those of the " // &
+                    "transports, with a floor of Angstrom_H, "//trim(variants(n)))
     call test_fixture_end(fx)
   enddo ; enddo ; enddo
 end subroutine test_thin_layers
@@ -903,25 +926,38 @@ subroutine check_real_pair(error, a, b, a_exp, b_exp, more)
 end subroutine check_real_pair
 
 !> The transport through a face is the integral of the parabola over the volume that crosses the face in a time
-!! step, which is the fraction CFL of the cell, and the marginal thickness is the thickness of the parabola at the
-!! edge of that volume
+!! step, which is the fraction CFL of the upwind cell, and the marginal thickness is the thickness of the parabola
+!! at the edge of that volume.  The two cells have different widths and areas, and the face length is not
+!! area/dx, so the CFL number shows which metrics of which cell are used: u dt / dx of the upwind cell, or
+!! u dt dy / area of the upwind cell with volume based CFL numbers.
 subroutine test_flux_elem(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   real :: dy, dx, dt, area ! The face width [L ~> m], cell width [L ~> m], time step [T ~> s], cell area [L2 ~> m2]
+  real :: dy_f ! The length of the face, which is not the area of either cell over its width [L ~> m]
+  real :: IdxT(2) ! The inverse widths of the cells west and east of the face [L-1 ~> m-1]
+  real :: IareaT(2) ! The inverse areas of the cells west and east of the face [L-2 ~> m-2]
   real :: u0, cfl ! The velocity [L T-1 ~> m s-1] and CFL number [nondim]
   real :: h1, hL1, hR1, h2, hL2, hR2 ! The mean and edge thicknesses of the two cells [H ~> m or kg m-2]
   real :: h6, hmarg ! The curvature term and the marginal thickness [H ~> m or kg m-2]
-  real :: F ! The integral of the parabola over the volume that crosses the face [H ~> m or kg m-2]
+  real :: F ! The integral of the parabola over the volume that crosses the face, as a fraction of the
+            ! upwind cell [H ~> m or kg m-2]
   real :: uh ! The transport returned by flux_elem [H L2 T-1 ~> m3 s-1 or kg s-1]
   real :: duhdu ! The derivative of the transport with velocity [H L ~> m2 or kg m-1]
   real :: tol ! The tolerance [nondim]
-  integer :: sgn, n
+  integer :: sgn, n, up
   logical :: vol_cfl
+  character(len=40) :: label ! A description of the case
 
   call test_fixture_init(fx, "cont_flux_elem")
   dy = fx%G%dy_Cu(fx%G%isc,fx%G%jsc) ; dx = fx%G%dxT(fx%G%isc,fx%G%jsc) ; area = fx%G%areaT(fx%G%isc,fx%G%jsc)
   dt = dt_s * fx%US%s_to_T
+  ! The eastern cell is twice as wide as the western one, and has 2.5 times its area, and the face is 0.8 dy long.
+  ! With a speed of 6 m s-1 the CFL numbers are 0.18 and 0.09 from the widths of the western and eastern cells,
+  ! and 0.144 and 0.0576 from their areas, so each choice of metric gives a different transport.
+  dy_f = 0.8 * dy
+  IdxT(1) = 1.0 / dx ; IdxT(2) = 1.0 / (2.0*dx)
+  IareaT(1) = 1.0 / area ; IareaT(2) = 1.0 / (2.5*area)
   h1 = 10.0*fx%GV%m_to_H ; hL1 = 8.0*fx%GV%m_to_H ; hR1 = 13.0*fx%GV%m_to_H
   h2 = 20.0*fx%GV%m_to_H ; hL2 = 21.0*fx%GV%m_to_H ; hR2 = 17.0*fx%GV%m_to_H
   tol = 1.0e-12
@@ -929,9 +965,14 @@ subroutine test_flux_elem(error)
     vol_cfl = (n == 2)
     do sgn=-1,1,2
       u0 = real(sgn) * 6.0 * fx%US%m_s_to_L_T
-      cfl = abs(u0) * dt / dx
-      call flux_elem(u0, h1, h2, hL1, hL2, hR1, hR2, uh, duhdu, 0.5, dy, 1.0/area, 1.0/area, 1.0/dx, 1.0/dx, dt, &
-                     vol_cfl, 0.75, -1.0e30)
+      up = 1 ; if (sgn < 0) up = 2
+      if (vol_cfl) then
+        cfl = (abs(u0) * dt) * (dy_f * IareaT(up))
+      else
+        cfl = (abs(u0) * dt) * IdxT(up)
+      endif
+      call flux_elem(u0, h1, h2, hL1, hL2, hR1, hR2, uh, duhdu, 0.5, dy_f, IareaT(1), IareaT(2), IdxT(1), IdxT(2), &
+                     dt, vol_cfl, 0.75, -1.0e30*fx%GV%m_to_H)
       if (sgn > 0) then
         ! The parabola of the cell on the west side, over the last fraction CFL of its width
         h6 = 6.0 * (h1 - 0.5*(hL1 + hR1))
@@ -943,22 +984,24 @@ subroutine test_flux_elem(error)
         F = hL2*cfl + (hR2-hL2)*cfl**2/2.0 + h6*(cfl**2/2.0 - cfl**3/3.0)
         hmarg = hL2 + cfl*((hR2-hL2) + h6*(1.0-cfl))
       endif
-      ! F is the volume per unit width that crosses, as a fraction of a cell
-      call check_real(error, uh, (dy*0.75) * (dx/dt) * F * real(sgn), rel=.true., thr=tol, &
-                      more="flux of a parabola")
-      call check_real(error, duhdu, (dy*0.75) * hmarg * 0.5, rel=.true., thr=tol, &
-                      more="marginal thickness is the value of the parabola at the edge of the flow")
+      ! F / cfl is the mean thickness of the volume that crosses the face
+      label = "CFL from the width" ; if (vol_cfl) label = "volume based CFL"
+      if (sgn > 0) then ; label = trim(label)//", eastward" ; else ; label = trim(label)//", westward" ; endif
+      call check_real(error, uh, ((dy_f*0.75) * u0) * (F / cfl), rel=.true., thr=tol, &
+                      more="flux of a parabola, "//trim(label))
+      call check_real(error, duhdu, (dy_f*0.75) * hmarg * 0.5, rel=.true., thr=tol, &
+                      more="marginal thickness is the value of the parabola at the edge of the flow, "//trim(label))
     enddo
   enddo
   ! With no flow the transport is zero and the marginal thickness is the mean of the facing edge thicknesses
-  call flux_elem(0.0, h1, h2, hL1, hL2, hR1, hR2, uh, duhdu, 1.0, dy, 1.0/area, 1.0/area, 1.0/dx, 1.0/dx, dt, &
-                 .false., 1.0, -1.0e30)
+  call flux_elem(0.0, h1, h2, hL1, hL2, hR1, hR2, uh, duhdu, 1.0, dy_f, IareaT(1), IareaT(2), IdxT(1), IdxT(2), &
+                 dt, .false., 1.0, -1.0e30*fx%GV%m_to_H)
   call check_real(error, uh, 0.0, more="transport with no flow")
-  call check_real(error, duhdu, dy*0.5*(hL2 + hR1), rel=.true., thr=tol, more="marginal area with no flow")
+  call check_real(error, duhdu, dy_f*0.5*(hL2 + hR1), rel=.true., thr=tol, more="marginal area with no flow")
   ! A floor on the marginal thickness is applied
-  call flux_elem(0.0, h1, h2, hL1, hL2, hR1, hR2, uh, duhdu, 1.0, dy, 1.0/area, 1.0/area, 1.0/dx, 1.0/dx, dt, &
-                 .false., 1.0, 100.0*fx%GV%m_to_H)
-  call check_real(error, duhdu, dy*100.0*fx%GV%m_to_H, rel=.true., thr=tol, more="floor of the marginal thickness")
+  call flux_elem(0.0, h1, h2, hL1, hL2, hR1, hR2, uh, duhdu, 1.0, dy_f, IareaT(1), IareaT(2), IdxT(1), IdxT(2), &
+                 dt, .false., 1.0, 100.0*fx%GV%m_to_H)
+  call check_real(error, duhdu, dy_f*100.0*fx%GV%m_to_H, rel=.true., thr=tol, more="floor of the marginal thickness")
   call test_fixture_end(fx)
 end subroutine test_flux_elem
 
@@ -1501,6 +1544,18 @@ subroutine test_obc(error)
     allocate(h_v, source=st%vh) ; allocate(uh2d, source=uhbt2) ; allocate(vh2d, source=vhbt2)
     LB = set_continuity_loop_bounds(fx%G, st%CS)
     call zonal_edge_thickness(st%hin, hW, hE, fx%G, fx%GV, fx%US, st%CS, st%OBC)
+    ! The edge thicknesses of the cells on both sides of a segment with a reservoir are those of the reservoir,
+    ! 30 m, unless a later segment sets them again.  Segment 1 sets the cells isc and isc+1, and segment 3 sets
+    ! isc+4 and isc+5, but segment 5 then sets isc+5 from its own thicknesses.  The positive definite limiter
+    ! does not change edges of 30 m, as the thicknesses are above 10 m.
+    e_h = 0.0
+    do j=js,je ; do k=1,fx%GV%ke
+      do f=is,is+4
+        if ((f == is+2) .or. (f == is+3)) cycle
+        e_h = max(e_h, abs(hW(f,j,k) - 30.0*fx%GV%m_to_H), abs(hE(f,j,k) - 30.0*fx%GV%m_to_H))
+      enddo
+    enddo ; enddo
+    call check_real(error, e_h, 0.0, thr=1.0e-12*maxval(st%hin), more="zonal edge thicknesses next to reservoirs")
     call zonal_BT_mass_flux(st%u, st%hin, hW, hE, uh2d, dt, fx%G, fx%GV, fx%US, st%CS, st%OBC, &
                             st%pbv%por_face_areaU, LB)
     call zonal_flux_thickness(st%u, st%hin, hW, hE, h_u, dt, fx%G, fx%GV, fx%US, LB, .false., .true., st%OBC, &
@@ -1514,6 +1569,15 @@ subroutine test_obc(error)
     call check_real(error, maxval(abs(uh2d(is-1:ie,js:je) - uhbt2(is-1:ie,js:je))), 0.0, thr=1.0e-12*scale, &
                     more="2-d zonal transport with loop bounds")
     call meridional_edge_thickness(st%hin, hW, hE, fx%G, fx%GV, fx%US, st%CS, st%OBC)
+    ! Segment 6 sets the meridional edge thicknesses of rows jsc and jsc+1 to those of its reservoir, but segment 7
+    ! then sets row jsc+1 from its own thicknesses.  Segment 8 sets rows jsc+3 and jsc+4, but segments 9 and 10
+    ! then set both from their own thicknesses.
+    e_h = 0.0
+    do i=is,ie ; do k=1,fx%GV%ke
+      e_h = max(e_h, abs(hW(i,js,k) - 30.0*fx%GV%m_to_H), abs(hE(i,js,k) - 30.0*fx%GV%m_to_H))
+    enddo ; enddo
+    call check_real(error, e_h, 0.0, thr=1.0e-12*maxval(st%hin), more="meridional edge thicknesses next to " // &
+                    "reservoirs")
     call meridional_BT_mass_flux(st%v, st%hin, hW, hE, vh2d, dt, fx%G, fx%GV, fx%US, st%CS, st%OBC, &
                                  st%pbv%por_face_areaV, LB)
     call meridional_flux_thickness(st%v, st%hin, hW, hE, h_v, dt, fx%G, fx%GV, fx%US, LB, .false., .true., st%OBC, &
@@ -1526,6 +1590,39 @@ subroutine test_obc(error)
     call check_real(error, e_h, 0.0, thr=1.0e-12*maxval(st%hin), more="meridional face thickness at open boundaries")
     call check_real(error, maxval(abs(vh2d(is:ie,js:je-1) - vhbt2(is:ie,js:je-1))), 0.0, thr=1.0e-12*scale, &
                     more="2-d meridional transport with loop bounds")
+
+    ! The open face areas of the barotropic solver at open boundaries are the sums of the face areas of the layers
+    ! of the cell inside the boundary.  These are found without viscous remnants (which are then all 1), and only
+    ! for the first direction of the solver, which uses the initial thicknesses.
+    fx%G%first_direction = dir
+    call continuity(st%u, st%v, st%hin, st%h, st%uh, st%vh, dt, fx%G, fx%GV, fx%US, st%CS, st%OBC, st%pbv, &
+                    BT_cont=BT)
+    fx%G%first_direction = 0
+    e_bt = 0.0 ; FA_exp = 0.0
+    if (dir == 0) then
+      do j=js,je ; do f=is,is+6,2
+        ! Segments 1 and 2, at faces isc and isc+2, face east, and segments 3 and 4, at isc+4 and isc+6, face west
+        i = f ; if (f >= is+4) i = f+1
+        FA_exp = 0.0
+        do k=1,fx%GV%ke ; FA_exp = FA_exp + st%hin(i,j,k) * fx%G%dy_Cu(f,j) ; enddo
+        e_bt = max(e_bt, abs(BT%FA_u_W0(f,j) - FA_exp), abs(BT%FA_u_E0(f,j) - FA_exp), &
+                   abs(BT%FA_u_WW(f,j) - FA_exp), abs(BT%FA_u_EE(f,j) - FA_exp), &
+                   abs(BT%uBT_WW(f,j)), abs(BT%uBT_EE(f,j)))
+      enddo ; enddo
+    else
+      do i=is,ie ; do f=js,js+4
+        ! Segments 6 and 7, at faces jsc and jsc+1, face north, and segments 8 and 9, at jsc+3 and jsc+4, face south
+        if (f == js+2) cycle
+        j = f ; if (f >= js+3) j = f+1
+        FA_exp = 0.0
+        do k=1,fx%GV%ke ; FA_exp = FA_exp + st%hin(i,j,k) * fx%G%dx_Cv(i,f) ; enddo
+        e_bt = max(e_bt, abs(BT%FA_v_S0(i,f) - FA_exp), abs(BT%FA_v_N0(i,f) - FA_exp), &
+                   abs(BT%FA_v_SS(i,f) - FA_exp), abs(BT%FA_v_NN(i,f) - FA_exp), &
+                   abs(BT%vBT_SS(i,f)), abs(BT%vBT_NN(i,f)))
+      enddo ; enddo
+    endif
+    call check_real(error, e_bt, 0.0, thr=1.0e-12*FA_exp, more="face areas of open boundaries")
+
     deallocate(hW, hE, h_u, h_v, uh2d, vh2d)
     deallocate(uhbt, vhbt, uhbt2, vhbt2, u_cor, v_cor, BT)
     call test_fixture_end(fx)
@@ -1533,7 +1630,8 @@ subroutine test_obc(error)
 end subroutine test_obc
 
 !> The 3-d fluxes of the flux calculation are those of the first step of the solver, the 2-d fluxes are their
-!! vertical sums, and the thickness fluxes of the faces are as used by the barotropic solver
+!! vertical sums, and the thicknesses of the faces for the barotropic solver are the marginal thicknesses of
+!! flux_elem or the transports divided by the velocity, reduced by the viscous remnant
 subroutine test_fluxes(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1544,7 +1642,12 @@ subroutine test_fluxes(error)
       ! Edge thicknesses and face thicknesses [H ~> m or kg m-2]
   real :: dt ! The time step [T ~> s]
   real :: err_z, err_m ! The largest differences in the zonal and meridional transports [H L2 T-1 ~> m3 s-1]
-  integer :: n, i, j, k, is, ie, js, je
+                       ! or face thicknesses [H ~> m or kg m-2]
+  real :: err_f ! The largest difference between the transports of flux_elem and the solver
+                ! [H L2 T-1 ~> m3 s-1 or kg s-1]
+  real :: uh1 ! The transport through a face from flux_elem [H L2 T-1 ~> m3 s-1 or kg s-1]
+  real :: duhdu1 ! The derivative of the transport through a face with the velocity [H L ~> m2 or kg m-1]
+  integer :: n, i, j, k, is, ie, js, je, n_flow
   type(cont_loop_bounds_type) :: LB ! The loop bounds
   character(len=40) :: name
 
@@ -1573,22 +1676,51 @@ subroutine test_fluxes(error)
     call check_real(error, err_z, 0.0, thr=1.0e-12*maxval(abs(uh3)), more="2-d zonal transport is the vertical sum")
     call check_real(error, err_m, 0.0, thr=1.0e-12*maxval(abs(uh3)), &
                     more="2-d meridional transport is the vertical sum")
+    ! Viscous remnant fractions between 0.5 and 1 that vary from face to face and from layer to layer
+    do k=1,fx%GV%ke
+      do j=fx%G%jsd,fx%G%jed ; do i=fx%G%IsdB,fx%G%IedB
+        st%vr_u(i,j,k) = 1.0 - 0.1*real(modulo(i + 2*j + k, 6))
+      enddo ; enddo
+      do j=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied
+        st%vr_v(i,j,k) = 1.0 - 0.1*real(modulo(2*i + j + k, 6))
+      enddo ; enddo
+    enddo
     ! The thickness of the zonal faces for the barotropic solver
     allocate(hW, source=st%hin) ; allocate(hE, source=st%hin) ; allocate(h_u, source=st%uh)
     call zonal_edge_thickness(st%hin, hW, hE, fx%G, fx%GV, fx%US, st%CS, st%OBC)
     LB = set_continuity_loop_bounds(fx%G, st%CS)
+    ! The marginal thickness, which the barotropic solver uses by default, is the derivative of the transport
+    ! with the velocity divided by the face length, which flux_elem finds for the same face and velocity
     call zonal_flux_thickness(st%u, st%hin, hW, hE, h_u, dt, fx%G, fx%GV, fx%US, LB, .false., .true., st%OBC, &
                               st%pbv%por_face_areaU)
-    ! In each cell the effective thickness is that of the flux divided by the velocity, for the non-marginal case
+    err_z = 0.0 ; err_f = 0.0 ; n_flow = 0
+    do k=1,fx%GV%ke ; do j=js,je ; do I=is-1,ie
+      call flux_elem(st%u(I,j,k), st%hin(i,j,k), st%hin(i+1,j,k), hW(i,j,k), hW(i+1,j,k), hE(i,j,k), &
+                     hE(i+1,j,k), uh1, duhdu1, 1.0, fx%G%dy_Cu(I,j), fx%G%IareaT(i,j), fx%G%IareaT(i+1,j), &
+                     fx%G%IdxT(i,j), fx%G%IdxT(i+1,j), dt, .false., 1.0, -1.0e30*fx%GV%m_to_H)
+      ! Closed faces have no width, so their marginal thickness is not defined.
+      if (fx%G%dy_Cu(I,j) > 0.0) &
+        err_z = max(err_z, abs(h_u(I,j,k) - duhdu1 / fx%G%dy_Cu(I,j)))
+      ! This shows that the arguments of flux_elem are those of the solver
+      err_f = max(err_f, abs(uh1 - uh3(I,j,k)))
+      if (abs(st%u(I,j,k)) > 0.0) n_flow = n_flow + 1
+    enddo ; enddo ; enddo
+    call check(error, n_flow > 0, more="there is flow through the zonal faces")
+    call check_real(error, err_f, 0.0, thr=1.0e-12*maxval(abs(uh3)), more="flux_elem gives the zonal " // &
+                    "transport of the solver, "//trim(variants(n)))
+    call check_real(error, err_z, 0.0, thr=1.0e-12*maxval(st%hin), more="marginal zonal face thickness is " // &
+                    "duhdu / dy, "//trim(variants(n)))
+    ! In each cell the effective thickness is that of the flux divided by the velocity, for the non-marginal case,
+    ! reduced by the viscous remnant
     call zonal_flux_thickness(st%u, st%hin, hW, hE, h_u, dt, fx%G, fx%GV, fx%US, LB, .false., .false., st%OBC, &
                               st%pbv%por_face_areaU, visc_rem_u=st%vr_u)
     err_z = 0.0
-    do k=1,fx%GV%ke ; do j=js,je ; do i=is-1,ie
-      if (abs(st%u(i,j,k)) > 0.0) &
-        err_z = max(err_z, abs(h_u(i,j,k) - uh3(i,j,k)/(st%u(i,j,k)*fx%G%dy_Cu(i,j))))
+    do k=1,fx%GV%ke ; do j=js,je ; do I=is-1,ie
+      if (abs(st%u(I,j,k)) > 0.0) &
+        err_z = max(err_z, abs(h_u(I,j,k) - st%vr_u(I,j,k) * (uh3(I,j,k)/(st%u(I,j,k)*fx%G%dy_Cu(I,j)))))
     enddo ; enddo ; enddo
-    call check_real(error, err_z, 0.0, thr=1.0e-10*maxval(st%hin), more="flux thickness is flux / (u dy), " // &
-                    trim(variants(n)))
+    call check_real(error, err_z, 0.0, thr=1.0e-10*maxval(st%hin), more="flux thickness is visc_rem flux / " // &
+                    "(u dy), "//trim(variants(n)))
     ! With no flow the effective thickness is the mean of the facing edge thicknesses
     st%u(:,:,:) = 0.0
     call zonal_flux_thickness(st%u, st%hin, hW, hE, h_u, dt, fx%G, fx%GV, fx%US, LB, .false., .false., st%OBC, &
@@ -1602,15 +1734,33 @@ subroutine test_fluxes(error)
     allocate(h_v, source=vh3)
     call meridional_edge_thickness(st%hin, hW, hE, fx%G, fx%GV, fx%US, st%CS, st%OBC)
     h_v(:,:,:) = 0.0
+    call meridional_flux_thickness(st%v, st%hin, hW, hE, h_v, dt, fx%G, fx%GV, fx%US, LB, .false., .true., st%OBC, &
+                                   st%pbv%por_face_areaV)
+    err_m = 0.0 ; err_f = 0.0 ; n_flow = 0
+    do k=1,fx%GV%ke ; do J=js-1,je ; do i=is,ie
+      call flux_elem(st%v(i,J,k), st%hin(i,j,k), st%hin(i,j+1,k), hW(i,j,k), hW(i,j+1,k), hE(i,j,k), &
+                     hE(i,j+1,k), uh1, duhdu1, 1.0, fx%G%dx_Cv(i,J), fx%G%IareaT(i,j), fx%G%IareaT(i,j+1), &
+                     fx%G%IdyT(i,j), fx%G%IdyT(i,j+1), dt, .false., 1.0, -1.0e30*fx%GV%m_to_H)
+      ! Closed faces have no width, so their marginal thickness is not defined.
+      if (fx%G%dx_Cv(i,J) > 0.0) &
+        err_m = max(err_m, abs(h_v(i,J,k) - duhdu1 / fx%G%dx_Cv(i,J)))
+      err_f = max(err_f, abs(uh1 - vh3(i,J,k)))
+      if (abs(st%v(i,J,k)) > 0.0) n_flow = n_flow + 1
+    enddo ; enddo ; enddo
+    call check(error, n_flow > 0, more="there is flow through the meridional faces")
+    call check_real(error, err_f, 0.0, thr=1.0e-12*maxval(abs(vh3)), more="flux_elem gives the meridional " // &
+                    "transport of the solver, "//trim(variants(n)))
+    call check_real(error, err_m, 0.0, thr=1.0e-12*maxval(st%hin), more="marginal meridional face thickness " // &
+                    "is dvhdv / dx, "//trim(variants(n)))
     call meridional_flux_thickness(st%v, st%hin, hW, hE, h_v, dt, fx%G, fx%GV, fx%US, LB, .false., .false., st%OBC, &
                                    st%pbv%por_face_areaV, visc_rem_v=st%vr_v)
     err_m = 0.0
-    do k=1,fx%GV%ke ; do j=js,je-1 ; do i=is,ie
-      if (abs(st%v(i,j,k)) > 0.0) &
-        err_m = max(err_m, abs(h_v(i,j,k) - vh3(i,j,k)/(st%v(i,j,k)*fx%G%dx_Cv(i,j))))
+    do k=1,fx%GV%ke ; do J=js,je-1 ; do i=is,ie
+      if (abs(st%v(i,J,k)) > 0.0) &
+        err_m = max(err_m, abs(h_v(i,J,k) - st%vr_v(i,J,k) * (vh3(i,J,k)/(st%v(i,J,k)*fx%G%dx_Cv(i,J)))))
     enddo ; enddo ; enddo
-    call check_real(error, err_m, 0.0, thr=1.0e-10*maxval(st%hin), more="meridional flux thickness is flux / " // &
-                    "(v dx), "//trim(variants(n)))
+    call check_real(error, err_m, 0.0, thr=1.0e-10*maxval(st%hin), more="meridional flux thickness is " // &
+                    "visc_rem flux / (v dx), "//trim(variants(n)))
     st%v(:,:,:) = 0.0
     call meridional_flux_thickness(st%v, st%hin, hW, hE, h_v, dt, fx%G, fx%GV, fx%US, LB, .false., .true., st%OBC, &
                                    st%pbv%por_face_areaV)
@@ -1680,15 +1830,19 @@ subroutine test_convergence(error)
   call test_fixture_end(fx)
 end subroutine test_convergence
 
-!> The answers do not depend on the sizes of the blocks that the loops of the solver use
+!> The answers do not depend on the sizes of the blocks that the loops of the solver use, including blocks that
+!! do not divide the loop ranges evenly
 subroutine test_blocks(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(cont_state) :: st ! The state
   real, allocatable :: h_ref(:,:,:), uh_ref(:,:,:), vh_ref(:,:,:)
       ! The thicknesses [H ~> m or kg m-2] and transports [H L2 T-1 ~> m3 s-1] with the default blocks
-  character(len=60), parameter :: opts(4) = [ character(len=60) :: 'CONTINUITY_NIBLOCK = 3', &
-      'CONTINUITY_NJBLOCK = 0', 'CONTINUITY_NKBLOCK = 0', 'CONTINUITY_NKBLOCK = 2' ] ! The block sizes
+  character(len=60), parameter :: opts(6) = [ character(len=60) :: 'CONTINUITY_NIBLOCK = 3', &
+      'CONTINUITY_NIBLOCK = 4', 'CONTINUITY_NJBLOCK = 0', 'CONTINUITY_NJBLOCK = 4', 'CONTINUITY_NKBLOCK = 0', &
+      'CONTINUITY_NKBLOCK = 2' ] ! The block sizes.  With 8 columns and 6 rows, blocks of 4 split the 9 zonal
+      ! faces into blocks of 4, 4 and 1, and the 7 meridional faces into blocks of 4 and 3, so the last blocks
+      ! are partial ones.
   character(len=60) :: lines(1) ! A parameter line
   integer :: n, dir, is, ie, js, je
   character(len=40) :: name

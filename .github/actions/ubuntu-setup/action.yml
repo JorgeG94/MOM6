@@ -13,6 +13,9 @@ runs:
       shell: bash
       run: |
         echo "::group::Install linux packages"
+        # The runner images list the Microsoft package repository, which none of these packages come from and
+        # whose index sometimes answers 403, failing apt-get update and the whole job.  It is removed first.
+        sudo find /etc/apt/sources.list.d -iname '*microsoft*' -print -delete
         sudo apt-get update
         sudo apt-get install netcdf-bin
         sudo apt-get install libnetcdf-dev

@@ -7,8 +7,9 @@
 !! A test selects the packages that it needs with parameters such as USE_IDEAL_AGE_TRACER, and pkg_setup then
 !! builds what the model builds at start-up: a tracer registry, a restart control structure, and the control
 !! structure of MOM_tracer_flow_control, whose registration and initialization routines are called.  The layers all
-!! have the same thickness, there are no entrainment fluxes, no surface fluxes and no open boundaries.  Tests that
-!! need other fields change them in the returned structure before they call pkg_step.
+!! have the same thickness unless a test gives their thicknesses, there are no entrainment fluxes, no surface fluxes
+!! and no open boundaries.  Tests that need other fields change them in the returned structure before they call
+!! pkg_step.
 module MOM_tracer_pkg_utils
 
 use MOM_forcing_type, only : forcing, allocate_forcing_type, deallocate_forcing_type
@@ -17,7 +18,9 @@ use MOM_open_boundary, only : ocean_OBC_type
 use MOM_restart, only : MOM_restart_CS, restart_init, restart_end
 use MOM_sponge, only : sponge_CS, initialize_sponge, sponge_end
 use MOM_ALE_sponge, only : ALE_sponge_CS, initialize_ALE_sponge, ALE_sponge_end
+use MOM_error_handler, only : MOM_error, FATAL
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
+use MOM_test_fixture, only : shared_grid_copy, save_shared_grid, restore_shared_grid
 use MOM_time_manager, only : time_type, set_time
 use MOM_tracer_flow_control, only : tracer_flow_control_CS, call_tracer_register, tracer_flow_control_init
 use MOM_tracer_flow_control, only : call_tracer_column_fns, call_tracer_stocks, call_tracer_surface_state
@@ -33,6 +36,11 @@ implicit none ; private
 
 public :: pkg_type, pkg_setup, pkg_end, pkg_step, pkg_surface, pkg_forcing, pkg_check, pkg_reinit
 public :: pkg_get, pkg_put, pkg_stocks, pkg_inventory
+public :: pkg_evap_CFL, pkg_min_forcing_m
+
+real, parameter :: pkg_evap_CFL = 0.2 !< The evap_CFL_limit that pkg_step passes with the surface fluxes [nondim]
+real, parameter :: pkg_min_forcing_m = 1.0 !< The minimum_forcing_depth that pkg_step passes with the surface
+                                           !! fluxes [m]
 
 !> A model setup with the tracer packages that a test selected
 type :: pkg_type
@@ -52,14 +60,20 @@ type :: pkg_type
   real, allocatable :: eb(:,:,:) !< The fluid entrained into each layer from below [H ~> m or kg m-2]
   real, allocatable :: mld(:,:) !< The mixed layer depth [Z ~> m]
   real :: dt !< The time step, one day [T ~> s]
+  type(shared_grid_copy) :: grid_copy !< A copy of the shared grid, taken if a point is made land and given back
+                                      !! by pkg_end
 end type pkg_type
 
 contains
 
 !> Build the tracer registry and the packages that the parameters select, and initialize their tracers.
-!! The layers are each 200 m thick, the temperature is 10 degC, the salinity is 35 ppt, and the mixed layer is 150 m
-!! deep.  The time is given in seconds.
-subroutine pkg_setup(p, name, params, restart, time_sec, sponge_rate, ALE_sponge_rate, ALE_sponge_east_km)
+!! The layers are each 200 m thick unless h_layer gives their thicknesses, the same in every column, the temperature
+!! is 10 degC, the salinity is 35 ppt, and the mixed layer is 150 m deep.  The heights that a sponge restores the
+!! interfaces to and the target thicknesses of an ALE sponge are those of the layers.  The time is given in seconds.
+!! A point of the grid can be made land before the packages are initialized, and pkg_end gives the shared grid its
+!! mask back.
+subroutine pkg_setup(p, name, params, restart, time_sec, sponge_rate, ALE_sponge_rate, ALE_sponge_east_km, land_point, &
+                     h_layer)
   type(pkg_type), target,     intent(inout) :: p         !< The setup to build
   character(len=*),           intent(in)    :: name      !< A name for the test
   character(len=*),           intent(in)    :: params(:) !< Lines of MOM_input text for this test
@@ -73,6 +87,11 @@ subroutine pkg_setup(p, name, params, restart, time_sec, sponge_rate, ALE_sponge
   real,             optional, intent(in)    :: ALE_sponge_east_km !< The distance from the eastern edge of the domain
                                                          !! over which the ALE sponge applies, by default
                                                          !! 400 [km]
+  integer,          optional, intent(in)    :: land_point(2) !< The i- and j-indices on the global grid of a point
+                                                         !! whose tracer mask is set to zero before the packages
+                                                         !! are registered and initialized
+  real,             optional, intent(in)    :: h_layer(:) !< The thickness of each layer in every column, which is
+                                                         !! 200 m by default [m]
   ! Local variables
   type(ocean_OBC_type), pointer :: OBC => NULL() ! No open boundaries
   real, allocatable :: data_h(:,:,:) ! The thicknesses of the target layers of the ALE sponge [H ~> m or kg m-2]
@@ -80,17 +99,29 @@ subroutine pkg_setup(p, name, params, restart, time_sec, sponge_rate, ALE_sponge
   integer :: i, j
   real, allocatable :: Iresttime(:,:) ! The inverse of the restoring time of the sponge [T-1 ~> s-1]
   real, allocatable :: eta_ref(:,:,:) ! The interface heights that the sponge restores to [Z ~> m]
+  real, allocatable :: dz_layer(:) ! The thickness of each layer [m]
   logical :: do_restart ! The restart argument of the initialization
   integer :: isd, ied, jsd, jed, k
 
   do_restart = .false. ; if (present(restart)) do_restart = restart
   call test_fixture_init(p%fx, name, params)
   associate (G => p%fx%G, GV => p%fx%GV, US => p%fx%US)
+    allocate(dz_layer(GV%ke), source=200.0)
+    if (present(h_layer)) then
+      if (size(h_layer) /= GV%ke) call MOM_error(FATAL, "MOM_tracer_pkg_utils pkg_setup: h_layer must have "//&
+                                                 "one thickness for each layer.")
+      dz_layer(:) = h_layer(:)
+    endif
     isd = G%isd ; ied = G%ied ; jsd = G%jsd ; jed = G%jed
+    if (present(land_point)) then
+      call save_shared_grid(p%fx, p%grid_copy)
+      G%mask2dT(land_point(1) - G%idg_offset, land_point(2) - G%jdg_offset) = 0.0
+    endif
     call tracer_registry_init_and_restart(p)
     call call_tracer_register(G, GV, US, p%fx%PF, p%CS, p%tr_Reg, p%restart_CS)
 
-    allocate(p%h(isd:ied,jsd:jed,GV%ke), source=200.0*GV%m_to_H)
+    allocate(p%h(isd:ied,jsd:jed,GV%ke))
+    do k=1,GV%ke ; p%h(:,:,k) = dz_layer(k)*GV%m_to_H ; enddo
     allocate(p%ea(isd:ied,jsd:jed,GV%ke), p%eb(isd:ied,jsd:jed,GV%ke), source=0.0)
     allocate(p%mld(isd:ied,jsd:jed), source=150.0*US%m_to_Z)
     allocate(p%tv%T(isd:ied,jsd:jed,GV%ke), source=10.0*US%degC_to_C)
@@ -101,11 +132,15 @@ subroutine pkg_setup(p, name, params, restart, time_sec, sponge_rate, ALE_sponge
     allocate(p%sfc%SST(isd:ied,jsd:jed), source=10.0*US%degC_to_C)
     allocate(p%sfc%SSS(isd:ied,jsd:jed), source=35.0*US%ppt_to_S)
     p%dt = 86400.0*US%s_to_T
-    p%day = set_time(0) ; if (present(time_sec)) p%day = set_time(nint(time_sec))
+    ! The days and the seconds are given separately, as the seconds of more than 68 years overflow an integer.
+    p%day = set_time(0)
+    if (present(time_sec)) &
+      p%day = set_time(nint(modulo(time_sec, 86400.0)), days=floor(time_sec/86400.0))
     if (present(sponge_rate)) then
       allocate(Iresttime(isd:ied,jsd:jed), source=sponge_rate*US%T_to_s)
       allocate(eta_ref(isd:ied,jsd:jed,GV%ke+1))
-      do k=1,GV%ke+1 ; eta_ref(:,:,k) = -200.0*US%m_to_Z*real(k-1) ; enddo
+      eta_ref(:,:,1) = 0.0
+      do k=1,GV%ke ; eta_ref(:,:,k+1) = eta_ref(:,:,k) - dz_layer(k)*US%m_to_Z ; enddo
       call initialize_sponge(Iresttime, eta_ref, G, p%fx%PF, p%sponge, GV)
     endif
     if (present(ALE_sponge_rate)) then
@@ -116,7 +151,8 @@ subroutine pkg_setup(p, name, params, restart, time_sec, sponge_rate, ALE_sponge
         if ((G%geoLonT(i,j) >= (G%len_lon - east_km)) .and. (G%geoLonT(i,j) <= G%len_lon)) &
           Iresttime(i,j) = ALE_sponge_rate*US%T_to_s
       enddo ; enddo
-      allocate(data_h(isd:ied,jsd:jed,GV%ke), source=200.0*GV%m_to_H)
+      allocate(data_h(isd:ied,jsd:jed,GV%ke))
+      do k=1,GV%ke ; data_h(:,:,k) = dz_layer(k)*GV%m_to_H ; enddo
       call initialize_ALE_sponge(Iresttime, G, GV, p%fx%PF, p%ALE_sponge, data_h, GV%ke)
     endif
     call tracer_flow_control_init(do_restart, p%day, G, GV, US, p%h, p%fx%PF, p%fx%diag, OBC, p%CS, &
@@ -125,13 +161,18 @@ subroutine pkg_setup(p, name, params, restart, time_sec, sponge_rate, ALE_sponge
 end subroutine pkg_setup
 
 !> Call the initialization of the packages again, as the model does when it reads the tracers from a restart file
-!! if restart is true.
+!! if restart is true.  This cannot be used with a sponge or an ALE sponge, as the packages would register their
+!! tracers with it a second time, so that it would restore them twice in each step; it stops with an error if
+!! either is set up.  A test that needs other thicknesses with a sponge gives them to pkg_setup.
 subroutine pkg_reinit(p, restart)
   type(pkg_type), target, intent(inout) :: p       !< The setup
   logical,                intent(in)    :: restart !< The restart argument of the initialization
   ! Local variables
   type(ocean_OBC_type), pointer :: OBC => NULL() ! No open boundaries
 
+  if (associated(p%sponge) .or. associated(p%ALE_sponge)) call MOM_error(FATAL, &
+      "MOM_tracer_pkg_utils pkg_reinit: the setup has a sponge or an ALE sponge, with which the packages would "//&
+      "register their tracers a second time.")
   call tracer_flow_control_init(restart, p%day, p%fx%G, p%fx%GV, p%fx%US, p%h, p%fx%PF, p%fx%diag, OBC, p%CS, &
                                 p%sponge, p%ALE_sponge, p%tv)
 end subroutine pkg_reinit
@@ -158,29 +199,38 @@ subroutine pkg_end(p)
   deallocate(p%fluxes%p_surf_full)
   call deallocate_forcing_type(p%fluxes)
   deallocate(p%h, p%ea, p%eb, p%mld, p%tv%T, p%tv%S, p%sfc%SST, p%sfc%SSS)
+  if (allocated(p%grid_copy%G)) call restore_shared_grid(p%fx, p%grid_copy)
   call test_fixture_end(p%fx)
 end subroutine pkg_end
 
-!> Apply the column physics of every selected package once, for a time step of one day.  The thicknesses are
-!! not changed.  If evap is true the entrainment limits that make the packages apply the surface fluxes are given.
-subroutine pkg_step(p, evap, h_BL, debug)
+!> Apply the column physics of every selected package once, for a time step of one day, with the thicknesses
+!! before the step in p%h, the thicknesses after it in h_new, which are those in p%h by default, and the entrainment
+!! in p%ea and p%eb.  p%h is not changed: pkg_stocks, pkg_inventory and pkg_surface use p%h, so a test that wants
+!! them with the thicknesses after a step with h_new copies h_new to p%h first.  If evap is true the limits
+!! pkg_evap_CFL and pkg_min_forcing_m, which make the packages apply the surface fluxes, are given.
+subroutine pkg_step(p, evap, h_BL, debug, h_new)
   type(pkg_type), target,     intent(inout) :: p    !< The setup, whose tracers are updated
   logical,          optional, intent(in)    :: evap !< If true, pass the arguments that select the surface fluxes
   real, pointer,    optional, intent(in)    :: h_BL(:,:) !< The boundary layer thickness [H ~> m or kg m-2]
   logical,          optional, intent(in)    :: debug !< If true, the packages calculate checksums, by default false
+  real,             optional, intent(in)    :: h_new(p%fx%G%isd:,p%fx%G%jsd:,:) !< The layer thicknesses after the
+                                                    !! step, p%h by default [H ~> m or kg m-2]
   ! Local variables
   type(optics_type), pointer :: optics => NULL() ! No optics are needed by these packages
+  real, allocatable :: h_after(:,:,:) ! The layer thicknesses after the step [H ~> m or kg m-2]
   logical :: use_evap ! True if the surface fluxes are applied
   logical :: use_debug ! True if the packages calculate checksums
 
   use_evap = .false. ; if (present(evap)) use_evap = evap
   use_debug = .false. ; if (present(debug)) use_debug = debug
+  h_after = p%h ; if (present(h_new)) h_after(:,:,:) = h_new(:,:,:)
   associate (G => p%fx%G, GV => p%fx%GV, US => p%fx%US)
     if (use_evap) then
-      call call_tracer_column_fns(p%h, p%h, p%ea, p%eb, p%fluxes, p%mld, p%dt, G, GV, US, p%tv, optics, p%CS, &
-                                  use_debug, evap_CFL_limit=0.2, minimum_forcing_depth=1.0*GV%m_to_H, h_BL=h_BL)
+      call call_tracer_column_fns(p%h, h_after, p%ea, p%eb, p%fluxes, p%mld, p%dt, G, GV, US, p%tv, optics, p%CS, &
+                                  use_debug, evap_CFL_limit=pkg_evap_CFL, &
+                                  minimum_forcing_depth=pkg_min_forcing_m*GV%m_to_H, h_BL=h_BL)
     else
-      call call_tracer_column_fns(p%h, p%h, p%ea, p%eb, p%fluxes, p%mld, p%dt, G, GV, US, p%tv, optics, p%CS, &
+      call call_tracer_column_fns(p%h, h_after, p%ea, p%eb, p%fluxes, p%mld, p%dt, G, GV, US, p%tv, optics, p%CS, &
                                   use_debug, h_BL=h_BL)
     endif
   end associate
@@ -244,7 +294,7 @@ subroutine pkg_put(p, name, t)
   tr%t(:,:,:) = t(:,:,:)
 end subroutine pkg_put
 
-!> Return the stocks that the dispatching module reports, with their names and units
+!> Return the stocks that the dispatching module reports, with their names and units, for the thicknesses in p%h
 subroutine pkg_stocks(p, values, names, units, n, stock_index)
   type(pkg_type),   intent(in)  :: p         !< The setup
   real,             intent(out) :: values(:) !< The stocks [conc kg]
@@ -258,7 +308,7 @@ subroutine pkg_stocks(p, values, names, units, n, stock_index)
 end subroutine pkg_stocks
 
 !> The integral of a tracer over the domain, weighted by the mass of the water, in the units of the stocks: the sum
-!! of the tracer, the layer thickness converted to kg m-2 and the cell area in m2.
+!! of the tracer, the layer thickness in p%h converted to kg m-2, the cell area in m2 and the mask of the ocean.
 real function pkg_inventory(p, tr)
   type(pkg_type), intent(in) :: p          !< The setup
   real,           intent(in) :: tr(p%fx%G%isd:,p%fx%G%jsd:,:) !< The tracer [conc]

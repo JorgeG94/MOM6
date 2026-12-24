@@ -12,8 +12,10 @@
 !! exactly, so the new tracer in a layer is that of an explicit diffusion step,
 !! phi_i + r f (phi_{i-1} - 2 phi_i + phi_{i+1}), with r = Coef / area, in which the fraction f of the
 !! layer that is within the boundary layer is the weight of the flux.  Fluxes through the coasts of the
-!! domain are zero.  Inputs are set in MKS units and results are compared in MKS units, so that running the
-!! suite with dimensional rescaling tests dimensional consistency.
+!! domain are zero.  One test has a column with layers of other thicknesses and a smaller area, in which the
+!! fluxes are worked out on the grid of the boundary layer and the harmonic mean thicknesses, and another has a
+!! diffusivity that varies with depth.  Inputs are set in MKS units and results are compared in MKS units, so
+!! that running the suite with dimensional rescaling tests dimensional consistency.
 module MOM_hor_bnd_diffusion_init_tests
 
 use MOM_diabatic_driver, only : diabatic_CS
@@ -62,8 +64,10 @@ subroutine collect_tests(tests)
     new_unittest("init reads every parameter", test_init_overrides), &
     new_unittest("uniform tracer is not changed", test_uniform_tracer), &
     new_unittest("explicit diffusion in a uniform boundary layer", test_uniform_boundary_layer), &
+    new_unittest("diffusivity that varies with depth", test_depth_varying_coef), &
     new_unittest("boundary layer depths that vary in the zonal direction", test_varying_boundary_layer), &
     new_unittest("flux limiters", test_flux_limiters), &
+    new_unittest("columns with different layer thicknesses and areas", test_unequal_columns), &
     new_unittest("HBD grid, conservation and monotonicity", test_grid_and_conservation) ]
 end subroutine collect_tests
 
@@ -113,19 +117,23 @@ subroutine setup_state(fx, st, used, hbl)
 end subroutine setup_state
 
 !> Set the diffusive coefficients so that explicit diffusion has dimensionless diffusivities rx and ry in
-!! the zonal and meridional directions, which are Kh dt / dx^2 and Kh dt / dy^2.
-subroutine set_coefficients(fx, st, rx, ry)
+!! the zonal and meridional directions, which are Kh dt / dx^2 and Kh dt / dy^2, optionally times a factor
+!! that varies with depth and is given at the interfaces.
+subroutine set_coefficients(fx, st, rx, ry, prof)
   type(test_fixture_type), intent(in)    :: fx !< The model setup
   type(hbd_state),         intent(inout) :: st !< The state to set
   real,                    intent(in)    :: rx !< The zonal diffusion number [nondim]
   real,                    intent(in)    :: ry !< The meridional diffusion number [nondim]
+  real,          optional, intent(in)    :: prof(:) !< A factor for the coefficients at each interface [nondim]
+  real :: fac(size(st%Coef_x, 3)) ! The factor for the coefficients at each interface [nondim]
   integer :: i, j
 
+  fac(:) = 1.0 ; if (present(prof)) fac(:) = prof(:)
   do j=fx%G%jsd,fx%G%jed ; do i=fx%G%IsdB,fx%G%IedB
-    st%Coef_x(i,j,:) = rx * fx%G%areaT(min(max(i, fx%G%isd), fx%G%ied), j)
+    st%Coef_x(i,j,:) = rx * fx%G%areaT(min(max(i, fx%G%isd), fx%G%ied), j) * fac(:)
   enddo ; enddo
   do j=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied
-    st%Coef_y(i,j,:) = ry * fx%G%areaT(i, min(max(j, fx%G%jsd), fx%G%jed))
+    st%Coef_y(i,j,:) = ry * fx%G%areaT(i, min(max(j, fx%G%jsd), fx%G%jed)) * fac(:)
   enddo ; enddo
 end subroutine set_coefficients
 
@@ -233,7 +241,8 @@ subroutine test_init_overrides(error)
   call test_fixture_end(fx)
 end subroutine test_init_overrides
 
-!> Check that diffusing a tracer that is uniform leaves it unchanged
+!> Check that diffusing a tracer that is uniform in the computational domain leaves it unchanged, while the halos
+!! keep the values of 100 that setup_state puts there, so that any flux through the coasts would change it
 subroutine test_uniform_tracer(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -245,7 +254,7 @@ subroutine test_uniform_tracer(error)
   call test_fixture_init(fx, "hbd_uniform", [character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True'])
   call setup_state(fx, st, used, 260.0)
   call set_coefficients(fx, st, 0.3, 0.2)
-  st%tr1(:,:,:) = 4.0 ; st%tr2(:,:,:) = -2.5
+  st%tr1(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,:) = 4.0 ; st%tr2(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,:) = -2.5
   call hor_bnd_diffusion(fx%G, fx%GV, fx%US, st%h, st%Coef_x, st%Coef_y, 1.0 * fx%US%s_to_T, st%Reg, st%visc, st%CS)
   do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
     call check_real(error, st%tr1(i,j,k), 4.0, thr=1e-12, rel=.true., more="uniform tracer 1 is not changed")
@@ -296,6 +305,44 @@ subroutine test_uniform_boundary_layer(error)
   enddo
 end subroutine test_uniform_boundary_layer
 
+!> Check the diffusion with coefficients that vary with depth.  The coefficient of a layer is the mean of the values
+!! at its interfaces, which are 1, 2, 3, 4, 5 and 6 times those for diffusion numbers of rx and ry.  With a boundary
+!! layer of 200 m, the grid of the boundary layer has the first two layers, which have coefficients of 1.5 and 2.5
+!! times those numbers.
+subroutine test_depth_varying_coef(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(hbd_state), target :: st
+  real, allocatable :: t1_0(:,:,:), t1_exp(:,:,:) ! The initial and expected tracers [conc]
+  real :: w(5), wx(0:4,5), wy(5) ! The weights of the fluxes in the layers [nondim]
+  real :: prof(6) ! The factor for the coefficients at the interfaces [nondim]
+  real, parameter :: rx = 0.05, ry = 0.075 ! The diffusion numbers for a factor of 1 [nondim]
+  logical :: used
+  integer :: i, j, k
+
+  call test_fixture_init(fx, "hbd_depth_coef", [character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', &
+                                                'APPLY_LIMITER = False'])
+  call setup_state(fx, st, used, 200.0)
+  prof(:) = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+  call set_coefficients(fx, st, rx, ry, prof)
+  allocate(t1_0, source=st%tr1) ; allocate(t1_exp, mold=t1_0)
+  call layer_weights(200.0, w)  ! 1, 1, 0, 0, 0
+  do k=1,5 ; w(k) = w(k) * 0.5 * (prof(k) + prof(k+1)) ; enddo
+  do k=1,5 ; wx(:,k) = w(k) ; enddo
+  wx(0,:) = 0.0 ; wx(4,:) = 0.0
+  wy(:) = w(:)
+  call expected_tracer(fx, t1_0, wx, wy, rx, ry, t1_exp)
+  call hor_bnd_diffusion(fx%G, fx%GV, fx%US, st%h, st%Coef_x, st%Coef_y, 1.0 * fx%US%s_to_T, st%Reg, st%visc, st%CS)
+  do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    call check_real(error, st%tr1(i,j,k), t1_exp(i,j,k), thr=1e-9, rel=.true., &
+                    more="tracer with a coefficient that varies with depth, layer "//to_string(k)//" at i="// &
+                    to_string(i)//" j="//to_string(j))
+  enddo ; enddo ; enddo
+  deallocate(t1_0, t1_exp)
+  call end_state(fx, st)
+  call test_fixture_end(fx)
+end subroutine test_depth_varying_coef
+
 !> Release the memory of a state
 subroutine end_state(fx, st)
   type(test_fixture_type), intent(in)    :: fx !< The model setup
@@ -310,7 +357,10 @@ end subroutine end_state
 !> Check the diffusion in boundary layers that are 100 m deep in the two western columns and 300 m deep in the
 !! two eastern columns, with and without a linear transition to zero flux at the base of the boundary layer.
 !! Without it, the flux at a pair of columns is applied in the layers above the shallower boundary layer, and
-!! with it the flux is tapered over the layers between the depths of the two boundary layers.
+!! with it the flux is tapered over the layers between the depths of the two boundary layers.  The transition is
+!! only applied if the two boundary layers end more than one layer of the HBD grid apart, so in a third case
+!! with boundary layers of 0, 100, 200 and 200 m and the transition, the flux between the 100 m and 200 m
+!! boundary layers is in the first layer only, and there is no flux from the column with no boundary layer.
 subroutine test_varying_boundary_layer(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -319,14 +369,16 @@ subroutine test_varying_boundary_layer(error)
   real :: w(5), wx(0:4,5), rx, ry, hb(4) ! Weights and diffusion numbers [nondim] and boundary layer depths [m]
   logical :: used
   integer :: ic, i, j, k, I_u
+  integer :: kmax_exp ! The expected number of layers of the HBD grid at the second u-point
   character(len=40) :: label
 
-  hb(:) = [100.0, 100.0, 300.0, 300.0]
-  do ic=1,2
+  do ic=1,3
+    hb(:) = [100.0, 100.0, 300.0, 300.0]
+    if (ic == 3) hb(:) = [0.0, 100.0, 200.0, 200.0]
     write(label, '("hbd_varying_bl_",i0)') ic
-    call test_fixture_init(fx, trim(label), [character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', &
+    call test_fixture_init(fx, trim(label), ([character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', &
                            'APPLY_LIMITER = False', &
-                           merge('HBD_LINEAR_TRANSITION = True ', 'HBD_LINEAR_TRANSITION = False', ic==2)])
+                           merge('HBD_LINEAR_TRANSITION = True ', 'HBD_LINEAR_TRANSITION = False', ic>=2)]))
     call setup_state(fx, st, used, 100.0)
     do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
       st%hML(i,j) = hb(min(max(i - fx%G%isc + 1, 1), 4)) * fx%GV%m_to_H
@@ -341,6 +393,8 @@ subroutine test_varying_boundary_layer(error)
       wx(I_u,:) = w(:)
     enddo
     if (ic == 2) wx(2,:) = [1.0, 0.75, 0.25, 0.0, 0.0]
+    ! With the transition, there would be a flux in the layers below a boundary layer of zero thickness.
+    if (ic == 3) wx(1,:) = 0.0
     call expected_varying(fx, t1_0, wx, rx, ry, hb, t1_exp)
     call hor_bnd_diffusion(fx%G, fx%GV, fx%US, st%h, st%Coef_x, st%Coef_y, 1.0 * fx%US%s_to_T, st%Reg, st%visc, st%CS)
     do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
@@ -349,10 +403,12 @@ subroutine test_varying_boundary_layer(error)
                       " j="//to_string(j))
     enddo ; enddo ; enddo
     ! The HBD grid has layers with the interfaces of the columns and the deepest boundary layer
-    call check(error, st%CS%hbd_u_kmax(fx%G%isc,fx%G%jsc), 1, more="HBD grid between 100 m boundary layers")
-    call check(error, st%CS%hbd_u_kmax(fx%G%isc+1,fx%G%jsc), 3, more="HBD grid between 100 and 300 m boundary layers")
-    call check_real(error, sum(st%CS%hbd_grd_u(fx%G%isc+1,fx%G%jsc,:)) * fx%GV%H_to_m, 300.0, thr=1e-9, rel=.true., &
-                    more="HBD grid extends to the deepest boundary layer")
+    call check(error, st%CS%hbd_u_kmax(fx%G%isc,fx%G%jsc), 1, more="HBD grid at the first u-point, "//trim(label))
+    kmax_exp = nint(hb(3) / 100.0)
+    call check(error, st%CS%hbd_u_kmax(fx%G%isc+1,fx%G%jsc), kmax_exp, &
+               more="HBD grid at the second u-point, "//trim(label))
+    call check_real(error, sum(st%CS%hbd_grd_u(fx%G%isc+1,fx%G%jsc,:)) * fx%GV%H_to_m, hb(3), thr=1e-9, rel=.true., &
+                    more="HBD grid extends to the deepest boundary layer, "//trim(label))
     deallocate(t1_0, t1_exp)
     call end_state(fx, st)
     call test_fixture_end(fx)
@@ -360,8 +416,8 @@ subroutine test_varying_boundary_layer(error)
 end subroutine test_varying_boundary_layer
 
 !> The new tracer concentration after one step of explicit diffusion when the weights of the zonal flux are
-!! given at each u-point and layer, and the weights of the meridional flux are those of the boundary layer that
-!! is the shallower of the two columns' (the same in both columns of a meridional pair)
+!! given at each u-point and layer, and the weights of the meridional flux are those of the column's own boundary
+!! layer (which is the same in both columns of a meridional pair)
 subroutine expected_varying(fx, t0, wx, rx, ry, hb, t_new)
   type(test_fixture_type), intent(in)  :: fx      !< The model setup
   real,                    intent(in)  :: t0(fx%G%isd:,fx%G%jsd:,:) !< The initial tracer [conc]
@@ -390,8 +446,11 @@ end subroutine expected_varying
 
 !> Check the flux limiters on the native grid and on the grid of the boundary layer, which limit the flux
 !! in a layer to a fraction 0.2 of the difference in the tracer content of the two cells.  The effective
-!! diffusion number in each layer is the smaller of rx w and 0.2 for the native limiter, or w min(rx, 0.2)
-!! for the limiter on the HBD grid, in which the limit applies to the part of the layer in the boundary layer.
+!! diffusion number in each layer is the smaller of rx w and 0.2 for the native limiter alone (the first case), or
+!! w min(rx, 0.2) for the limiter on the HBD grid, in which the limit applies to the part of the layer in the
+!! boundary layer.  In the second case the native limiter is on as well (APPLY_LIMITER keeps its default), but it
+!! cannot bind once the limiter on the HBD grid has limited the flux.  The native limiter with columns of different
+!! thicknesses and areas is tested in test_unequal_columns.
 subroutine test_flux_limiters(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -405,8 +464,8 @@ subroutine test_flux_limiters(error)
   rx = 0.36 ; ry = 0.25
   do ic=1,2
     write(label, '("hbd_limiter_",i0)') ic
-    call test_fixture_init(fx, trim(label), [character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', &
-                           merge('APPLY_LIMITER_REMAP = True ', 'APPLY_LIMITER_REMAP = False', ic==2)])
+    call test_fixture_init(fx, trim(label), ([character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', &
+                           merge('APPLY_LIMITER_REMAP = True ', 'APPLY_LIMITER_REMAP = False', ic==2)]))
     call setup_state(fx, st, used, 250.0)
     call set_coefficients(fx, st, rx, ry)
     allocate(t1_0, source=st%tr1) ; allocate(t1_exp, mold=t1_0) ; allocate(t1_unlimited, mold=t1_0)
@@ -439,6 +498,159 @@ subroutine test_flux_limiters(error)
   enddo
 end subroutine test_flux_limiters
 
+!> Check the diffusion when the second column has layers of 50, 150, 50, 150 and 100 m and half the area of the
+!! others, with a boundary layer of 240 m everywhere and tracers that are uniform in each column, without and with
+!! the native flux limiter.  The flux per unit thickness on the grid of the boundary layer is -Coef (phi_R - phi_L)
+!! down to 240 m, and is reintegrated onto layers whose thicknesses are the harmonic means of those of the two
+!! columns, except in a layer whose center in either column is below 240 m.  This gives a flux "thickness", the
+!! flux divided by -Coef (phi_R - phi_L), for each face and layer:
+!!  - between two columns of 100 m layers, the 100 m of the first two layers;
+!!  - between the second column and another, the harmonic mean thicknesses of the first two layers, 200/3 m and
+!!    120 m, and none in the third layer, whose center is at 225 m in the second column but 250 m in the other;
+!!  - between two cells of the second column, the first three layers, of which 40 m of the 50 m of the third.
+!! Some of the flux in the third layer of the HBD grid is lost between the second column and the others, as the
+!! harmonic mean layers are thinner.  The native limiter limits the flux in a layer to -0.2 times the difference
+!! in the tracer content, area * phi * h, of the two cells (as in the documentation of the module), and sets it
+!! to zero if the flux and that difference have opposite signs, which can happen when a flux goes down the
+!! gradient of concentration but up the gradient of content, as in some layers here.
+subroutine test_unequal_columns(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(hbd_state), target :: st
+  real, allocatable :: t1_0(:,:,:), t1_exp(:,:,:), t1_unlim(:,:,:) ! The tracers [conc]
+  real, allocatable :: areaT_save(:,:), IareaT_save(:,:) ! The saved areas [L2 ~> m2] and inverses [L-2 ~> m-2]
+  real :: hcol(4,5) ! The thicknesses of the layers in each column [m]
+  real :: acol(4)   ! The area of each column [m2]
+  real :: fu(0:4,5) ! The flux thickness at each u-point [m]
+  real :: fv(4,5)   ! The flux thickness at the v-points of each column [m]
+  real :: rx, ry    ! The diffusion numbers for the area of the 100 m columns [nondim]
+  real :: c0, c1    ! The tracer content of a layer before and after [conc m3]
+  real :: diff      ! The largest change that the limiter makes [conc]
+  integer :: n_zero, n_bind ! The numbers of fluxes that the limiter sets to zero or to its limit
+  logical :: used
+  integer :: ic, i, j, k, ii
+  character(len=40) :: label
+
+  rx = 0.36 ; ry = 0.25
+  hcol(:,:) = 100.0 ; hcol(2,:) = [50.0, 150.0, 50.0, 150.0, 100.0]
+  fu(:,:) = 0.0 ; fv(:,:) = 0.0
+  fu(1,1:2) = [200.0/3.0, 120.0] ; fu(2,1:2) = [200.0/3.0, 120.0] ; fu(3,1:2) = [100.0, 100.0]
+  do ii=1,4 ; fv(ii,1:2) = [100.0, 100.0] ; enddo
+  fv(2,1:3) = [50.0, 150.0, 40.0]
+  do ic=1,2
+    write(label, '("hbd_unequal_",i0)') ic
+    call test_fixture_init(fx, trim(label), ([character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', &
+                           merge('APPLY_LIMITER = True ', 'APPLY_LIMITER = False', ic==2)]))
+    call setup_state(fx, st, used, 240.0)
+    call set_coefficients(fx, st, rx, ry)
+    do k=1,5 ; st%h(fx%G%isc+1,:,k) = hcol(2,k) * fx%GV%m_to_H ; enddo
+    ! The second column has half the area, which only changes the limiter and the update of the tracer.
+    allocate(areaT_save, source=fx%G%areaT) ; allocate(IareaT_save, source=fx%G%IareaT)
+    fx%G%areaT(fx%G%isc+1,:) = 0.5 * fx%G%areaT(fx%G%isc+1,:)
+    fx%G%IareaT(fx%G%isc+1,:) = 2.0 * fx%G%IareaT(fx%G%isc+1,:)
+    acol(:) = fx%G%areaT(fx%G%isc,fx%G%jsc) * fx%US%L_to_m**2 ; acol(2) = 0.5 * acol(2)
+
+    allocate(t1_0, source=st%tr1) ; allocate(t1_exp, mold=t1_0) ; allocate(t1_unlim, mold=t1_0)
+    call expected_unequal(fx, t1_0, hcol, acol, fu, fv, rx, ry, .false., t1_unlim, n_zero, n_bind)
+    call expected_unequal(fx, t1_0, hcol, acol, fu, fv, rx, ry, (ic == 2), t1_exp, n_zero, n_bind)
+    if (ic == 2) then
+      ! These check that the case exercises both branches of the limiter.
+      diff = maxval(abs(t1_exp - t1_unlim))
+      call check(error, diff > 0.05, more="the limiter changes the result in "//trim(label))
+      call check(error, n_zero > 0, more="the limiter sets some fluxes up the gradient of content to zero")
+      call check(error, n_bind > 0, more="the limiter limits some fluxes")
+    endif
+
+    call hor_bnd_diffusion(fx%G, fx%GV, fx%US, st%h, st%Coef_x, st%Coef_y, 1.0 * fx%US%s_to_T, st%Reg, st%visc, st%CS)
+    do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+      call check_real(error, st%tr1(i,j,k), t1_exp(i,j,k), thr=1e-9, rel=.true., &
+                      more="tracer, "//trim(label)//", layer "//to_string(k)//" at i="//to_string(i)// &
+                      " j="//to_string(j))
+    enddo ; enddo ; enddo
+    ! The tracer content of each layer is conserved.
+    do k=1,fx%GV%ke
+      c0 = 0.0 ; c1 = 0.0
+      do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+        ii = i - fx%G%isc + 1
+        c0 = c0 + acol(ii) * hcol(ii,k) * t1_0(i,j,k)
+        c1 = c1 + acol(ii) * hcol(ii,k) * st%tr1(i,j,k)
+      enddo ; enddo
+      call check_real(error, c1, c0, thr=1e-12, rel=.true., more="tracer content of layer "//to_string(k)// &
+                      " is conserved in "//trim(label))
+    enddo
+
+    fx%G%areaT(:,:) = areaT_save(:,:) ; fx%G%IareaT(:,:) = IareaT_save(:,:)
+    deallocate(t1_0, t1_exp, t1_unlim, areaT_save, IareaT_save)
+    call end_state(fx, st)
+    call test_fixture_end(fx)
+  enddo
+end subroutine test_unequal_columns
+
+!> The new tracer concentration after one step of diffusion with fluxes of -Coef (phi_R - phi_L) times a flux
+!! thickness for each face and layer, with Coef the diffusion number times the area of the first column, and
+!! optionally the native flux limiter, in MKS units.
+subroutine expected_unequal(fx, t0, hcol, acol, fu, fv, rx, ry, limit, t_new, n_zero, n_bind)
+  type(test_fixture_type), intent(in)  :: fx        !< The model setup
+  real,                    intent(in)  :: t0(fx%G%isd:,fx%G%jsd:,:) !< The initial tracer [conc]
+  real,                    intent(in)  :: hcol(4,5) !< The thicknesses of the layers in each column [m]
+  real,                    intent(in)  :: acol(4)   !< The area of each column [m2]
+  real,                    intent(in)  :: fu(0:4,5) !< The flux thickness at each u-point, 0 at coasts [m]
+  real,                    intent(in)  :: fv(4,5)   !< The flux thickness at the interior v-points of each
+                                                    !! column [m]
+  real,                    intent(in)  :: rx        !< The zonal diffusion number [nondim]
+  real,                    intent(in)  :: ry        !< The meridional diffusion number [nondim]
+  logical,                 intent(in)  :: limit     !< If true, apply the native flux limiter
+  real,                    intent(out) :: t_new(fx%G%isd:,fx%G%jsd:,:) !< The new tracer [conc]
+  integer,                 intent(out) :: n_zero    !< The number of fluxes that the limiter sets to zero
+  integer,                 intent(out) :: n_bind    !< The number of fluxes that the limiter sets to its limit
+  real :: Fx_flux(0:4,3,5) ! The zonal fluxes [conc m3]
+  real :: Fy_flux(4,0:3,5) ! The meridional fluxes [conc m3]
+  integer :: i, j, k, ii, jj
+
+  Fx_flux(:,:,:) = 0.0 ; Fy_flux(:,:,:) = 0.0 ; n_zero = 0 ; n_bind = 0
+  do k=1,5 ; do jj=1,3
+    j = fx%G%jsc + jj - 1
+    do ii=1,3
+      i = fx%G%isc + ii - 1
+      Fx_flux(ii,jj,k) = -(rx * acol(1)) * fu(ii,k) * (t0(i+1,j,k) - t0(i,j,k))
+      if (limit) call limit_flux(Fx_flux(ii,jj,k), acol(ii) * hcol(ii,k) * t0(i,j,k), &
+                                 acol(ii+1) * hcol(ii+1,k) * t0(i+1,j,k), n_zero, n_bind)
+    enddo
+  enddo ; enddo
+  do k=1,5 ; do jj=1,2 ; do ii=1,4
+    i = fx%G%isc + ii - 1 ; j = fx%G%jsc + jj - 1
+    Fy_flux(ii,jj,k) = -(ry * acol(1)) * fv(ii,k) * (t0(i,j+1,k) - t0(i,j,k))
+    if (limit) call limit_flux(Fy_flux(ii,jj,k), acol(ii) * hcol(ii,k) * t0(i,j,k), &
+                               acol(ii) * hcol(ii,k) * t0(i,j+1,k), n_zero, n_bind)
+  enddo ; enddo ; enddo
+
+  t_new(:,:,:) = t0(:,:,:)
+  do k=1,5 ; do jj=1,3 ; do ii=1,4
+    i = fx%G%isc + ii - 1 ; j = fx%G%jsc + jj - 1
+    t_new(i,j,k) = t0(i,j,k) + ((Fx_flux(ii-1,jj,k) - Fx_flux(ii,jj,k)) + (Fy_flux(ii,jj-1,k) - Fy_flux(ii,jj,k))) / &
+                               (acol(ii) * hcol(ii,k))
+  enddo ; enddo ; enddo
+end subroutine expected_unequal
+
+!> Limit a flux from a left to a right cell to -0.2 times the difference in their tracer contents, and set it
+!! to zero if it has the opposite sign to that difference.
+subroutine limit_flux(F, cont_L, cont_R, n_zero, n_bind)
+  real,    intent(inout) :: F      !< The flux [conc m3]
+  real,    intent(in)    :: cont_L !< The tracer content of the left cell [conc m3]
+  real,    intent(in)    :: cont_R !< The tracer content of the right cell [conc m3]
+  integer, intent(inout) :: n_zero !< The number of fluxes set to zero
+  integer, intent(inout) :: n_bind !< The number of fluxes set to the limit
+  real :: F_max ! The largest flux [conc m3]
+
+  if (F == 0.0) return
+  F_max = -0.2 * (cont_R - cont_L)
+  if ((F > 0.0) .neqv. (F_max > 0.0)) then
+    F = 0.0 ; n_zero = n_zero + 1
+  elseif (abs(F) > abs(F_max)) then
+    F = F_max ; n_bind = n_bind + 1
+  endif
+end subroutine limit_flux
+
 !> Check the HBD grid, that the tracer content of each layer is conserved, that layers below the boundary layer
 !! are not changed, and that the limiter prevents new extrema while diffusion without it does not.
 subroutine test_grid_and_conservation(error)
@@ -453,8 +665,8 @@ subroutine test_grid_and_conservation(error)
 
   do ic=1,2
     write(label, '("hbd_conserve_",i0)') ic
-    call test_fixture_init(fx, trim(label), [character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', &
-                           'HBD_DEBUG = True', merge('APPLY_LIMITER = True ', 'APPLY_LIMITER = False', ic==1)])
+    call test_fixture_init(fx, trim(label), ([character(len=60) :: 'USE_HORIZONTAL_BOUNDARY_DIFFUSION = True', &
+                           'HBD_DEBUG = True', merge('APPLY_LIMITER = True ', 'APPLY_LIMITER = False', ic==1)]))
     call setup_state(fx, st, used, 250.0)
     call set_coefficients(fx, st, 1.2, 1.2)
     allocate(t1_0, source=st%tr1) ; allocate(t2_0, source=st%tr2)

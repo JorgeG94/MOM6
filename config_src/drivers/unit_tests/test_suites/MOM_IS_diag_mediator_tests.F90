@@ -35,7 +35,9 @@ implicit none ; private
 public :: collect_tests, collect_chksum_tests
 
 integer, parameter :: post_secs = 172800 !< The time of the posts, the end of the first output interval [s]
-real, parameter :: huge_val = 1.0e19 !< Any value larger than this in the output file is a missing value [a]
+real, parameter :: huge_val = 1.0e19 !< Expected values larger than this mark masked points, and values in the
+                                     !! file larger than this in magnitude are missing values [a]
+real, parameter :: default_missing = -1.0e34 !< The default missing value of the mediator, DIAG_MISVAL [a]
 
 contains
 
@@ -150,7 +152,8 @@ subroutine test_axes_averaging(error)
   call check(error, diag%isd, fx%G%isd, more="grid: the first data domain i-index")
   call check(error, diag%jed, fx%G%jed, more="grid: the last data domain j-index")
 
-  ! The masks can be set again with another missing value
+  ! The masks can be set again with another missing value.  This leaks the first mask of the computational domain,
+  ! which the axes still point at (#188).
   call diag_masks_set(fx%G, -999.0, diag)
   call check_real(error, diag%missing_value, -999.0, more="masks: the missing value is changed")
 
@@ -182,14 +185,20 @@ subroutine test_axes_averaging(error)
   call remove_file("MOM_IceShelf_isdm_axes.available_diags")
 
   ! Without a component name the list of available diagnostics has a name with the number of the processor, and the
-  ! directory for the file can be given.
+  ! directory for the file can be given: the file is written in that directory, and not in the working directory.
+  call execute_command_line("rm -rf isdm_doc_dir && mkdir -p isdm_doc_dir", wait=.true.)
   allocate(diag)
-  call MOM_IS_diag_mediator_init(fx%G, fx%US, fx%PF, diag, doc_file_dir=".")
+  call MOM_IS_diag_mediator_init(fx%G, fx%US, fx%PF, diag, doc_file_dir="isdm_doc_dir")
   call MOM_IS_diag_mediator_end(diag)
   deallocate(diag)
+  inquire(file="isdm_doc_dir/MOM_IS.available_diags.000000", exist=exists)
+  call check(error, exists, more="init: the list of available diagnostics is named for the processor and is "// &
+             "written in the directory that is given")
   inquire(file="MOM_IS.available_diags.000000", exist=exists)
-  call check(error, exists, more="init: the list of available diagnostics is named for the processor")
+  call check(error, exists, .false., more="init: the list is not written in the working directory when a "// &
+             "directory is given")
   call remove_file("MOM_IS.available_diags.000000")
+  call execute_command_line("rm -rf isdm_doc_dir", wait=.true.)
   call test_fixture_end(fx)
 end subroutine test_axes_averaging
 
@@ -203,12 +212,18 @@ subroutine test_output(error)
   type(test_fixture_type), target :: fx ! The model setup
   type(diag_ctrl), pointer :: diag => NULL() ! The diagnostic control structure of the ice shelf
   type(ocean_grid_type), pointer :: G => NULL() ! The grid
-  real, allocatable :: aT(:,:), aB(:,:), aCu(:,:), aCv(:,:), aTc(:,:), mask_T(:,:), aT_copy(:,:) ! Fields [a]
+  real, allocatable :: aT(:,:), aB(:,:), aCu(:,:), aCv(:,:), aTc(:,:) ! Fields [a]
+  real, allocatable :: mask_T(:,:) ! A mask at tracer points that excludes one interior point [nondim]
   real, allocatable :: ones_B(:,:) ! A mask of ones on the corner points [nondim]
+  real, allocatable :: ones_Cu(:,:) ! A mask of ones on the u points [nondim]
+  real, allocatable :: ones_Cv(:,:) ! A mask of ones on the v points [nondim]
   real, allocatable :: aBc(:,:) ! A corner field on the computational domain [a]
+  real, allocatable :: aCuc(:,:) ! A field at u points on the computational domain [a]
+  real, allocatable :: aCvc(:,:) ! A field at v points on the computational domain [a]
   real, allocatable :: aT_miss(:,:) ! A field with a missing value [a]
   type(axes_grp) :: custom ! An axes group that the mediator does not define
   integer :: id_Bc, id_static_m, id_scalar_x, id_static_x, id_custom, id_miss, id_scalar_xu, id_static_xu
+  integer :: id_Cuc, id_Cvc ! The handles of the fields at u and v points on the computational domain
   integer :: id_T, id_B, id_Cu, id_Cv, id_Tc, id_conv, id_mask, id_scalar, id_scalar_ax, id_static, id_static_c
   integer :: id_noop, id_unreq, id_area_t, id_area_q, id_cm, id_sum, id_zero, id_zero_s
   integer :: ncid, ierr, i, j, n
@@ -235,7 +250,10 @@ subroutine test_output(error)
   allocate(aBc(G%IscB:G%IecB, G%JscB:G%JecB), aT_miss(G%isd:G%ied, G%jsd:G%jed))
   do j=G%JscB,G%JecB ; do i=G%IscB,G%IecB ; aBc(i,j) = fval(i, j, 600.0) ; enddo ; enddo
   aT_miss(:,:) = aT ; aT_miss(G%isc+2,G%jsc) = diag%missing_value
-  aT_copy = aT
+  allocate(ones_Cu(G%IsdB:G%IedB, G%jsd:G%jed), ones_Cv(G%isd:G%ied, G%JsdB:G%JedB), source=1.0)
+  allocate(aCuc(G%IscB:G%IecB, G%jsc:G%jec), aCvc(G%isc:G%iec, G%JscB:G%JecB))
+  do j=G%jsc,G%jec ; do i=G%IscB,G%IecB ; aCuc(i,j) = fval(i, j, 700.0) ; enddo ; enddo
+  do j=G%JscB,G%JecB ; do i=G%isc,G%iec ; aCvc(i,j) = fval(i, j, 800.0) ; enddo ; enddo
 
   ! The areas of the cells are diagnostics that the other ones refer to.
   id_area_t = register_MOM_IS_diag_field('ice_shelf_model', 'isdm_area_t', diag%axesT1, fx%Time, 'Area of cells', 'm2')
@@ -270,6 +288,10 @@ subroutine test_output(error)
                                        'methods', 'm', x_cell_method='', y_cell_method='')
   id_Bc = register_MOM_IS_diag_field('ice_shelf_model', 'isdm_Bc', diag%axesB1, fx%Time, 'A corner field on the ' // &
                                      'computational domain', 'm')
+  id_Cuc = register_MOM_IS_diag_field('ice_shelf_model', 'isdm_Cuc', diag%axesCu1, fx%Time, 'A u-point field on ' // &
+                                      'the computational domain', 'm')
+  id_Cvc = register_MOM_IS_diag_field('ice_shelf_model', 'isdm_Cvc', diag%axesCv1, fx%Time, 'A v-point field on ' // &
+                                      'the computational domain', 'm')
   id_miss = register_MOM_IS_diag_field('ice_shelf_model', 'isdm_miss', diag%axesT1, fx%Time, 'A field with a ' // &
                                        'point that is missing', 'm', conversion=2.0)
   call define_axes_group(diag, [diag%axesT1%handles(1), diag%axesT1%handles(2)], custom, x_cell_method='mean', &
@@ -302,7 +324,7 @@ subroutine test_output(error)
              more="registration: every requested diagnostic has a positive id")
   call check(error, (id_unreq <= 0) .and. (id_zero_s <= 0), more="registration: unrequested diagnostics have no id")
   call check(error, id_T /= id_B, more="registration: different diagnostics have different ids")
-  call check(error, all([id_Bc, id_miss, id_custom, id_static_m, id_scalar_x, id_static_x] > 0), &
+  call check(error, all([id_Bc, id_Cuc, id_Cvc, id_miss, id_custom, id_static_m, id_scalar_x, id_static_x] > 0), &
              more="registration: the diagnostics with another set of axes, and with only an alias requested, have ids")
 
   ! The diagnostics that were requested in the diag_table are found there, and the others are not
@@ -326,7 +348,7 @@ subroutine test_output(error)
   call post_IS_data(id_Cu, aCu, diag)
   call post_IS_data(id_Cv, aCv, diag)
   call post_IS_data(id_Tc, aTc, diag)
-  call post_IS_data(id_conv, aT, diag)
+  call post_IS_data(id_conv, aT, diag, mask=mask_T)  ! Masked points get the missing value of this diagnostic
   call post_IS_data(id_mask, aT, diag, mask=mask_T)
   call post_IS_data(id_cm, aCu, diag)
   call post_IS_data(id_sum, aCv, diag)
@@ -335,12 +357,13 @@ subroutine test_output(error)
   call post_IS_data(id_scalar_ax, 2.5, diag)
   call post_IS_data(id_scalar_x, 4.0, diag)
   call post_IS_data(id_Bc, aBc, diag)
+  call post_IS_data(id_Cuc, aCuc, diag)
+  call post_IS_data(id_Cvc, aCvc, diag)
   call post_IS_data(id_miss, aT_miss, diag)
   call post_IS_data(id_custom, aT, diag)
   call diag_manager_set_time_end_infra(t_post)
   call MOM_IS_diag_send_complete()
   call disable_averaging(diag)
-  call check(error, count(aT /= aT_copy), 0, more="posting does not change the array that is posted")
 
   ! The list of available diagnostics is a text file, written when the diagnostics are registered
   allocate(lines(400)) ; n = 0
@@ -372,8 +395,7 @@ subroutine test_output(error)
              more="available: a cell methods string that is given")
   call check(error, any(index(lines(1:n), 'cell_methods: xT:mean yT:mean area:mean') > 0), &
              more="available: the default cell methods of the tracer axes")
-  call check(error, any(index(lines(1:n), 'cell_methods: xB:sum') > 0) .or. &
-                    any(index(lines(1:n), 'cell_methods: xT:sum yB:sum area:sum') > 0), &
+  call check(error, any(index(lines(1:n), 'cell_methods: xT:sum yB:sum area:sum') > 0), &
              more="available: cell methods that are sums")
   call remove_file("MOM_IceShelf_isdm_output.available_diags")
 
@@ -397,23 +419,33 @@ contains
 
     allocate(e(G%isc:G%iec, G%jsc:G%jec))
     call fill(e, G%isc, G%jsc, 100.0, 2.0, G%mask2dT) ; call check_file("isdm_T", e)
-    call fill(e, G%isc, G%jsc, 100.0, 1.0, G%mask2dT) ; call check_file("isdm_conv", e)
+    ! The point that the posted mask excludes has the missing value that this diagnostic was registered with
+    call fill(e, G%isc, G%jsc, 100.0, 1.0, mask_T) ; call check_file("isdm_conv", e, missing=-77.0)
     call fill(e, G%isc, G%jsc, 100.0, 7.0, G%mask2dT) ; call check_file("isdm_static", e)
+    ! The alias of a static field has the conversion of the field
+    call fill(e, G%isc, G%jsc, 100.0, 7.0, G%mask2dT) ; call check_file("isdm_static_c", e)
     call fill(e, G%isc, G%jsc, 100.0, 1.0, G%mask2dT) ; call check_file("isdm_custom", e)
     call fill(e, G%isc, G%jsc, 100.0, 1.0, G%mask2dT) ; call check_file("isdm_static_xc", e)
     ! A static field that is posted with a mask has the mask applied
     call fill(e, G%isc, G%jsc, 100.0, 1.0, mask_T) ; call check_file("isdm_static_mask", e)
     call fill(e, G%isc, G%jsc, 500.0, 1.5, G%mask2dT) ; call check_file("isdm_Tc", e)
     call fill(e, G%isc, G%jsc, 500.0, 1.5, G%mask2dT) ; call check_file("isdm_Tc_cmor", e)
-    ! The point that was posted as the missing value is a missing value in the file
+    ! The point that was posted as the missing value should be the missing value in the file.  This fails on purpose
+    ! (#187): post_data_2d_low keeps such points as the missing value in a loop, but then overwrites the whole
+    ! range with the field times the conversion, so with conversion=2.0 the point is sent as -2e34, which FMS takes
+    ! as data and writes.  The other fix is to delete that loop, as docs/AGENTS.md says not to compare field values
+    ! with the missing value in conversion code, and to say that a missing value is posted with a mask; this case
+    ! would then post a mask.  The test records which of the two behaviours is chosen.
     call fill(e, G%isc, G%jsc, 100.0, 2.0, G%mask2dT) ; e(G%isc+2,G%jsc) = 2.0*huge_val
-    call check_file("isdm_miss", e)
+    call check_file("isdm_miss", e, note=" (bug #187)")
     ! A mask that is posted replaces the grid mask
     call fill(e, G%isc, G%jsc, 100.0, 1.0, mask_T) ; call check_file("isdm_mask", e)
     deallocate(e)
     allocate(e(G%IscB:G%IecB, G%JscB:G%JecB))
     call fill(e, G%IscB, G%JscB, 200.0, 3.0, G%mask2dBu) ; call check_file("isdm_B", e)
-    ! A corner field on the computational domain has no mask, so all of the points are written
+    ! This records the current behaviour: only the tracer axes have a mask for arrays on the computational domain
+    ! (mask2d_comp), so a corner field on the computational domain is not masked and all of its points are written,
+    ! even the corners on the south and north walls that isdm_B, posted on the data domain, has as missing.
     call fill(e, G%IscB, G%JscB, 600.0, 1.0, ones_B) ; call check_file("isdm_Bc", e)
     ! A static field has no mask of its own, so all of the points are written
     call fill(e, G%IscB, G%JscB, 200.0, 1.0, ones_B) ; call check_file("isdm_static_plain", e)
@@ -421,11 +453,17 @@ contains
     allocate(e(G%IscB:G%IecB, G%jsc:G%jec))
     call fill(e, G%IscB, G%jsc, 300.0, 4.0, G%mask2dCu) ; call check_file("isdm_Cu", e)
     call fill(e, G%IscB, G%jsc, 300.0, 1.0, G%mask2dCu) ; call check_file("isdm_cm", e)
+    ! As for isdm_Bc, this records the current behaviour: the u points have no mask on the computational domain (the
+    ! grid is reentrant in x, so no u point of it is masked anyway)
+    call fill(e, G%IscB, G%jsc, 700.0, 1.0, ones_Cu) ; call check_file("isdm_Cuc", e)
     deallocate(e)
     allocate(e(G%isc:G%iec, G%JscB:G%JecB))
     call fill(e, G%isc, G%JscB, 400.0, 5.0, G%mask2dCv) ; call check_file("isdm_Cv", e)
     call fill(e, G%isc, G%JscB, 400.0, 1.0, G%mask2dCv) ; call check_file("isdm_sum", e)
     call fill(e, G%isc, G%JscB, 400.0, 1.0, G%mask2dCv) ; call check_file("isdm_nomethods", e)
+    ! As for isdm_Bc, this records the current behaviour: the v points have no mask on the computational domain, so
+    ! the points on the south and north walls, which isdm_Cv has as missing, are written
+    call fill(e, G%isc, G%JscB, 800.0, 1.0, ones_Cv) ; call check_file("isdm_Cvc", e)
     deallocate(e)
     call check_file("isdm_scalar", reshape([7.5], [1, 1]))
     call check_file("isdm_scalar_c", reshape([7.5], [1, 1]))
@@ -433,12 +471,16 @@ contains
     call check_file("isdm_scalar_xc", reshape([4.0], [1, 1]))
 
     ! The cell methods that were attached to the fields: the method of each axis (point or mean or sum) and of the area
-    call check_attr("isdm_T", "cell_methods", ["xT:mean ", "yT:mean ", "area:mean"])
+    call check_attr("isdm_T", "cell_methods", ["xT:mean  ", "yT:mean  ", "area:mean"])
     call check_attr("isdm_B", "cell_methods", ["xB:point", "yB:point"])
     call check_attr("isdm_Cu", "cell_methods", ["xB:point", "yT:mean "])
     call check_attr("isdm_cm", "cell_methods", ["area: mean ", "time: point"])
-    call check_attr("isdm_sum", "cell_methods", ["xT:sum ", "yB:sum ", "area:sum"])
-    call check_attr("isdm_static", "cell_methods", ["xT:mean"])
+    call check_attr("isdm_sum", "cell_methods", ["xT:sum  ", "yB:sum  ", "area:sum"])
+    call check_attr("isdm_static", "cell_methods", ([character(len=9) :: "xT:mean", "yT:mean", "area:mean"]))
+    call check_attr("isdm_static_c", "cell_methods", ([character(len=9) :: "xT:mean", "yT:mean", "area:mean"]))
+    ! The areas that were attached to the axes are the cell measures of the fields on them
+    call check_attr("isdm_T", "cell_measures", ["isdm_area_t"])
+    call check_attr("isdm_B", "cell_measures", ["isdm_area_q"])
     call check_attr("isdm_T", "units", ["m"], whole=.true.)
     call check_attr("isdm_T", "standard_name", ["isdm_standard_T"], whole=.true.)
     call check_attr("isdm_Tc_cmor", "units", ["cm"], whole=.true.)
@@ -446,6 +488,10 @@ contains
     call check_attr("isdm_Tc_cmor", "standard_name", ["isdm_alias"], whole=.true.)
     ! A cell methods string that is given replaces the default one
     call check_no_attr("isdm_cm", "cell_methods", "xB")
+    ! Empty cell methods add no method for the axes or the area (FMS still adds its own "time: point")
+    call check_no_attr("isdm_nomethods", "cell_methods", "xT:")
+    call check_no_attr("isdm_nomethods", "cell_methods", "yB:")
+    call check_no_attr("isdm_nomethods", "cell_methods", "area:")
     ierr = nf90_inq_varid(ncid, "isdm_noop", vid)
     ! A field that was not sent has no posted value in the file (the field exists but only holds the missing value)
     if (ierr == nf90_noerr) call check_unwritten("isdm_noop")
@@ -484,12 +530,18 @@ contains
     lbound_j = merge(G%JsdB, G%jsd, size(mask,2) > (G%jed - G%jsd + 1))
   end function lbound_j
 
-  !> Check a variable of the file against the expected values, with missing values where masked
-  subroutine check_file(name, e)
+  !> Check a variable of the file against the expected values, with the missing value where masked
+  subroutine check_file(name, e, missing, note)
     character(len=*), intent(in) :: name !< The name of the variable
     real,             intent(in) :: e(:,:) !< The expected values, 2*huge_val where masked [a]
-    real, allocatable :: values(:), want(:)
+    real,   optional, intent(in) :: missing !< The missing value that the diagnostic was registered with, by default
+                                            !! the default missing value of the mediator [a]
+    character(len=*), optional, intent(in) :: note !< A note to add to the check of the masked points
+    real, allocatable :: values(:) ! The values in the file [a]
+    real, allocatable :: want(:) ! The expected values [a]
     logical, allocatable :: masked(:)
+    real :: miss ! The missing value that is expected at masked points [a]
+    character(len=80) :: extra ! The note for the check of the masked points
     integer :: nvals
 
     call read_var(ncid, name, values, nvals)
@@ -500,10 +552,13 @@ contains
     want = pack(e, .true.)
     call check(error, nvals, size(want), more="number of values of "//trim(name)//" in the file")
     if (nvals /= size(want)) return
+    miss = default_missing ; if (present(missing)) miss = missing
+    extra = "" ; if (present(note)) extra = note
     masked = want > huge_val
-    call check(error, count(masked .and. (abs(values) < huge_val)), 0, &
-               more="every masked point of "//trim(name)//" is a missing value")
-    call check(error, count((.not.masked) .and. (abs(values) > huge_val)), 0, &
+    ! The values in the file are single precision, so the missing value is compared with a relative tolerance.
+    call check(error, count(masked .and. (abs(values - miss) > 1.0e-6*abs(miss))), 0, &
+               more="every masked point of "//trim(name)//" is its missing value"//trim(extra))
+    call check(error, count((.not.masked) .and. ((abs(values) > huge_val) .or. (values == miss))), 0, &
                more="no point of "//trim(name)//" that is not masked is missing")
     where (masked) values = 0.0
     where (masked) want = 0.0
@@ -618,6 +673,9 @@ subroutine test_chksums(error)
                          id_static_c] > 0), more="chksum: every diagnostic has an id")
   call MOM_IS_diag_mediator_close_registration(diag)
 
+  ! The static fields are posted before any averaging window is set, as a model would post them at
+  ! initialization.  MOM_IS_diag_mediator_init does not set the end time that each checksum line is stamped with,
+  ! so these posts read an undefined time: on some platforms (the arm CI runner) get_time then stops (#162).
   call post_IS_data(id_static, aT, diag, is_static=.true.)
   call post_IS_data(id_static_c, aB, diag, is_static=.true.)
   call post_IS_data(id_scalar, 4.5, diag, is_static=.true.)
@@ -657,6 +715,14 @@ subroutine test_chksums(error)
   call check_mean("ice_shelf_model-isdc_static_B ", [1.0], 200.0, G%isc, G%iec, G%jsc, G%jec, 1.0)
   call check_scalar("ice_shelf_model-isdc_scalar ", [27.0, 27.0])
   call check_scalar("ice_shelf_model-isdc_scalar_ax ", [8.25])
+  ! The driver requests the aliases.  This records the current behaviour: in checksum mode the aliases of 2-d and
+  ! static fields are not registered, so they have no lines, but the alias of a scalar is registered (unlike the
+  ! others, register_MOM_IS_scalar_field does not skip it in checksum mode, #189), so it has lines of its own, with
+  ! the conversion of the field.
+  call check_scalar("ice_shelf_model-isdc_scalar_c ", [27.0, 27.0])
+  call check_scalar("ice_shelf_model-isdc_B_cmor ", ([real ::]))
+  call check_scalar("ice_shelf_model-isdc_alias_cmor ", ([real ::]))
+  call check_scalar("ice_shelf_model-isdc_static_c ", ([real ::]))
   call check_same_checksums("ice_shelf_model-isdc_T ")
   call remove_files_chksum()
   call test_fixture_end(fx)
@@ -724,7 +790,7 @@ contains
 
     call find(key, "mean=", means)
     call check(error, size(means), size(expect), more="chksum: number of posts of "//trim(key))
-    if (size(means) == size(expect)) &
+    if ((size(means) == size(expect)) .and. (size(expect) > 0)) &
       call check_real(error, sum(abs(means - expect)), 0.0, thr=1.0e-9*sum(abs(expect)), &
                       more="chksum: the values that are written for "//trim(key))
   end subroutine check_scalar

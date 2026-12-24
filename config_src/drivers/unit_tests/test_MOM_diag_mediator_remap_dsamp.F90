@@ -15,7 +15,8 @@ implicit none
 
 ! Remapped and downsampled diagnostics are registered in the module ocean_model_z_d2.
 call set_test_diagnostics([character(len=60) :: &
-    'ocean_model_z_d2:dz_TLp', 'ocean_model_z_d2:dz_Ti', 'ocean_model_z_d2:dz_ext'])
+    'ocean_model_z_d2:dz_TLp', 'ocean_model_z_d2:dz_Ti', 'ocean_model_z_d2:dz_ext', &
+    'ocean_model_z_d2:dz_TLz'])
 call set_remap_requests(remap=.true., dsamp=.true.)
 call set_remap_dsamp(4, 2, symmetric=.true.)
 call set_remap_obc(.true.)

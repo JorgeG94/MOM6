@@ -10,6 +10,10 @@
 !! first derivatives, specific volume against the inverse of density, the consistency of the
 !! scalar, 1-d array and index-range interfaces, and the analytic layer integrals of density and
 !! specific volume against Gauss-Legendre quadrature of point values.
+!!
+!! These tests check consistency, not values: a coefficient error that enters a value and its derivatives in the
+!! same way would pass all of them.  The check values in MOM_EOS_tests are the absolute reference for the forms of
+!! the equation of state, so a passing run of this suite alone does not validate a rewritten equation of state.
 module MOM_EOS_property_tests
 
 use MOM_EOS, only : EOS_type, EOS_manual_init, list_of_EOS, get_EOS_name
@@ -18,6 +22,7 @@ use MOM_EOS_base_type, only : EOS_base
 use MOM_EOS_Wright_full, only : Wright_full_EOS
 use MOM_EOS_TEOS10, only : TEOS10_EOS
 use MOM_EOS, only : EOS_LINEAR, EOS_ROQUET_RHO, EOS_WRIGHT, EOS_WRIGHT_FULL, EOS_WRIGHT_REDUCED, EOS_TEOS10
+use MOM_EOS, only : EOS_UNESCO, EOS_ROQUET_SPV
 use MOM_EOS, only : calculate_density, calculate_density_elem, calculate_density_derivs
 use MOM_EOS, only : calculate_density_second_derivs, calculate_spec_vol, calculate_specific_vol_derivs
 use MOM_EOS, only : calculate_compress, average_specific_vol, analytic_int_density_dz, analytic_int_specific_vol_dp
@@ -74,7 +79,7 @@ subroutine collect_tests(tests)
     new_unittest("all EOS: specific volume is the inverse of density", test_spv_vs_rho), &
     new_unittest("all EOS: specific volume derivatives vs -drho/rho^2", test_spv_derivs), &
     new_unittest("all EOS: calculate_compress is consistent with density and drho_dp", test_compress), &
-    new_unittest("all EOS: scalar, 1-d and index-range interfaces are bitwise identical", test_interfaces), &
+    new_unittest("all EOS: scalar and 1-d interfaces agree, index ranges are bitwise identical", test_interfaces), &
     new_unittest("all EOS: reference density and specific volume offsets", test_reference_offsets), &
     new_unittest("all EOS: physically plausible density, sound speed and signs", test_physical_sanity), &
     new_unittest("all EOS: fit range and query functions", test_queries), &
@@ -323,8 +328,10 @@ subroutine test_compress(error)
   enddo ; enddo
 end subroutine test_compress
 
-!> Check that the scalar, 1-d array and index-range versions of each routine in MOM_EOS return
-!! bitwise identical results (the tolerance is zero).
+!> Check that the scalar and 1-d array versions of each routine in MOM_EOS agree to a few ulp (some forms
+!! override the array routines, and a compiler may evaluate a vector loop in another order), and that the
+!! index-range versions, which run through the same array routines, give bitwise identical values inside the
+!! range and leave every output untouched outside it.
 subroutine test_interfaces(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
@@ -337,8 +344,10 @@ subroutine test_interfaces(error)
   real :: cr(np), cdp(np), crD(np), cdpD(np) ! Compress results for full arrays and with dom [various]
   real :: r1, s1, a1, b1, c1, d1, e1, f1 ! Scalar results [various]
   integer :: dom(2) ! The index range used [nondim]
-  integer :: n, k
+  integer :: n, k, m
   character(len=120) :: lab ! A label
+  character(len=10), parameter :: d2_names(5) = [character(len=10) :: "drho_dS_dS", "drho_dS_dT", "drho_dT_dT", &
+                                                 "drho_dS_dP", "drho_dT_dP"] ! The names of the second derivatives
 
   dom = (/ 2, 4 /)
   T = (/ T_pts(1), T_pts(2), T_pts(3), 8.0, 20.0 /)
@@ -394,22 +403,29 @@ subroutine test_interfaces(error)
       ! the range are untouched.
       write(lab, '(a," dom=[2,4] vs full array, point ",i0)') trim(get_EOS_name(list_of_EOS(n))), k
       if ((k >= dom(1)) .and. (k <= dom(2))) then
-        call check_real(error, rhoD(k), rho(k), more=trim(lab)//" density")
-        call check_real(error, spvD(k), spv(k), more=trim(lab)//" spec_vol")
-        call check_real(error, drdTD(k), drdT(k), more=trim(lab)//" drho_dT")
-        call check_real(error, drdSD(k), drdS(k), more=trim(lab)//" drho_dS")
-        call check_real(error, dsTD(k), dsT(k), more=trim(lab)//" dSV_dT")
-        call check_real(error, dsSD(k), dsS(k), more=trim(lab)//" dSV_dS")
-        call check_real(error, crD(k), cr(k), more=trim(lab)//" compress rho")
-        call check_real(error, cdpD(k), cdp(k), more=trim(lab)//" compress drho_dp")
-        call check_real(error, d2D(1,k), d2(1,k), more=trim(lab)//" drho_dS_dS")
-        call check_real(error, d2D(5,k), d2(5,k), more=trim(lab)//" drho_dT_dP")
+        call check_real(error, rhoD(k), rho(k), thr=0.0, more=trim(lab)//" density")
+        call check_real(error, spvD(k), spv(k), thr=0.0, more=trim(lab)//" spec_vol")
+        call check_real(error, drdTD(k), drdT(k), thr=0.0, more=trim(lab)//" drho_dT")
+        call check_real(error, drdSD(k), drdS(k), thr=0.0, more=trim(lab)//" drho_dS")
+        call check_real(error, dsTD(k), dsT(k), thr=0.0, more=trim(lab)//" dSV_dT")
+        call check_real(error, dsSD(k), dsS(k), thr=0.0, more=trim(lab)//" dSV_dS")
+        call check_real(error, crD(k), cr(k), thr=0.0, more=trim(lab)//" compress rho")
+        call check_real(error, cdpD(k), cdp(k), thr=0.0, more=trim(lab)//" compress drho_dp")
+        do m=1,5
+          call check_real(error, d2D(m,k), d2(m,k), thr=0.0, more=trim(lab)//" "//trim(d2_names(m)))
+        enddo
       else
-        call check_real(error, rhoD(k), sentinel, more=trim(lab)//" density untouched")
-        call check_real(error, spvD(k), sentinel, more=trim(lab)//" spec_vol untouched")
-        call check_real(error, drdTD(k), sentinel, more=trim(lab)//" drho_dT untouched")
-        call check_real(error, cdpD(k), sentinel, more=trim(lab)//" compress drho_dp untouched")
-        call check_real(error, d2D(3,k), sentinel, more=trim(lab)//" drho_dT_dT untouched")
+        call check_real(error, rhoD(k), sentinel, thr=0.0, more=trim(lab)//" density untouched")
+        call check_real(error, spvD(k), sentinel, thr=0.0, more=trim(lab)//" spec_vol untouched")
+        call check_real(error, drdTD(k), sentinel, thr=0.0, more=trim(lab)//" drho_dT untouched")
+        call check_real(error, drdSD(k), sentinel, thr=0.0, more=trim(lab)//" drho_dS untouched")
+        call check_real(error, dsTD(k), sentinel, thr=0.0, more=trim(lab)//" dSV_dT untouched")
+        call check_real(error, dsSD(k), sentinel, thr=0.0, more=trim(lab)//" dSV_dS untouched")
+        call check_real(error, crD(k), sentinel, thr=0.0, more=trim(lab)//" compress rho untouched")
+        call check_real(error, cdpD(k), sentinel, thr=0.0, more=trim(lab)//" compress drho_dp untouched")
+        do m=1,5
+          call check_real(error, d2D(m,k), sentinel, thr=0.0, more=trim(lab)//" "//trim(d2_names(m))//" untouched")
+        enddo
       endif
     enddo
   enddo
@@ -564,9 +580,10 @@ end subroutine test_linear_exact
 
 !> Check that the realistic equations of state agree with each other.
 !!
-!! All of the non-linear equations of state are fits to the same seawater properties (UNESCO and
-!! Jackett et al. use potential temperature, the others conservative temperature, which differs
-!! from it by up to ~0.1 degC in the open ocean, which is up to ~0.03 kg m-3 in density), so they
+!! All of the non-linear equations of state are fits to the same seawater properties (UNESCO,
+!! Jackett et al. and the three Wright forms use potential temperature, while TEOS10 and the two Roquet forms use
+!! conservative temperature, which differs from it by up to ~0.1 degC in the open ocean, which is up to
+!! ~0.03 kg m-3 in density), so they
 !! should agree to within 1 kg m-3 at these points, and the two Roquet et al. (2015) forms, which
 !! are fits to the same data in density and specific volume, should agree to within 1e-5 of the
 !! density.  The Roquet pair and the two reduced/original Wright forms should be closer still.
@@ -577,7 +594,18 @@ subroutine test_cross_eos_agreement(error)
   real :: ref ! The density of the UNESCO EOS at a point [kg m-3]
   integer :: n, ip, i_unesco, i_rr, i_rs, i_w, i_wr
 
-  i_unesco = 2 ; i_w = 3 ; i_wr = 5 ; i_rr = 7 ; i_rs = 8
+  ! Find the positions of the forms in list_of_EOS by their names, so that the test does not depend on the order.
+  i_unesco = 0 ; i_w = 0 ; i_wr = 0 ; i_rr = 0 ; i_rs = 0
+  do n=1,size(list_of_EOS)
+    if (list_of_EOS(n) == EOS_UNESCO) i_unesco = n
+    if (list_of_EOS(n) == EOS_WRIGHT) i_w = n
+    if (list_of_EOS(n) == EOS_WRIGHT_REDUCED) i_wr = n
+    if (list_of_EOS(n) == EOS_ROQUET_RHO) i_rr = n
+    if (list_of_EOS(n) == EOS_ROQUET_SPV) i_rs = n
+  enddo
+  call check(error, (i_unesco > 0) .and. (i_w > 0) .and. (i_wr > 0) .and. (i_rr > 0) .and. (i_rs > 0), &
+             more="UNESCO, Wright, Wright_reduced, Roquet_rho and Roquet_SpV are all in list_of_EOS")
+  if ((i_unesco == 0) .or. (i_w == 0) .or. (i_wr == 0) .or. (i_rr == 0) .or. (i_rs == 0)) return
   do ip=1,n_test_pts
     do n=1,size(list_of_EOS)
       call init_EOS(EOS, list_of_EOS(n))
@@ -765,7 +793,8 @@ contains
 end subroutine test_int_spec_vol_dp
 
 !> Fill the fields that are used to test the horizontal integrals.  The temperature is uniform so that the
-!! Wright expressions, which are linear in salinity, can be evaluated exactly at interpolated salinities.
+!! coefficients of the Wright expressions (al0, p0 and lambda), which are linear in salinity at a fixed temperature,
+!! are exactly those at the interpolated salinities.
 subroutine set_horiz_fields(T, S, z_t, z_b, p_t, p_b)
   real, dimension(4,4), intent(out) :: T   !< Temperature [degC]
   real, dimension(4,4), intent(out) :: S   !< Salinity [ppt]
@@ -851,7 +880,8 @@ end function dza_single
 
 !> Check the horizontal integrals of the Wright density integrals, including the mass weighted interpolation.
 !!
-!! Temperature is uniform and the Wright expressions are linear in salinity at fixed temperature, so the integrand
+!! Temperature is uniform, and the coefficients that the Wright forms interpolate across a face (al0, p0 and lambda)
+!! are linear in salinity at a fixed temperature, although density is not, so the integrand
 !! at each interior point of Boole's rule is the layer integral of a single column at the interpolated salinity,
 !! layer top and layer bottom.  The expected values are Boole's rule applied to single-column integrals, with
 !! interpolation weights calculated here from the definition of the mass weighting.
@@ -936,9 +966,14 @@ end subroutine test_int_density_dz_horiz
 !> Check the horizontal integrals of the Wright specific volume integrals, including the mass weighted
 !! interpolation, as for the density integrals.
 !!
-!! The y integrals do not use the mass weights in the Wright forms (MOM_EOS_Wright*.F90, inty_dza: the
-!! interpolation uses wt_L and wt_R where the x integrals use wtT_L and wtT_R), so the y integrals are
-!! only checked here without mass weighting.
+!! The y integrals with mass weighting are expected to fail: they demonstrate a bug.  In the Wright forms
+!! (MOM_EOS_Wright.F90, MOM_EOS_Wright_full.F90 and MOM_EOS_Wright_red.F90, int_spec_vol_dp_wright) the y
+!! integral computes wtT_L and wtT_R but interpolates al0, p0 and lambda with the linear weights wt_L and wt_R,
+!! while the x integral, the Boussinesq y integral and the linear equation of state's y integral all use wtT_L and
+!! wtT_R.  So with MASS_WEIGHT_IN_PRESSURE_GRADIENT in a non-Boussinesq Wright run, mass weighting is applied only
+!! on x faces.  The expected values here are the symmetric (correct) ones, so these checks fail until the y
+!! integral is fixed, which will change answers and need a _BUG flag.  This is items 63 and 89 of the list of
+!! suspected bugs found while writing these tests.
 subroutine test_int_spec_vol_dp_horiz(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(EOS_type) :: EOS ! The equation of state structure
@@ -974,16 +1009,17 @@ subroutine test_int_spec_vol_dp_horiz(error)
       call check_real(error, intx_dza(i,j), expect, thr=tol, &
                       more=trim(get_EOS_name(ids(n)))//" intx_dza mass weighting "//to_string(mw))
     enddo ; enddo
-    ! The y integrals are checked without mass weighting only (see the description of this test).
-    if (mw == 0) then ; do j=HI%JscB,HI%JecB ; do i=HI%isc,HI%iec
+    ! The y integrals with mass weighting demonstrate a bug (see the description of this test).
+    do J=HI%JscB,HI%JecB ; do i=HI%isc,HI%iec
       hW = 0.0
       if (btest(mw,0)) hW = max(0., p_t(i,j+1)-bathyP(i,j), p_t(i,j)-bathyP(i,j+1))
       if (btest(mw,1)) hW = max(hW, P_surf(i,j)-p_b(i,j+1), P_surf(i,j+1)-p_b(i,j))
       expect = boole_dza(S(i,j), S(i,j+1), p_t(i,j), p_t(i,j+1), p_b(i,j), p_b(i,j+1), hW)
       tol = 1.0e-12 * alpha_ref * (p_b(i,j) - p_t(i,j))
-      call check_real(error, inty_dza(i,j), expect, thr=tol, &
-                      more=trim(get_EOS_name(ids(n)))//" inty_dza, no mass weighting")
-    enddo ; enddo ; endif
+      call check_real(error, inty_dza(i,J), expect, thr=tol, &
+                      more=trim(get_EOS_name(ids(n)))//" inty_dza mass weighting "//to_string(mw)// &
+                           " (mw > 0 shows the y mass-weighting bug)")
+    enddo ; enddo
   enddo ; enddo
 
 contains

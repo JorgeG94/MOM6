@@ -31,6 +31,7 @@ use MOM_open_boundary, only : parse_segment_str, open_boundary_impose_normal_slo
 use MOM_open_boundary, only : open_boundary_zero_normal_flow, open_boundary_apply_normal_flow
 use MOM_open_boundary, only : open_boundary_test_extern_uv, open_boundary_test_extern_h, radiation_open_bdry_conds
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
+use MOM_test_fixture, only : shared_grid_copy, save_shared_grid, restore_shared_grid
 use MOM_open_boundary, only : open_boundary_setup_vert, register_temp_salt_segments, segment_thickness_reservoir_init
 use MOM_open_boundary, only : open_boundary_register_restarts, initialize_segment_data, read_OBC_dynamics_data
 use MOM_open_boundary, only : update_OBC_dynamics_data, read_OBC_tracer_data, update_OBC_tracer_data
@@ -52,6 +53,8 @@ implicit none ; private
 #include <MOM_memory.h>
 
 public :: collect_tests
+! These collect tests that fail on purpose, as they check the intended results of known bugs
+public :: collect_north_tan_tests, collect_rotate_hres_tests
 ! These are shared with the suites that test the open boundaries further
 public :: obc_case, obc_state, begin_case, end_case, setup_obc_state, end_obc_state, four_segments
 public :: set_normal_profiles, check_normal_vel, ratio_in_layer, radiation_weight, exchange_in_layer
@@ -125,11 +128,29 @@ subroutine collect_tests(testsuite)
     new_unittest("segment data given by value is set on the segments", test_data_values), &
     new_unittest("tracer reservoirs relax toward the interior and the boundary values", test_tracer_reservoirs), &
     new_unittest("the ramp of the open boundaries grows linearly", test_ramp), &
+    new_unittest("the ramp factor scales the SSH of the boundary data", test_ramp_ssh), &
     new_unittest("restart arrays are copied to the segments", test_copy_restarts), &
     new_unittest("two quarter turns of the open boundaries", test_rotation), &
     new_unittest("the output routines of the open boundaries run", test_info_output), &
     new_unittest("cells outside the open boundaries are masked", test_mask_outside) ]
 end subroutine collect_tests
+
+!> Collect the test of the intended tangential radiation on northern segments, which fails because the phase speed
+!! is found one row further in than on the other sides (#292).
+subroutine collect_north_tan_tests(testsuite)
+  type(unittest_type), allocatable, intent(out) :: testsuite(:) !< The tests in this suite
+
+  testsuite = [ new_unittest("radiation of the tangential velocity on northern segments uses the first rows inside", &
+                             test_north_tangential) ]
+end subroutine collect_north_tan_tests
+
+!> Collect the test of the rotation of the use of thickness reservoirs, which fails because rotate_OBC_config does not
+!! copy these flags (#293).
+subroutine collect_rotate_hres_tests(testsuite)
+  type(unittest_type), allocatable, intent(out) :: testsuite(:) !< The tests in this suite
+
+  testsuite = [ new_unittest("the use of thickness reservoirs is kept by a rotation", test_rotation_h_res) ]
+end subroutine collect_rotate_hres_tests
 
 !> Set up the parameters of a test, copy the horizontal grid and build the open boundaries from the parameters
 !! in the same way as initializing the model.
@@ -393,9 +414,9 @@ subroutine test_options(error)
   integer :: n
 
   do n=1,5
-    call begin_case(fx, "obc_vort_"//trim(names(n)), [character(len=100) :: 'OBC_NUMBER_OF_SEGMENTS = 1', &
+    call begin_case(fx, "obc_vort_"//trim(names(n)), ([character(len=100) :: 'OBC_NUMBER_OF_SEGMENTS = 1', &
                     'OBC_SEGMENT_001 = "I=N,J=0:N,GRADIENT"', 'OBC_VORTICITY_CONFIG = '//trim(names(n)), &
-                    'OBC_STRAIN_CONFIG = '//trim(names(6-n)), 'OBC_ZERO_BIHARMONIC = True'], cs)
+                    'OBC_STRAIN_CONFIG = '//trim(names(6-n)), 'OBC_ZERO_BIHARMONIC = True']), cs)
     call check(error, cs%OBC%vorticity_config, vort(n), more="vorticity configuration "//trim(names(n)))
     call check(error, cs%OBC%strain_config, strn(6-n), more="strain configuration "//trim(names(6-n)))
     call check(error, cs%OBC%zero_biharmonic, .true., more="OBC_ZERO_BIHARMONIC")
@@ -480,8 +501,11 @@ end subroutine test_options
 !> The masks are made consistent with the open boundaries when they are set up: the cells outside the open
 !! boundaries are land, and the faces of the open boundaries are not included in the masked coefficients.  Calling
 !! the routine again for a closed face removes that face from the open boundary, and resets the areas of the faces
-!! of specified boundaries, which are zero in a closed model, to those of the cells next to them.  The
-!! bathymetry beyond an open boundary is set to that inside it.
+!! of specified boundaries, which are zero in a closed model, to those of the cells next to them.  The faces
+!! parallel to a segment in the row of cells outside of it are closed, except for the two at the ends of the
+!! segment, which can be the faces of the segments that meet it.  When all of the faces of a direction are
+!! closed there are no open boundaries of that direction left on this PE.  The bathymetry beyond an open
+!! boundary is set to that inside it, along the whole segment.
 subroutine test_masks(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx
@@ -510,6 +534,14 @@ subroutine test_masks(error)
     call check_real(error, G%OBCmaskCv(4+io,3+jo), 0.0, thr=0.0, more="no masked term at a northern open face")
     call check_real(error, G%IdyCv_OBCmask(4+io,3+jo), 0.0, thr=0.0, more="no inverse width at a northern open face")
     call check_real(error, G%OBCmaskCv(4+io,2+jo), 1.0, thr=0.0, more="the interior has the masked terms in y")
+    call check_real_array(error, [(G%mask2dCu(i+io,4+jo), i=1,7)], [(0.0, i=1,7)], &
+          more="zonal faces north of the northern OBC are closed")
+    call check_real_array(error, [G%OBCmaskCu(1+io,4+jo), G%IdxCu_OBCmask(7+io,4+jo)], [0.0, 0.0], thr=0.0, &
+          more="no masked terms or inverse widths on the zonal faces north of the northern OBC")
+    call check_real(error, G%mask2dCu(io,4+jo), 1.0, thr=0.0, &
+          more="the end face north of the northern OBC is a face of the western OBC, and stays open")
+    call check_real_array(error, [(G%mask2dCv(io,j+jo), j=1,5)], [(0.0, j=1,5)], &
+          more="meridional faces west of the western OBC are closed")
 
     ! Close one face of the western boundary, and impose the land mask again
     allocate(areaCu(G%IsdB:G%IedB,G%jsd:G%jed), source=0.0)
@@ -521,6 +553,27 @@ subroutine test_masks(error)
     call check(error, count(cs%OBC%segnum_u /= 0), 11, more="eleven faces remain on the zonal boundaries")
     call check(error, cs%OBC%OBC_pe .and. cs%OBC%u_OBCs_on_PE .and. cs%OBC%v_OBCs_on_PE, .true., more="OBCs remain")
     call check_real(error, areaCu(4+io,3+jo), 0.0, thr=0.0, more="the area of an interior face is not set")
+
+    ! Close one face of the northern boundary
+    G%mask2dCv(4+io,3+jo) = 0.0
+    call open_boundary_impose_land_mask(cs%OBC, G, areaCu, areaCv, fx%US)
+    call check(error, cs%OBC%segnum_v(4+io,3+jo), 0, more="a closed face is removed from the northern boundary")
+    call check(error, cs%OBC%segnum_v(5+io,3+jo), 3, more="the open northern faces stay")
+    call check(error, count(cs%OBC%segnum_v /= 0), 15, more="fifteen faces remain on the meridional boundaries")
+    call check(error, count(cs%OBC%segnum_u /= 0), 11, more="the faces of the zonal boundaries are not changed")
+
+    ! Close all the zonal faces, and then all the meridional faces
+    G%mask2dCu(:,:) = 0.0
+    call open_boundary_impose_land_mask(cs%OBC, G, areaCu, areaCv, fx%US)
+    call check(error, count(cs%OBC%segnum_u /= 0), 0, more="all zonal faces are removed")
+    call check(error, cs%OBC%u_OBCs_on_PE, .false., more="no zonal open boundaries are left")
+    call check(error, cs%OBC%v_OBCs_on_PE .and. cs%OBC%OBC_pe, .true., more="the meridional open boundaries stay")
+    G%mask2dCv(:,:) = 0.0
+    call open_boundary_impose_land_mask(cs%OBC, G, areaCu, areaCv, fx%US)
+    call check(error, count(cs%OBC%segnum_v /= 0), 0, more="all meridional faces are removed")
+    call check(error, cs%OBC%v_OBCs_on_PE, .false., more="no meridional open boundaries are left")
+    call check(error, cs%OBC%u_OBCs_on_PE, .false., more="still no zonal open boundaries")
+    call check(error, cs%OBC%OBC_pe, .false., more="no open boundaries are left on this PE")
   end associate
   deallocate(areaCu, areaCv)
   call end_case(fx, cs)
@@ -543,16 +596,34 @@ subroutine test_masks(error)
     call check_real(error, G%mask2dT(5+io,3+jo), 0.0, thr=0.0, more="cell east of the eastern boundary is outside")
     call check_real(error, G%mask2dT(2+io,1+jo), 0.0, thr=0.0, more="cell west of the western boundary is outside")
     call check_real(error, G%mask2dCu(4+io,3+jo), 1.0, thr=0.0, more="the face of a specified boundary stays open")
+    ! With all faces open before the call, the faces parallel to each segment outside of it are closed, from the
+    ! second face to the second last.
+    call check_real_array(error, [(G%mask2dCv(5+io,j+jo), j=1,5)], [(0.0, j=1,5)], thr=0.0, &
+          more="meridional faces east of the eastern boundary")
+    call check_real_array(error, [(G%mask2dCv(2+io,j+jo), j=1,5)], [(0.0, j=1,5)], thr=0.0, &
+          more="meridional faces west of the western boundary")
+    call check_real_array(error, [(G%mask2dCu(i+io,2+jo), i=1,7)], [(0.0, i=1,7)], thr=0.0, &
+          more="zonal faces south of the southern boundary")
+    call check_real_array(error, [(G%mask2dCu(i+io,6+jo), i=1,7)], [(0.0, i=1,7)], thr=0.0, &
+          more="zonal faces north of the northern boundary")
+    call check_real(error, G%mask2dCu(4+io,4+jo), 1.0, thr=0.0, more="faces between the boundaries are not closed")
 
-    ! The bathymetry outside of each open boundary is set to the value inside
+    ! The bathymetry outside of each open boundary is set to the value inside, along the whole of each segment
     allocate(depth(G%isd:G%ied,G%jsd:G%jed))
     do j=G%jsd,G%jed ; do i=G%isd,G%ied ; depth(i,j) = 1000.0 + 10.0*i + j ; enddo ; enddo
     call open_boundary_impose_normal_slope(cs%OBC, G, depth)
-    call check_real(error, depth(5+io,3+jo), depth(4+io,3+jo), thr=0.0, more="east of the eastern boundary")
-    call check_real(error, depth(2+io,3+jo), depth(3+io,3+jo), thr=0.0, more="west of the western boundary")
-    call check_real(error, depth(3+io,2+jo), depth(3+io,3+jo), thr=0.0, more="south of the southern boundary")
-    call check_real(error, depth(3+io,6+jo), depth(3+io,5+jo), thr=0.0, more="north of the northern boundary")
-    call check_real(error, depth(6+io,3+jo), 1000.0 + 10.0*(6+io) + 3.0 + jo, thr=0.0, more="the depth elsewhere")
+    call check_real_array(error, [(depth(5+io,j+jo), j=1,6)], [(depth(4+io,j+jo), j=1,6)], thr=0.0, &
+          more="east of the eastern boundary")
+    call check_real_array(error, [(depth(2+io,j+jo), j=1,6)], [(depth(3+io,j+jo), j=1,6)], thr=0.0, &
+          more="west of the western boundary")
+    call check_real_array(error, [(depth(i+io,2+jo), i=1,8)], [(depth(i+io,3+jo), i=1,8)], thr=0.0, &
+          more="south of the southern boundary")
+    call check_real_array(error, [(depth(i+io,6+jo), i=1,8)], [(depth(i+io,5+jo), i=1,8)], thr=0.0, &
+          more="north of the northern boundary")
+    ! The cells inside the boundaries keep their depths, so the values are copied outward
+    call check_real_array(error, [depth(6+io,3+jo), depth(4+io,1+jo), depth(3+io,4+jo), depth(7+io,5+jo)], &
+          [1000.0 + 10.0*(6+io) + (3+jo), 1000.0 + 10.0*(4+io) + (1+jo), 1000.0 + 10.0*(3+io) + (4+jo), &
+           1000.0 + 10.0*(7+io) + (5+jo)], thr=0.0, more="the depths inside the boundaries are not changed")
   end associate
   call end_case(fx, cs)
   deallocate(areaCu, areaCv, depth)
@@ -611,6 +682,13 @@ subroutine test_flow_utils(error)
     call check_real(error, u(3+io,4+jo,1), silly_u, thr=0.0, more="u north of the northern segment")
     call check_real(error, u(3+io,jo,1), silly_u, thr=0.0, more="u south of the southern segment")
     call check_real(error, v(4+io,3+jo,2) + u(3+io,3+jo,2), 3.0, thr=0.0, more="values on the segment rows")
+    ! The silly values are set from the first face of each segment to the last one, inclusive, and no further
+    call check_real_array(error, [u(io,4+jo,3), u(8+io,4+jo,3), u(io,jo,4), u(8+io,jo,4)], [(silly_u, k=1,4)], &
+          thr=0.0, more="u beyond both ends of the northern and southern segments")
+    call check_real_array(error, [v(9+io,jo,1), v(9+io,6+jo,1), v(io,jo,5)], [(silly_u, k=1,3)], thr=0.0, &
+          more="v beyond both ends of the eastern and western segments")
+    call check_real_array(error, [u(io-1,4+jo,3), u(9+io,4+jo,3), v(9+io,jo-1,1), v(9+io,7+jo,1)], &
+          [1.0, 1.0, 2.0, 2.0], thr=0.0, more="values past the ends of the segments are not changed")
     allocate(h(G%isd:G%ied,G%jsd:G%jed,nk), source=5.0)
     call open_boundary_test_extern_h(G, fx%GV, cs%OBC, h)
     silly_h = fx%GV%Z_to_H*cs%OBC%silly_h
@@ -719,50 +797,60 @@ end subroutine check_normal_vel
 !> Orlanski radiation sets the normal velocity at the boundary to the average of the velocity from the barotropic
 !! step at the boundary, and the velocity next to the boundary, weighted by the outward phase speed in grid points
 !! per step: (u_b + c u_1) / (1 + c) with c = dhdt/dhdx for the changes in time and in space of the first velocity
-!! inside the boundary, when the change is outward and c is capped at the maximum of 1.  The phase speed is zero
-!! when the change in time and space have opposite signs or one is zero.  For profiles that are uniform along the
-!! boundary the oblique radiation reduces to the same expression, with the tangential gradients zero, and for a
-!! gradient condition the boundary velocity is the first velocity inside.  A state at rest stays at rest.
-!! Each is applied on all four sides of the domain with the same numbers.
+!! inside the boundary, when the change is outward and c is capped at the maximum, OBC_RADIATION_MAX, which is 1
+!! by default and 0.5 in a second case.  The phase speed is zero when the change in time and space have opposite
+!! signs or one is zero.  For profiles that are uniform along the boundary the oblique radiation reduces to the same
+!! expression, with the tangential gradients zero, and for a gradient condition the boundary velocity is the first
+!! velocity inside.  A state at rest stays at rest.  Each is applied on all four sides of the domain with the same
+!! numbers.
 subroutine test_radiation_normal(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx
   type(obc_case) :: cs
   real, allocatable :: u_new(:,:,:), u_old(:,:,:), v_new(:,:,:), v_old(:,:,:) ! Velocities [L T-1 ~> m s-1]
-  real :: expected(5), exp_orl(5), exp_grad(5) ! Expected boundary velocities for three conditions [m s-1]
-  real :: c ! The phase speed [nondim]
-  integer :: k, n_opt
+  real :: expected(5) ! Expected boundary velocities [m s-1]
+  real :: c(5) ! The phase speed in each layer [nondim]
+  real, parameter :: c_max(2) = [1.0, 0.5] ! The maximum phase speeds of the two cases [nondim]
+  character(len=100) :: params(11) ! The parameters of a case
+  character(len=24), parameter :: max_line(2) = [character(len=24) :: 'OBC_RADIATION_MAX = 1.0', &
+                                                 'OBC_RADIATION_MAX = 0.5']
+  integer :: k, n_opt, n_max
   character(len=8), parameter :: opts(3) = [character(len=8) :: 'ORLANSKI', 'OBLIQUE', 'GRADIENT']
+  character(len=1), parameter :: max_name(2) = ['1', 'h']
 
-  do k=1,5
-    c = radiation_weight(k)
-    exp_orl(k) = ((3.0 + 0.5*k) + c*(2.0 + 0.1*k)) / (1.0 + c)
-    exp_grad(k) = 2.0 + 0.1*k
-  enddo
-
-  do n_opt=1,3
-    call begin_case(fx, "obc_rad_"//trim(opts(n_opt)), four_segments(trim(opts(n_opt))), cs)
+  do n_max=1,2 ; do n_opt=1,3
+    ! The gradient condition does not use the phase speed
+    if ((n_max == 2) .and. (n_opt == 3)) cycle
+    do k=1,5
+      c(k) = max(0.0, min(ratio_in_layer(k), c_max(n_max)))
+      expected(k) = ((3.0 + 0.5*k) + c(k)*(2.0 + 0.1*k)) / (1.0 + c(k))
+      if (n_opt == 3) expected(k) = 2.0 + 0.1*k
+    enddo
+    params(1:10) = four_segments(trim(opts(n_opt))) ; params(11) = max_line(n_max)
+    call begin_case(fx, "obc_rad_"//trim(opts(n_opt))//max_name(n_max), params, cs)
+    call check_real(error, cs%OBC%rx_max, c_max(n_max), thr=0.0, more="the maximum phase speed is set")
     allocate(u_new(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke),&
         u_old(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke))
     allocate(v_new(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,fx%GV%ke),&
         v_old(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,fx%GV%ke))
     call set_normal_profiles(fx, u_new, u_old, v_new, v_old)
     call radiation_open_bdry_conds(cs%OBC, u_new, u_old, v_new, v_old, fx%G, fx%GV, fx%US, 600.0*fx%US%s_to_T)
-    expected = exp_orl ; if (n_opt == 3) expected = exp_grad
-    call check_normal_vel(error, fx, cs, expected, trim(opts(n_opt)))
+    call check_normal_vel(error, fx, cs, expected, trim(opts(n_opt))//" with OBC_RADIATION_MAX = "// &
+                          max_line(n_max)(21:23))
     if (n_opt == 1) then
       ! The stored phase speeds are those of the radiation weights, in each layer and at each point
-      call check_real_array(error, cs%OBC%segment(2)%rx_norm_rad(8+fx%G%isc-1,3+fx%G%jsc-1,:), &
-                            [(radiation_weight(k), k=1,5)], thr=1.0e-14, more="stored phase speed of the east segment")
-      call check_real_array(error, cs%OBC%segment(1)%rx_norm_rad(fx%G%isc-1,5+fx%G%jsc-1,:), &
-                            [(radiation_weight(k), k=1,5)], thr=1.0e-14, more="stored phase speed of the west segment")
-      call check_real_array(error, cs%OBC%segment(3)%ry_norm_rad(4+fx%G%isc-1,fx%G%jsc-1,:), &
-                            [(radiation_weight(k), k=1,5)], thr=1.0e-14, more="stored phase speed of the south segment")
-      call check_real_array(error, cs%OBC%segment(4)%ry_norm_rad(4+fx%G%isc-1,6+fx%G%jsc-1,:), &
-                            [(radiation_weight(k), k=1,5)], thr=1.0e-14, more="stored phase speed of the north segment")
+      call check_real_array(error, cs%OBC%segment(2)%rx_norm_rad(8+fx%G%isc-1,3+fx%G%jsc-1,:), c, thr=1.0e-14, &
+                            more="stored phase speed of the east segment")
+      call check_real_array(error, cs%OBC%segment(1)%rx_norm_rad(fx%G%isc-1,5+fx%G%jsc-1,:), c, thr=1.0e-14, &
+                            more="stored phase speed of the west segment")
+      call check_real_array(error, cs%OBC%segment(3)%ry_norm_rad(4+fx%G%isc-1,fx%G%jsc-1,:), c, thr=1.0e-14, &
+                            more="stored phase speed of the south segment")
+      call check_real_array(error, cs%OBC%segment(4)%ry_norm_rad(4+fx%G%isc-1,6+fx%G%jsc-1,:), c, thr=1.0e-14, &
+                            more="stored phase speed of the north segment")
     endif
     if (n_opt == 2) then
-      ! For these profiles the oblique coefficients are the squared space differences and the products with time
+      ! For these profiles the oblique coefficients are the squared space differences and the products with time,
+      ! here for the first layer, whose phase speed of 0.5 is not limited by either maximum
       call check_real(error, cs%OBC%segment(2)%cff_normal(8+fx%G%isc-1,3+fx%G%jsc-1,1)*fx%US%L_T_to_m_s**2, &
                       1.1**2, thr=1.0e-12, more="oblique normalization is the squared space difference")
       call check_real(error, cs%OBC%segment(2)%rx_norm_obl(8+fx%G%isc-1,3+fx%G%jsc-1,1)*fx%US%L_T_to_m_s**2, &
@@ -773,7 +861,7 @@ subroutine test_radiation_normal(error)
     endif
     deallocate(u_new, u_old, v_new, v_old)
     call end_case(fx, cs)
-  enddo
+  enddo ; enddo
 
   ! A state at rest stays at rest
   call begin_case(fx, "obc_rad_rest", four_segments('ORLANSKI'), cs)
@@ -825,84 +913,130 @@ subroutine test_radiation_nudged(error)
 end subroutine test_radiation_nudged
 
 !> Radiation, and the nudging, of the tangential velocity and its normal gradient use the phase speed of the
-!! tangential velocity next to the boundary, with the same expressions as for the normal velocity: the velocity at the
-!! boundary is (v_1 + c v_2) / (1 + c) for the first two velocities inside, and the gradient is the gradient at the
-!! first face inside, plus c times that at the second, over 1 + c.  For linear profiles that are uniform along the
-!! boundary the gradient is the space difference over the grid spacing, with the sign of the direction of x or y, so it
-!! is positive on the eastern and northern boundaries and negative on the others, whatever the phase speed.  The
+!! tangential velocity next to the boundary, found from the first two velocities inside as for the normal velocity,
+!! for the tests here with OBC_RADIATION_MAX of 1 and of 0.5.  The velocity at the boundary is (v_1 + c v_2) / (1 + c)
+!! for the first two velocities inside, and the gradient is the gradient at the first face inside, plus c times that
+!! at the second, over 1 + c.  The profiles are uniform along the boundary and curved, with values at, at - d and
+!! at - 3 d in the first three rows inside, so that the gradient is sgn d (1 + 2 c) / ((1 + c) dx), with the sign sgn
+!! of the direction of x or y: positive on the eastern and northern boundaries and negative on the others.  The
 !! nudged values are the mixture of these with the nudging values with the weights of the inflow and outflow times.
-!! The profiles are linear because the northern boundary finds the phase speed one row further in than the others.
+!! The northern segments find the phase speed from the second and third rows inside instead of the first two
+!! (#292), so on the north only the layers whose phase speed does not depend on this are checked: the
+!! ones with a phase speed that is above the maximum, inward or zero.  test_north_tangential checks all the layers.
 subroutine test_radiation_tangential(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  integer :: n0, n_max
+
+  do n_max=1,2 ; do n0=1,2
+    call tangential_case(error, n0, n_max, [2, 3, 4])
+  enddo ; enddo
+end subroutine test_radiation_tangential
+
+!> The radiation of the tangential velocity and its gradient on the northern segments, in all layers, with the
+!! intended phase speed from the first two rows inside, as on the other sides.  This fails because the northern
+!! segments use the second and third rows (#292).
+subroutine test_north_tangential(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  integer :: n_max
+
+  do n_max=1,2
+    call tangential_case(error, 2, n_max, [1, 2, 3, 4, 5])
+  enddo
+end subroutine test_north_tangential
+
+!> One case of the radiation and nudging of the tangential velocity and gradient, for the western and eastern
+!! segments (n0 = 1) or the southern and northern segments (n0 = 2), with OBC_RADIATION_MAX of 1 (n_max = 1) or
+!! 0.5 (n_max = 2).  The layers of the northern segment that are checked are given.
+subroutine tangential_case(error, n0, n_max, k_north)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  integer, intent(in) :: n0 !< 1 for the western and eastern segments, 2 for the southern and northern ones
+  integer, intent(in) :: n_max !< 1 for a maximum phase speed of 1, 2 for 0.5
+  integer, intent(in) :: k_north(:) !< The layers that are checked on the northern segment
   type(test_fixture_type) :: fx
   type(obc_case) :: cs
   real, allocatable :: u_new(:,:,:), u_old(:,:,:), v_new(:,:,:), v_old(:,:,:) ! Velocities [L T-1 ~> m s-1]
-  real :: s, at, d, c, w ! The scaling, the nearest value, the space difference [m s-1], the phase speed and the weight
-  real :: vel(5), grd(5), sgn(4) ! The expected velocity [m s-1] and gradient [s-1], and the sign of the gradient
-  integer :: k, n, m, io, jo, n0, n1
+  real :: s ! The scaling of velocities [L T-1 s m-1 ~> 1]
+  real :: at, d ! The value next to the boundary and the space difference [m s-1]
+  real :: r ! The ratio of the change in time to the change in space [nondim]
+  real :: c, w ! The phase speed [nondim] and the nudging weight [nondim]
+  real :: vel(5), grd(5) ! The expected velocity [m s-1] and gradient [s-1]
+  real :: sgn(4) ! The sign of the gradient on each side [nondim]
+  real, parameter :: c_max(2) = [1.0, 0.5] ! The maximum phase speeds of the two cases [nondim]
+  character(len=100) :: params(11) ! The parameters of the case
+  character(len=24), parameter :: max_line(2) = [character(len=24) :: 'OBC_RADIATION_MAX = 1.0', &
+                                                 'OBC_RADIATION_MAX = 0.5']
+  integer :: k, n, m, io, jo
   character(len=1), parameter :: side(4) = ['W', 'E', 'S', 'N']
+  character(len=1), parameter :: max_name(2) = ['1', 'h']
 
   sgn = [-1.0, 1.0, -1.0, 1.0]
-  do n0=1,2
-    call begin_case(fx, "obc_tangential_"//side(2*n0-1)//side(2*n0), &
-                    four_segments('ORLANSKI,ORLANSKI_TAN,ORLANSKI_GRAD,NUDGED,NUDGED_TAN,NUDGED_GRAD'), cs)
-    s = fx%US%m_s_to_L_T ; io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
-    allocate(u_new(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)
-    allocate(u_old(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)
-    allocate(v_new(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,fx%GV%ke), source=0.0)
-    allocate(v_old(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,fx%GV%ke), source=0.0)
-    do k=1,fx%GV%ke
-      at = 4.0 + 0.3*k ; d = 1.0 + 0.1*k
-      if (n0 == 1) then
-        ! Tangential v in the columns next to the eastern and western boundaries
-        v_new(8+io,:,k) = s*at ; v_new(7+io,:,k) = s*(at-d) ; v_new(6+io,:,k) = s*(at-2.0*d)
-        v_old(:,:,k) = v_new(:,:,k) ; v_old(8+io,:,k) = s*(at + ratio_in_layer(k)*d)
-        v_old(7+io,:,k) = s*(at - d + ratio_in_layer(k)*d)
-        v_new(1+io,:,k) = s*at ; v_new(2+io,:,k) = s*(at-d) ; v_new(3+io,:,k) = s*(at-2.0*d)
-        v_old(1+io,:,k) = s*(at + ratio_in_layer(k)*d) ; v_old(2+io,:,k) = s*(at - d + ratio_in_layer(k)*d)
-      else
-        ! Tangential u in the rows next to the northern and southern boundaries
-        u_new(:,6+jo,k) = s*at ; u_new(:,5+jo,k) = s*(at-d) ; u_new(:,4+jo,k) = s*(at-2.0*d)
-        u_old(:,:,k) = u_new(:,:,k) ; u_old(:,6+jo,k) = s*(at + ratio_in_layer(k)*d)
-        u_old(:,5+jo,k) = s*(at - d + ratio_in_layer(k)*d)
-        u_new(:,1+jo,k) = s*at ; u_new(:,2+jo,k) = s*(at-d) ; u_new(:,3+jo,k) = s*(at-2.0*d)
-        u_old(:,1+jo,k) = s*(at + ratio_in_layer(k)*d) ; u_old(:,2+jo,k) = s*(at - d + ratio_in_layer(k)*d)
-      endif
-    enddo
-    do n=1,4
-      do k=1,5
-        cs%OBC%segment(n)%nudged_tangential_vel(:,:,k) = (7.0 + k)*s
-        cs%OBC%segment(n)%nudged_tangential_grad(:,:,k) = 2.0e-6*(1.0 + k)*fx%US%T_to_s
-      enddo
-    enddo
-    call radiation_open_bdry_conds(cs%OBC, u_new, u_old, v_new, v_old, fx%G, fx%GV, fx%US, 86400.0*fx%US%s_to_T)
-    do n=2*n0-1,2*n0
-      do k=1,5
-        at = 4.0 + 0.3*k ; d = 1.0 + 0.1*k ; c = radiation_weight(k)
-        w = 0.5 ; if (c > 0.0) w = 1.0/3.0
-        vel(k) = (1.0 - w) * ((at + c*(at-d)) / (1.0 + c)) + w * (7.0 + k)
-        grd(k) = (1.0 - w) * (sgn(n) * d / 1.0e5) + w * 2.0e-6*(1.0 + k)
-      enddo
-      associate (seg => cs%OBC%segment(n))
-        do m=0,merge(6, 8, n0 == 1)
-          if (n0 == 1) then
-            call check_real_array(error, seg%tangential_vel(seg%HI%IsdB,m+jo,:)*fx%US%L_T_to_m_s, vel, thr=1.0e-12, &
-                                  more=side(n)//" tangential velocity of nudged radiation")
-            call check_real_array(error, seg%tangential_grad(seg%HI%IsdB,m+jo,:)*fx%US%s_to_T, grd, thr=1.0e-17, &
-                                  more=side(n)//" tangential gradient of nudged radiation")
-          else
-            call check_real_array(error, seg%tangential_vel(m+io,seg%HI%JsdB,:)*fx%US%L_T_to_m_s, vel, thr=1.0e-12, &
-                                  more=side(n)//" tangential velocity of nudged radiation")
-            call check_real_array(error, seg%tangential_grad(m+io,seg%HI%JsdB,:)*fx%US%s_to_T, grd, thr=1.0e-17, &
-                                  more=side(n)//" tangential gradient of nudged radiation")
-          endif
-        enddo
-      end associate
-    enddo
-    deallocate(u_new, u_old, v_new, v_old)
-    call end_case(fx, cs)
+  params(1:10) = four_segments('ORLANSKI,ORLANSKI_TAN,ORLANSKI_GRAD,NUDGED,NUDGED_TAN,NUDGED_GRAD')
+  params(11) = max_line(n_max)
+  call begin_case(fx, "obc_tangential_"//side(2*n0-1)//side(2*n0)//max_name(n_max), params, cs)
+  s = fx%US%m_s_to_L_T ; io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
+  allocate(u_new(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)
+  allocate(u_old(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)
+  allocate(v_new(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,fx%GV%ke), source=0.0)
+  allocate(v_old(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,fx%GV%ke), source=0.0)
+  do k=1,fx%GV%ke
+    at = 4.0 + 0.3*k ; d = 1.0 + 0.1*k ; r = ratio_in_layer(k)
+    if (n0 == 1) then
+      ! Tangential v in the columns next to the eastern and western boundaries, with the old values in the first
+      ! two columns inside the boundaries changed so that the change in time is r times that in space.
+      v_new(8+io,:,k) = s*at ; v_new(7+io,:,k) = s*(at-d) ; v_new(6+io,:,k) = s*(at-3.0*d)
+      v_new(1+io,:,k) = s*at ; v_new(2+io,:,k) = s*(at-d) ; v_new(3+io,:,k) = s*(at-3.0*d)
+      v_old(:,:,k) = v_new(:,:,k)
+      v_old(8+io,:,k) = s*(at + r*d) ; v_old(7+io,:,k) = s*(at - d + r*d)
+      v_old(1+io,:,k) = s*(at + r*d) ; v_old(2+io,:,k) = s*(at - d + r*d)
+    else
+      ! Tangential u in the rows next to the northern and southern boundaries
+      u_new(:,6+jo,k) = s*at ; u_new(:,5+jo,k) = s*(at-d) ; u_new(:,4+jo,k) = s*(at-3.0*d)
+      u_new(:,1+jo,k) = s*at ; u_new(:,2+jo,k) = s*(at-d) ; u_new(:,3+jo,k) = s*(at-3.0*d)
+      u_old(:,:,k) = u_new(:,:,k)
+      u_old(:,6+jo,k) = s*(at + r*d) ; u_old(:,5+jo,k) = s*(at - d + r*d)
+      u_old(:,1+jo,k) = s*(at + r*d) ; u_old(:,2+jo,k) = s*(at - d + r*d)
+    endif
   enddo
-end subroutine test_radiation_tangential
+  do n=1,4
+    do k=1,5
+      cs%OBC%segment(n)%nudged_tangential_vel(:,:,k) = (7.0 + k)*s
+      cs%OBC%segment(n)%nudged_tangential_grad(:,:,k) = 2.0e-6*(1.0 + k)*fx%US%T_to_s
+    enddo
+  enddo
+  call radiation_open_bdry_conds(cs%OBC, u_new, u_old, v_new, v_old, fx%G, fx%GV, fx%US, 86400.0*fx%US%s_to_T)
+  do n=2*n0-1,2*n0
+    do k=1,5
+      at = 4.0 + 0.3*k ; d = 1.0 + 0.1*k ; c = max(0.0, min(ratio_in_layer(k), c_max(n_max)))
+      w = 0.5 ; if (c > 0.0) w = 1.0/3.0
+      vel(k) = (1.0 - w) * ((at + c*(at-d)) / (1.0 + c)) + w * (7.0 + k)
+      grd(k) = (1.0 - w) * (sgn(n) * d * (1.0 + 2.0*c) / ((1.0 + c) * 1.0e5)) + w * 2.0e-6*(1.0 + k)
+    enddo
+    associate (seg => cs%OBC%segment(n))
+      do m=0,merge(6, 8, n0 == 1)
+        if (n0 == 1) then
+          call check_real_array(error, seg%tangential_vel(seg%HI%IsdB,m+jo,:)*fx%US%L_T_to_m_s, vel, thr=1.0e-12, &
+                                more=side(n)//" tangential velocity of nudged radiation, "//max_line(n_max))
+          call check_real_array(error, seg%tangential_grad(seg%HI%IsdB,m+jo,:)*fx%US%s_to_T, grd, thr=1.0e-17, &
+                                more=side(n)//" tangential gradient of nudged radiation, "//max_line(n_max))
+        elseif (n == 3) then
+          call check_real_array(error, seg%tangential_vel(m+io,seg%HI%JsdB,:)*fx%US%L_T_to_m_s, vel, thr=1.0e-12, &
+                                more=side(n)//" tangential velocity of nudged radiation, "//max_line(n_max))
+          call check_real_array(error, seg%tangential_grad(m+io,seg%HI%JsdB,:)*fx%US%s_to_T, grd, thr=1.0e-17, &
+                                more=side(n)//" tangential gradient of nudged radiation, "//max_line(n_max))
+        else
+          call check_real_array(error, seg%tangential_vel(m+io,seg%HI%JsdB,k_north)*fx%US%L_T_to_m_s, &
+                                vel(k_north), thr=1.0e-12, &
+                                more=side(n)//" tangential velocity of nudged radiation, "//max_line(n_max))
+          call check_real_array(error, seg%tangential_grad(m+io,seg%HI%JsdB,k_north)*fx%US%s_to_T, &
+                                grd(k_north), thr=1.0e-17, &
+                                more=side(n)//" tangential gradient of nudged radiation, "//max_line(n_max))
+        endif
+      enddo
+    end associate
+  enddo
+  deallocate(u_new, u_old, v_new, v_old)
+  call end_case(fx, cs)
+end subroutine tangential_case
 
 !> Initialize the structures that the model sets up for the open boundaries, in the same order as initialize_MOM:
 !! the vertical remapping, the registration of temperature and salinity on the segments, any thickness reservoirs,
@@ -1082,7 +1216,9 @@ end function exchange_in_layer
 !! (R + c T_int) / (1 + c) and inflow is (R + |c| T_ext) / (1 + |c|) for the reservoir R, so that equal volumes of
 !! the reservoir and the interior mix with equal weights.  With a zero length scale the reservoir is replaced by the
 !! interior value on outflow, and by the external value on inflow, and with a negative (infinite) length scale it
-!! does not change.  The restart arrays hold the reservoirs with the scaling removed, in degC and ppt.
+!! does not change.  The restart arrays hold the reservoirs with the scaling removed, in degC and ppt.  With the
+!! finite length scales one cell next to each segment is made land, and the reservoir at the face of that cell does
+!! not change.  (With a zero length scale the land mask does not enter the update.)
 subroutine test_tracer_reservoirs(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -1091,7 +1227,8 @@ subroutine test_tracer_reservoirs(error)
   real, allocatable :: uhr(:,:,:), vhr(:,:,:) ! The accumulated fluxes [H L2 ~> m3 or kg]
   real :: c, dir, lscale, tres0, t_int, t_ext, expected ! Local values
   real :: text(4,2) ! The external temperature and salinity of each segment [degC] and [ppt]
-  integer :: mode, n, m, k, p, io, jo, ii, I0
+  type(shared_grid_copy) :: gcopy ! A copy of the shared grid, whose land mask is changed
+  integer :: mode, n, m, k, p, io, jo, ii, I0, m_land
   character(len=100) :: lines(2)
   character(len=8), parameter :: mode_name(3) = [character(len=8) :: 'finite', 'instant', 'frozen']
   real, parameter :: l_out = 1000.0, l_in = 3000.0 ! The length scales of the outflow and inflow [m]
@@ -1106,7 +1243,7 @@ subroutine test_tracer_reservoirs(error)
       case (3) ; lines = [character(len=100) :: 'OBC_TRACER_RESERVOIR_LENGTH_SCALE_OUT = -1.0', &
                           'OBC_TRACER_RESERVOIR_LENGTH_SCALE_IN = -1.0']
     end select
-    call setup_obc_state(fx, st, "obc_res_"//trim(mode_name(mode)), [character(len=100) :: data_segments, lines])
+    call setup_obc_state(fx, st, "obc_res_"//trim(mode_name(mode)), ([character(len=100) :: data_segments, lines]))
     OBC => st%cs%OBC
     io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
     associate (G => fx%G, GV => fx%GV, US => fx%US)
@@ -1173,7 +1310,22 @@ subroutine test_tracer_reservoirs(error)
           enddo
         end associate
       enddo
+      if (mode == 1) then
+        ! Make the cell next to one face of each segment land: j = 4 on the eastern and western segments and
+        ! i = 5 on the others.
+        call save_shared_grid(fx, gcopy)
+        do n=1,4
+          associate (seg => OBC%segment(n))
+            if (seg%is_E_or_W) then
+              G%mask2dT(seg%HI%isd,4+jo) = 0.0
+            else
+              G%mask2dT(5+io,seg%HI%jsd) = 0.0
+            endif
+          end associate
+        enddo
+      endif
       call update_segment_tracer_reservoirs(G, GV, uhr, vhr, st%h, OBC, st%Reg)
+      if (mode == 1) call restore_shared_grid(fx, gcopy)
       do n=1,4 ; do p=1,2 ; do k=1,GV%ke
         associate (seg => OBC%segment(n))
           c = exchange_in_layer(k)
@@ -1209,6 +1361,19 @@ subroutine test_tracer_reservoirs(error)
                             seg%tr_Reg%Tr(p)%tres(m,I0,k)*merge(US%C_to_degC, US%S_to_ppt, p == 1), rel=.true., &
                             thr=1.0e-14, more=mode_name(mode)//": restart array of north-south reservoirs")
           endif
+          if (mode == 1) then
+            if (seg%is_E_or_W) then
+              m_land = 4 + jo
+              call check_real(error, seg%tr_Reg%Tr(p)%tres(I0,m_land,k)*merge(US%C_to_degC, US%S_to_ppt, p == 1), &
+                              tres0, rel=.true., thr=1.0e-14, &
+                              more="the reservoir of an east-west segment next to land does not change")
+            else
+              m_land = 5 + io
+              call check_real(error, seg%tr_Reg%Tr(p)%tres(m_land,I0,k)*merge(US%C_to_degC, US%S_to_ppt, p == 1), &
+                              tres0, rel=.true., thr=1.0e-14, &
+                              more="the reservoir of a north-south segment next to land does not change")
+            endif
+          endif
         end associate
       enddo ; enddo ; enddo
       deallocate(uhr, vhr)
@@ -1218,8 +1383,13 @@ subroutine test_tracer_reservoirs(error)
 end subroutine test_tracer_reservoirs
 
 !> The ramp factor of the open boundaries grows linearly from zero over the ramping timescale after it is activated,
-!! and then ramping is turned off with a factor of one.  With a timescale of 4 days, the factor is 1/4 after one day
-!! and 3/4 after three days, and it is exactly one after four days or more.
+!! and then ramping is turned off with a factor of one.  With a timescale of 4 days, the factor is 1/4 after one day,
+!! 3/4 after three days and 95/96 an hour before the end, and it is exactly one, with ramping turned off, at four
+!! days.  The ramp factor has no value before
+!! update_OBC_ramp activates the ramp (OBC%ramp_value has no default), so it is not checked before that.  In the
+!! model it is used before then: by the first update of the boundary data in initialize_MOM, and for the whole run
+!! when a run from a restart file (activate = .false.) or a time-stepping scheme that never calls update_OBC_ramp
+!! leaves the ramp unactivated (#288).  That use of an undefined value is not tested.
 subroutine test_ramp(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -1232,7 +1402,7 @@ subroutine test_ramp(error)
   day = 86400.0
   t0 = set_time(0, 10)
   call check(error, cs%OBC%ramp, .true., more="ramping is requested")
-  call check_real(error, cs%OBC%ramp_value, 0.0, thr=0.0, more="the ramp factor starts at zero")
+  call check(error, cs%OBC%ramping_is_activated, .false., more="the ramp is not activated by the configuration")
   call update_OBC_ramp(t0, cs%OBC, fx%US)
   call check(error, cs%OBC%ramping_is_activated, .false., more="no ramping before it is activated")
   call update_OBC_ramp(t0, cs%OBC, fx%US, activate=.true.)
@@ -1243,15 +1413,54 @@ subroutine test_ramp(error)
   call update_OBC_ramp(t0 + set_time(0, 3), cs%OBC, fx%US)
   call check_real(error, cs%OBC%ramp_value, 0.75, thr=1.0e-14, more="the factor after three of four days")
   call check(error, cs%OBC%ramp, .true., more="ramping continues before the timescale")
-  call update_OBC_ramp(t0 + set_time(0, 5), cs%OBC, fx%US)
-  call check_real(error, cs%OBC%ramp_value, 1.0, thr=0.0, more="the factor after the timescale is one")
-  call check(error, cs%OBC%ramp, .false., more="ramping is turned off after the timescale")
+  call update_OBC_ramp(t0 + set_time(23*3600, 3), cs%OBC, fx%US)
+  call check_real(error, cs%OBC%ramp_value, 95.0/96.0, thr=1.0e-14, more="the factor one hour before the end")
+  call check(error, cs%OBC%ramp, .true., more="ramping continues until the timescale")
+  call update_OBC_ramp(t0 + set_time(0, 4), cs%OBC, fx%US)
+  call check_real(error, cs%OBC%ramp_value, 1.0, thr=0.0, more="the factor at the end of the timescale is one")
+  call check(error, cs%OBC%ramp, .false., more="ramping is turned off at the end of the timescale")
   call end_case(fx, cs)
 end subroutine test_ramp
 
+!> The SSH of the boundary data is multiplied by the ramp factor while the ramp is on.  The western segment of
+!! data_segments has an SSH of 0.5 m, so after one of four days of the ramp the SSH on the segment is 0.125 m, while
+!! the normal velocity of 0.2 m s-1 is not ramped (RAMP_OBCS documents that only the SSH is ramped so far), and
+!! after the ramp the SSH is 0.5 m.  The ramp is activated before
+!! the data are updated, as the ramp factor has no value before that (#288).
+subroutine test_ramp_ssh(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(obc_state), target :: st
+  type(ocean_OBC_type), pointer :: OBC ! The open boundaries
+  integer :: j, io, jo
+
+  call setup_obc_state(fx, st, "obc_ramp_ssh", &
+                       ([character(len=100) :: data_segments, 'RAMP_OBCS = True', 'OBC_RAMP_TIMESCALE = 4.0']))
+  OBC => st%cs%OBC
+  io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
+  associate (G => fx%G, GV => fx%GV, US => fx%US)
+    call update_OBC_ramp(fx%Time, OBC, US, activate=.true.)
+    call update_OBC_ramp(fx%Time + set_time(0, 1), OBC, US)
+    call check_real(error, OBC%ramp_value, 0.25, thr=1.0e-14, more="the factor after one of four days")
+    call read_OBC_dynamics_data(G, GV, US, OBC, st%tv, st%h, fx%Time)
+    call update_OBC_dynamics_data(G, GV, US, OBC, st%h, fx%Time + set_time(0, 1))
+    call check_real_array(error, [(OBC%segment(1)%SSH(io,j+jo)*US%Z_to_m, j=1,6)], [(0.125, j=1,6)], thr=1.0e-15, &
+                          more="the SSH is ramped")
+    call check_real_array(error, [(OBC%segment(1)%normal_vel(io,j+jo,2)*US%L_T_to_m_s, j=1,6)], [(0.2, j=1,6)], &
+                          thr=1.0e-14, more="the normal velocity is not ramped")
+    call update_OBC_ramp(fx%Time + set_time(0, 4), OBC, US)
+    call update_OBC_dynamics_data(G, GV, US, OBC, st%h, fx%Time + set_time(0, 4))
+    call check_real_array(error, [(OBC%segment(1)%SSH(io,j+jo)*US%Z_to_m, j=1,6)], [(0.5, j=1,6)], thr=1.0e-15, &
+                          more="the SSH after the ramp")
+  end associate
+  call end_obc_state(fx, st)
+end subroutine test_ramp_ssh
+
 !> The halo update of the open boundary arrays and the copying from the restart arrays into the segment arrays.
-!! Distinct values 100*k+10*m+(index) are put in the restart arrays of the reservoirs, and the segment reservoirs
-!! are expected to hold the same values times the scale of the tracer (degC and ppt in internal units).  With
+!! Distinct values 1000*m+100*k+i+j/100 (5000*m for y) are put in the restart arrays of the reservoirs in the
+!! computational domain, with -1 in the halos.  The halo update fills the halo columns from the other side of the
+!! zonally periodic domain (i-8 or i+8), and the segment reservoirs are expected to hold the values of the
+!! restart arrays times the scale of the tracer (degC and ppt in internal units).  With
 !! a velocity weight below one, the radiation coefficients saved in the whole-domain arrays are copied to the
 !! segments, and a segment that does not radiate is not changed.
 subroutine test_copy_restarts(error)
@@ -1266,18 +1475,27 @@ subroutine test_copy_restarts(error)
   do i=1,size(data_segments)
     if (data_segments(i)(1:14) /= 'OBC_RAD_VEL_WT') then ; n = n + 1 ; lines(n) = data_segments(i) ; endif
   enddo
-  call setup_obc_state(fx, st, "obc_copy", [character(len=100) :: lines(1:n), 'OBC_RAD_VEL_WT = 0.5'])
+  call setup_obc_state(fx, st, "obc_copy", ([character(len=100) :: lines(1:n), 'OBC_RAD_VEL_WT = 0.5']))
   OBC => st%cs%OBC
   io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
   associate (G => fx%G, GV => fx%GV, US => fx%US)
     call check_real(error, OBC%gamma_uv, 0.5, thr=0.0, more="the velocity weight is below one")
     call fill_temp_salt_segments(G, GV, US, OBC, st%tv)
     call setup_OBC_tracer_reservoirs(G, GV, OBC)
+    OBC%tres_x(:,:,:,:) = -1.0 ; OBC%tres_y(:,:,:,:) = -1.0
     do m=1,2 ; do k=1,GV%ke
-      do j=G%jsd,G%jed ; do i=G%IsdB,G%IedB ; OBC%tres_x(i,j,k,m) = 1000.0*m + 100.0*k + i + 0.01*j ; enddo ; enddo
-      do j=G%JsdB,G%JedB ; do i=G%isd,G%ied ; OBC%tres_y(i,j,k,m) = 5000.0*m + 100.0*k + i + 0.01*j ; enddo ; enddo
+      do j=G%jsc,G%jec ; do i=G%IscB,G%IecB ; OBC%tres_x(i,j,k,m) = 1000.0*m + 100.0*k + i + 0.01*j ; enddo ; enddo
+      do j=G%JscB,G%JecB ; do i=G%isc,G%iec ; OBC%tres_y(i,j,k,m) = 5000.0*m + 100.0*k + i + 0.01*j ; enddo ; enddo
     enddo ; enddo
     call open_boundary_halo_update(G, OBC)
+    do m=1,2 ; do k=1,GV%ke
+      call check_real_array(error, [OBC%tres_x(io-1,3+jo,k,m), OBC%tres_x(9+io,3+jo,k,m)], &
+                            [1000.0*m + 100.0*k + (7+io) + 0.01*(3+jo), 1000.0*m + 100.0*k + (1+io) + 0.01*(3+jo)], &
+                            thr=1.0e-12, more="the halo update fills the zonal halos of tres_x periodically")
+      call check_real_array(error, [OBC%tres_y(io,3+jo,k,m), OBC%tres_y(9+io,3+jo,k,m)], &
+                            [5000.0*m + 100.0*k + (8+io) + 0.01*(3+jo), 5000.0*m + 100.0*k + (1+io) + 0.01*(3+jo)], &
+                            thr=1.0e-12, more="the halo update fills the zonal halos of tres_y periodically")
+    enddo ; enddo
     call copy_OBC_tracer_reservoirs(OBC)
     do m=1,2 ; do k=1,GV%ke
       call check_real(error, OBC%segment(1)%tr_Reg%Tr(m)%tres(io,3+jo,k) / OBC%segment(1)%tr_Reg%Tr(m)%scale, &
@@ -1307,8 +1525,11 @@ end subroutine test_copy_restarts
 
 !> A rotation by two quarter turns swaps the western and eastern and the northern and southern directions, mirrors
 !! the global indices of the segments across the domain (I -> 8 - I and J -> 6 - J on this 8 by 6 grid), keeps the
-!! flags, the nudging timescales and the number of faces, and the maps of the segments are rotated with the arrays.
-!! The information is also written out, which exercises the output routines.
+!! flags, the nudging timescales, the radiation parameters, the reservoir length scales and the number of faces, and
+!! the maps of the segments are rotated with the arrays, with the signs of the new directions.  The segments here
+!! have each of the options of the segments on some of the segments, and differing inflow and outflow times.  The
+!! use of the thickness reservoirs is not kept (#293), so it is not checked here; it is checked by
+!! test_rotation_h_res.
 subroutine test_rotation(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -1317,9 +1538,23 @@ subroutine test_rotation(error)
   type(hor_index_type), target :: HI2 ! The rotated horizontal indices
   type(ocean_OBC_type), pointer :: OBC2 => NULL() ! The rotated open boundaries
   integer, parameter :: rdir(4) = [OBC_DIRECTION_E, OBC_DIRECTION_W, OBC_DIRECTION_S, OBC_DIRECTION_N]
-  integer :: n, i, j, io, jo, nbad
+  integer, parameter :: n_flags = 15 ! The number of option flags of a segment
+  character(len=14), parameter :: flag_name(n_flags) = [character(len=14) :: 'Flather', 'radiation', &
+      'radiation_tan', 'radiation_grad', 'oblique', 'oblique_tan', 'oblique_grad', 'nudged', 'nudged_tan', &
+      'nudged_grad', 'specified', 'specified_tan', 'specified_grad', 'open', 'gradient']
+  logical :: flags_in(n_flags,4), flags_out(n_flags,4) ! The option flags of each segment, before and after
+  integer :: n, f, i, j, io, jo, nbad
 
-  call begin_case(fx, "obc_rotate", mixed_segments, cs)
+  call begin_case(fx, "obc_rotate", [ character(len=100) :: 'OBC_NUMBER_OF_SEGMENTS = 4', &
+      'OBC_SEGMENT_001 = "I=0,J=N:0,ORLANSKI,ORLANSKI_TAN,ORLANSKI_GRAD,NUDGED"', &
+      'OBC_SEGMENT_001_VELOCITY_NUDGING_TIMESCALES = 1.0, 2.0', &
+      'OBC_SEGMENT_002 = "I=N,J=0:N,OBLIQUE,OBLIQUE_TAN,OBLIQUE_GRAD"', &
+      'OBC_SEGMENT_003 = "J=3,I=N:0,FLATHER,SIMPLE,SIMPLE_TAN,SIMPLE_GRAD"', &
+      'OBC_SEGMENT_004 = "J=0,I=0:N,GRADIENT,NUDGED_TAN,NUDGED_GRAD"', &
+      'OBC_SEGMENT_004_VELOCITY_NUDGING_TIMESCALES = 0.5, 3.0', &
+      'OBC_SILLY_VEL = 7.0', 'OBC_SILLY_THICK = 11.0', 'OBC_RADIATION_MAX = 0.6', 'OBC_RAD_VEL_WT = 0.7', &
+      'OBC_TRACER_RESERVOIR_LENGTH_SCALE_OUT = 2000.0', 'OBC_TRACER_RESERVOIR_LENGTH_SCALE_IN = 3000.0', &
+      'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_OUT = 4000.0', 'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_IN = 5000.0' ], cs)
   io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
   call rotate_hor_index(fx%G%HI, 2, HI2)
   call create_dyn_horgrid(dG2, HI2)
@@ -1335,13 +1570,53 @@ subroutine test_rotation(error)
                more="the direction agrees with rotate_OBC_segment_direction")
     call check(error, rotate_OBC_segment_direction(rotate_OBC_segment_direction(cs%OBC%segment(n)%direction, 1), 3), &
                cs%OBC%segment(n)%direction, more="four quarter turns return the direction")
-    call check(error, OBC2%segment(n)%radiation, cs%OBC%segment(n)%radiation, more="radiation flag is kept")
-    call check(error, OBC2%segment(n)%nudged_tan, cs%OBC%segment(n)%nudged_tan, more="nudged_tan flag is kept")
-    call check(error, OBC2%segment(n)%specified, cs%OBC%segment(n)%specified, more="specified flag is kept")
+    call segment_flags(cs%OBC%segment(n), flags_in(:,n))
+    call segment_flags(OBC2%segment(n), flags_out(:,n))
+    do f=1,n_flags
+      call check(error, flags_out(f,n), flags_in(f,n), more="the flag "//trim(flag_name(f))//" is kept")
+    enddo
     call check(error, OBC2%segment(n)%num_fields, cs%OBC%segment(n)%num_fields, more="num_fields is kept")
-    call check_real(error, OBC2%segment(n)%Velocity_nudging_timescale_in, &
-                    cs%OBC%segment(n)%Velocity_nudging_timescale_in, thr=0.0, more="nudging timescale is kept")
+    call check_real_array(error, [OBC2%segment(n)%Velocity_nudging_timescale_in, &
+                                  OBC2%segment(n)%Velocity_nudging_timescale_out], &
+                          [cs%OBC%segment(n)%Velocity_nudging_timescale_in, &
+                           cs%OBC%segment(n)%Velocity_nudging_timescale_out], thr=0.0, &
+                          more="the inflow and outflow nudging timescales are kept")
+    call check_real_array(error, [OBC2%segment(n)%Tr_InvLscale_in, OBC2%segment(n)%Tr_InvLscale_out, &
+                                  OBC2%segment(n)%Th_InvLscale_in, OBC2%segment(n)%Th_InvLscale_out], &
+                          [cs%OBC%segment(n)%Tr_InvLscale_in, cs%OBC%segment(n)%Tr_InvLscale_out, &
+                           cs%OBC%segment(n)%Th_InvLscale_in, cs%OBC%segment(n)%Th_InvLscale_out], thr=0.0, &
+                          more="the inverse length scales of the tracer and thickness reservoirs are kept")
   enddo
+  ! Each flag is set on some segment and not on another, so that a flag that is not kept is found
+  do f=1,n_flags
+    call check(error, any(flags_in(f,:)), .true., more="the flag "//trim(flag_name(f))//" is set on some segment")
+    if (f /= 14) &
+      call check(error, all(flags_in(f,:)), .false., more="the flag "//trim(flag_name(f))//" is not on all segments")
+  enddo
+  call check_real_array(error, [cs%OBC%segment(1)%Velocity_nudging_timescale_out*fx%US%T_to_s, &
+                                cs%OBC%segment(4)%Velocity_nudging_timescale_in*fx%US%T_to_s], &
+                        [2.0*86400.0, 0.5*86400.0], thr=1.0e-9, more="the nudging times differ in and out")
+  call check_real_array(error, [cs%OBC%segment(1)%Tr_InvLscale_out*fx%US%m_to_L, &
+                                cs%OBC%segment(1)%Tr_InvLscale_in*fx%US%m_to_L, &
+                                cs%OBC%segment(1)%Th_InvLscale_out*fx%US%m_to_L, &
+                                cs%OBC%segment(1)%Th_InvLscale_in*fx%US%m_to_L], &
+                        [1.0/2000.0, 1.0/3000.0, 1.0/4000.0, 1.0/5000.0], thr=1.0e-18, &
+                        more="the inverse length scales differ")
+  call check_real_array(error, [OBC2%gamma_uv, OBC2%rx_max], [0.7, 0.6], thr=0.0, &
+                        more="the radiation weight and maximum are kept")
+  call check_real_array(error, [OBC2%silly_u, OBC2%silly_h], [cs%OBC%silly_u, cs%OBC%silly_h], thr=0.0, &
+                        more="the silly values are kept")
+  call check(error, OBC2%Flather_v_BCs_exist_globally, .true., more="the Flather v flag is kept")
+  call check(error, OBC2%Flather_u_BCs_exist_globally, .false., more="the Flather u flag is kept")
+  call check(error, OBC2%specified_v_BCs_exist_globally, .true., more="the specified v flag is kept")
+  call check(error, OBC2%specified_u_BCs_exist_globally, .false., more="the specified u flag is kept")
+  call check(error, OBC2%nudged_u_BCs_exist_globally .and. OBC2%nudged_v_BCs_exist_globally, .true., &
+             more="the nudged u and v flags are kept")
+  call check(error, OBC2%open_u_BCs_exist_globally .and. OBC2%open_v_BCs_exist_globally, .true., &
+             more="the open u and v flags are kept")
+  call check(error, OBC2%oblique_BCs_exist_globally .and. OBC2%radiation_BCs_exist_globally, .true., &
+             more="the oblique and radiation flags are kept")
+
   ! West (I=0 for J from 0 to 6) becomes east at I=8
   call check(error, OBC2%segment(1)%Is_obc + dG2%idg_offset, 8, more="west segment moves to I=8")
   call check(error, OBC2%segment(1)%Js_obc + dG2%jdg_offset, 0, more="west segment starts at J=0")
@@ -1350,25 +1625,76 @@ subroutine test_rotation(error)
   call check(error, OBC2%segment(3)%Js_obc + dG2%jdg_offset, 3, more="the J=3 segment stays at J=3")
   call check(error, OBC2%segment(4)%Js_obc + dG2%jdg_offset, 6, more="the south segment moves to J=6")
 
+  ! The maps are rotated with the arrays, and as every direction is reversed the signs are reversed.
   nbad = 0
   do j=cs%dG%jsd,cs%dG%jed ; do i=cs%dG%IsdB,cs%dG%IedB
-    if (abs(OBC2%segnum_u(cs%dG%IsdB+cs%dG%IedB-i, cs%dG%jsd+cs%dG%jed-j)) /= abs(cs%OBC%segnum_u(i,j))) nbad = nbad + 1
+    if (OBC2%segnum_u(cs%dG%IsdB+cs%dG%IedB-i, cs%dG%jsd+cs%dG%jed-j) /= -cs%OBC%segnum_u(i,j)) nbad = nbad + 1
   enddo ; enddo
-  call check(error, nbad, 0, more="segnum_u is rotated with the arrays")
+  call check(error, nbad, 0, more="segnum_u is rotated with the arrays and its signs are reversed")
   nbad = 0
   do j=cs%dG%JsdB,cs%dG%JedB ; do i=cs%dG%isd,cs%dG%ied
-    if (abs(OBC2%segnum_v(cs%dG%isd+cs%dG%ied-i, cs%dG%JsdB+cs%dG%JedB-j)) /= abs(cs%OBC%segnum_v(i,j))) nbad = nbad + 1
+    if (OBC2%segnum_v(cs%dG%isd+cs%dG%ied-i, cs%dG%JsdB+cs%dG%JedB-j) /= -cs%OBC%segnum_v(i,j)) nbad = nbad + 1
   enddo ; enddo
-  call check(error, nbad, 0, more="segnum_v is rotated with the arrays")
+  call check(error, nbad, 0, more="segnum_v is rotated with the arrays and its signs are reversed")
+  call check(error, OBC2%segnum_u(io,3+jo), -2, more="the eastern segment 2 becomes a western one")
+  call check(error, OBC2%segnum_u(8+io,3+jo), 1, more="the western segment 1 becomes an eastern one")
+  call check(error, OBC2%segnum_v(3+io,3+jo), -3, more="the northern segment 3 becomes a southern one")
+  call check(error, OBC2%segnum_v(3+io,6+jo), 4, more="the southern segment 4 becomes a northern one")
   call check(error, count(OBC2%segnum_u /= 0), count(cs%OBC%segnum_u /= 0), more="the number of u faces is kept")
   call check(error, count(OBC2%segnum_v /= 0), count(cs%OBC%segnum_v /= 0), more="the number of v faces is kept")
-  call check(error, OBC2%open_u_BCs_exist_globally, cs%OBC%open_u_BCs_exist_globally, more="open u flag")
-  call check(error, OBC2%silly_u, cs%OBC%silly_u, more="silly velocity is kept")
 
   call open_boundary_end(OBC2)
   call destroy_dyn_horgrid(dG2)
   call end_case(fx, cs)
 end subroutine test_rotation
+
+!> Return the option flags of a segment, in the order of the names in test_rotation
+subroutine segment_flags(seg, flags)
+  type(OBC_segment_type), intent(in)  :: seg       !< The segment
+  logical,                intent(out) :: flags(15) !< The flags of the options of the segment
+
+  flags = [seg%Flather, seg%radiation, seg%radiation_tan, seg%radiation_grad, seg%oblique, seg%oblique_tan, &
+           seg%oblique_grad, seg%nudged, seg%nudged_tan, seg%nudged_grad, seg%specified, seg%specified_tan, &
+           seg%specified_grad, seg%open, seg%gradient]
+end subroutine segment_flags
+
+!> A rotation keeps the use of the thickness reservoirs, exchanging the reservoirs of the x and y faces for an odd
+!! number of quarter turns.  A single eastern segment with a thickness reservoir length scale uses thickness reservoirs
+!! on the x faces, and after one quarter turn it is a northern segment, with reservoirs on the y faces.  This fails
+!! because rotate_OBC_config does not copy use_h_res and thickness_[xy]_reservoirs_used (#293), so a
+!! model run with ROTATE_INDEX does not use the thickness reservoirs.
+subroutine test_rotation_h_res(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(obc_case) :: cs
+  type(dyn_horgrid_type), pointer :: dG2 => NULL() ! The rotated grid
+  type(hor_index_type), target :: HI2 ! The rotated horizontal indices
+  type(ocean_OBC_type), pointer :: OBC2 => NULL() ! The rotated open boundaries
+  integer :: turns
+  character(len=1) :: tn ! The number of turns
+
+  do turns=1,2
+    write(tn, '(i1)') turns
+    call begin_case(fx, "obc_rotate_hres", [character(len=100) :: 'OBC_NUMBER_OF_SEGMENTS = 1', &
+                    'OBC_SEGMENT_001 = "I=N,J=0:N,ORLANSKI"', 'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_OUT = 4000.0'], cs)
+    call check(error, cs%OBC%use_h_res .and. cs%OBC%thickness_x_reservoirs_used, .true., &
+               more="the unrotated segment uses thickness reservoirs on the x faces")
+    call check(error, cs%OBC%thickness_y_reservoirs_used, .false., more="and none on the y faces")
+    call rotate_hor_index(fx%G%HI, turns, HI2)
+    call create_dyn_horgrid(dG2, HI2)
+    call clone_MOM_domain(fx%G%Domain, dG2%Domain)
+    allocate(OBC2)
+    call rotate_OBC_config(cs%OBC, cs%dG, OBC2, dG2, turns)
+    call check(error, OBC2%use_h_res, .true., more="quarter turns "//tn//": the thickness reservoirs are used")
+    call check(error, OBC2%thickness_x_reservoirs_used, turns == 2, &
+               more="quarter turns "//tn//": thickness reservoirs on the x faces")
+    call check(error, OBC2%thickness_y_reservoirs_used, turns == 1, &
+               more="quarter turns "//tn//": thickness reservoirs on the y faces")
+    call open_boundary_end(OBC2)
+    call destroy_dyn_horgrid(dG2)
+    call end_case(fx, cs)
+  enddo
+end subroutine test_rotation_h_res
 
 !> The summary of the open boundaries and the checksums of the segment data are written for a case with data.
 !! These are only informational output, so only the existence of the data and the lack of failure is tested.

@@ -15,8 +15,17 @@
 !! are known in closed form for first-order upwind advection and are bounded by conservation and positivity for
 !! the PPM scheme.  The expected values are calculated in MKS units and compared with results converted to MKS
 !! units, so that a run with dimensional rescaling tests dimensional consistency.
+!!
+!! Issue #10: internal_tides_init reads INPUTDIR//REFL_ANGLE_FILE (and likewise REFL_PREF_FILE, REFL_DBL_FILE and
+!! TRANS_FILE) whenever that path exists, and with the default empty file name the path is the input directory
+!! itself, which exists, so the initialization stops with "NetCDF: Unknown file format" unless every one of these
+!! files is given.  Until that is fixed the tests give each of them that is not set otherwise as a file with the
+!! values that the module uses when there is no file (see itl and write_issue10_files), so the results are those
+!! that the defaults would give.  The helpers it_lines and write_h2, which other suites use, are left unchanged;
+!! itl, write_issue10_files and issue10_files are public so that other suites can use the same workaround.
 module MOM_internal_tides_tests
 
+use MOM_diag_mediator, only : enable_averaging, disable_averaging
 use MOM_EOS, only : EOS_type, EOS_init
 use MOM_forcing_type, only : forcing
 use MOM_int_tide_input, only : int_tide_input_CS, int_tide_input_type, int_tide_input_init, int_tide_input_end
@@ -28,18 +37,21 @@ use MOM_internal_tides, only : sum_En, itidal_lowmode_loss, refract, PPM_angular
 use MOM_internal_tides, only : reflect, turning_latitude, teleport, correct_halo_rotation, correct_halo_rotation_2d
 use MOM_restart, only : MOM_restart_CS, restart_init, restart_end
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
+use MOM_time_manager, only : set_time, operator(+)
 use MOM_test_fixture, only : shared_grid_copy, save_shared_grid, restore_shared_grid
 use MOM_testdrive_utils, only : check, check_real, check_real_array, check_int_array
 use MOM_testdrive_utils, only : nc_check, remove_file, remove_files
 use MOM_variables, only : thermo_var_ptrs
-use MOM_wave_speed, only : wave_speed
+use MOM_wave_speed, only : wave_speeds
 use netcdf, only : nf90_create, nf90_def_dim, nf90_def_var, nf90_put_att, nf90_enddef, nf90_put_var, nf90_close
 use netcdf, only : NF90_CLOBBER, NF90_DOUBLE
 use testdrive, only : error_type, new_unittest, unittest_type, to_string
 
 implicit none ; private
 
-public :: collect_tests, collect_diag_tests, it_lines, write_h2
+public :: collect_tests, collect_diag_tests, collect_ridge_tests, collect_kdint_tests, it_lines, write_h2
+! The workaround for issue #10 and the closed forms of the low-mode profiles, which MOM_set_diffusivity_tides_tests uses
+public :: itl, write_issue10_files, issue10_files, profile_fractions
 
 real, parameter :: pi = 4.0 * atan(1.0) !< The ratio of the circumference of a circle to its diameter [nondim]
 real, parameter :: period_s = 44712.0   !< The period of the tidal frequency band, close to that of M2 [s]
@@ -52,6 +64,16 @@ character(len=40), parameter :: written_files(6) = [ character(len=40) :: "inter
     "internal_tides_angle.nc", "internal_tides_pref.nc", "internal_tides_trans.nc", "internal_tides_dbl.nc", &
     "internal_tides_decay.nc" ] !< The files that the tests write, of which the first is the roughness that every
                                 !! test needs, which is removed when the test ends
+character(len=40), parameter :: issue10_files(4) = [ character(len=40) :: "internal_tides_issue10_angle.nc", &
+    "internal_tides_issue10_pref.nc", "internal_tides_issue10_dbl.nc", "internal_tides_issue10_trans.nc" ] !< The
+                       !! files with the default values of the reflection fields, which work around issue #10
+character(len=16), parameter :: issue10_keys(4) = [ character(len=16) :: "REFL_ANGLE_FILE", "REFL_PREF_FILE", &
+    "REFL_DBL_FILE", "TRANS_FILE" ] !< The parameters that name the files of the reflection fields
+character(len=16), parameter :: issue10_vars(4) = [ character(len=16) :: "refl_angle", "refl_pref", "refl_dbl", &
+    "trans" ] !< The names of the reflection fields in their files
+real, parameter :: issue10_vals(4) = [ nullangle, 1.0, 0.0, 0.0 ] !< The values that internal_tides_init uses
+                       !! without the files: no reflection angle [rad], total reflection [nondim], no ridge [nondim]
+                       !! and no transmission [nondim]
 character(len=80), parameter :: eos_lines(4) = [ character(len=80) :: 'EQN_OF_STATE = "LINEAR"', &
     'RHO_T0_S0 = 1000.', 'DRHO_DT = -0.2', 'DRHO_DS = 0.8' ] !< The parameters of the linear equation of
                        !! state, in which the density of a layer is 1000 - 0.2 T + 0.8 S [kg m-3]
@@ -110,6 +132,8 @@ subroutine collect_tests(tests)
     new_unittest("waves above the critical latitude are turned and get no energy", test_evanescent), &
     new_unittest("energy input from the source", test_forcing), &
     new_unittest("restart power rescales the saved energy", test_restart_power), &
+    new_unittest("background drag uses the decay rate of each band and mode", test_decay_per_band), &
+    new_unittest("each band and mode propagates with its own group speed", test_band_mode_speeds), &
     new_unittest("background and quadratic drag", test_decay_and_quad_drag), &
     new_unittest("wave drag and wave breaking from the modal velocities", test_wave_drag_froude), &
     new_unittest("energy budget with all of the losses", test_budget), &
@@ -125,6 +149,21 @@ subroutine collect_diag_tests(tests)
 
   tests = [ new_unittest("internal tide diagnostics", test_diagnostics) ]
 end subroutine collect_diag_tests
+
+!> Collect the test of the reflection in a ridge cell, which fails on purpose until issue #257 is fixed
+subroutine collect_ridge_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("a ridge reflects the waves that hit either of its faces", test_reflect_ridge) ]
+end subroutine collect_ridge_tests
+
+!> Collect the test of the total interface diffusivity without a limit, which fails on purpose until issue #76 is
+!! fixed
+subroutine collect_kdint_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("the total interface diffusivity sums the mechanisms without a limit", test_kdint_no_limit) ]
+end subroutine collect_kdint_tests
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Helpers
@@ -149,12 +188,47 @@ function it_lines(extra, nfreq, nangle, nmode, periods) result(lines)
             'INTERNAL_TIDE_ANGLES = '//to_string(na), 'INTERNAL_TIDE_MODES = '//to_string(nm), &
             'H2_FILE = "internal_tides_h2.nc"' ]
   if (present(periods)) then
-    lines = [ lines, [ character(len=80) :: 'TIDAL_PERIODS = "'//trim(periods)//'"' ] ]
+    lines = [ character(len=80) :: lines, 'TIDAL_PERIODS = "'//trim(periods)//'"' ]
   else
-    lines = [ lines, [ character(len=80) :: 'TIDAL_PERIODS = '//to_string(period_s) ] ]
+    lines = [ character(len=80) :: lines, 'TIDAL_PERIODS = '//to_string(period_s) ]
   endif
-  if (present(extra)) lines = [ lines, [ character(len=80) :: extra ] ]
+  if (present(extra)) lines = [ character(len=80) :: lines, extra ]
 end function it_lines
+
+!> The lines of it_lines, followed by lines that name a file with the default values for each of the reflection
+!! fields that the extra lines do not name.  This works around issue #10, by which internal_tides_init stops if any
+!! of these files is not given.
+function itl(extra, nfreq, nangle, nmode, periods) result(lines)
+  character(len=*), optional, intent(in) :: extra(:) !< Further lines of MOM_input text
+  integer,          optional, intent(in) :: nfreq    !< The number of frequency bands, by default 1
+  integer,          optional, intent(in) :: nangle   !< The number of angular bins, by default 24
+  integer,          optional, intent(in) :: nmode    !< The number of vertical modes, by default 1
+  character(len=*), optional, intent(in) :: periods  !< The tidal periods [s], by default 44712
+  character(len=80), allocatable :: lines(:) !< The lines of MOM_input text
+  ! Local variables
+  logical :: found ! True if the extra lines name the file
+  integer :: n
+
+  lines = it_lines(extra, nfreq, nangle, nmode, periods)
+  do n=1,4
+    found = .false.
+    if (present(extra)) found = any(index(adjustl(extra), trim(issue10_keys(n))//" ") == 1)
+    if (.not.found) lines = [ character(len=80) :: lines, trim(issue10_keys(n))//' = "'//trim(issue10_files(n))//'"' ]
+  enddo
+end function itl
+
+!> Write the files of the default values of the reflection fields that itl names (issue #10)
+subroutine write_issue10_files(fx)
+  type(test_fixture_type), intent(in) :: fx !< The model setup
+  real, allocatable :: a(:,:) ! A global field [various]
+  integer :: n
+
+  allocate(a(fx%G%ieg-fx%G%isg+1, fx%G%jeg-fx%G%jsg+1))
+  do n=1,4
+    a(:,:) = issue10_vals(n)
+    call write_field_file(trim(issue10_files(n)), trim(issue10_vars(n)), a)
+  enddo
+end subroutine write_issue10_files
 
 !> Check that a value is within a relative tolerance of the expected value plus an absolute tolerance
 subroutine check_near(error, actual, expected, more, rtol, atol)
@@ -334,6 +408,7 @@ subroutine init_tides(fx, st, with_input)
   nullify(st%CS) ; nullify(st%restart_CS)
   call restart_init(fx%PF, st%restart_CS)
   call register_int_tide_restarts(fx%G, fx%GV, fx%US, fx%PF, st%CS, st%restart_CS)
+  call write_issue10_files(fx)
   call internal_tides_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, st%CS)
   if (with_input) call int_tide_input_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, st%in_CS, st%itide)
 end subroutine init_tides
@@ -348,6 +423,7 @@ subroutine end_tides(fx, st)
   if (associated(st%itide)) deallocate(st%itide)
   call restart_end(st%restart_CS)
   call remove_file(written_files(1))
+  call remove_files(issue10_files)
   if (allocated(st%T)) deallocate(st%T)
   if (allocated(st%S)) deallocate(st%S)
   if (allocated(st%h)) deallocate(st%h)
@@ -375,32 +451,39 @@ subroutine setup_test(fx, st, name, extra, use_EOS, nfreq, nangle, nmode, period
   eos = .false. ; if (present(use_EOS)) eos = use_EOS
   h2_m2 = 400.0 ; if (present(h2)) h2_m2 = h2
   if (eos) then
-    call test_fixture_init(fx, name, [ it_lines(extra, nfreq, nangle, nmode, periods), eos_lines ])
+    call test_fixture_init(fx, name, [ itl(extra, nfreq, nangle, nmode, periods), eos_lines ])
   else
-    call test_fixture_init(fx, name, it_lines(extra, nfreq, nangle, nmode, periods))
+    call test_fixture_init(fx, name, itl(extra, nfreq, nangle, nmode, periods))
   endif
   call write_h2(fx, h2_m2)
   call init_state(fx, st, eos, 200.0)
   call init_tides(fx, st, .true.)
 end subroutine setup_test
 
-!> Calculate the input of energy to the internal tides, which is the source in these tests
+!> Calculate the input of energy to the internal tides, which is the source in these tests.  The test source is
+!! only applied while the end time of the averaging interval of the diagnostics is before the end of the source, so
+!! that time is set here to the end of the step.
 subroutine put_source(fx, st, dt_s)
   type(test_fixture_type), intent(inout) :: fx   !< The model setup
   type(it_state),          intent(inout) :: st   !< The state
   real,                    intent(in)    :: dt_s !< The time step [s]
 
+  call enable_averaging(dt_s*fx%US%s_to_T, fx%Time + set_time(nint(dt_s)), fx%diag)
   call set_int_tide_input(st%u, st%v, st%h, st%tv, st%fluxes, st%itide, dt_s*fx%US%s_to_T, fx%G, fx%GV, fx%US, st%in_CS)
+  call disable_averaging(fx%diag)
 end subroutine put_source
 
 !> Advance the internal tides by one time step
-subroutine do_step(fx, st, dt_s)
+subroutine do_step(fx, st, dt_s, rho_factor)
   type(test_fixture_type), intent(inout) :: fx   !< The model setup
   type(it_state),          intent(inout) :: st   !< The state
   real,                    intent(in)    :: dt_s !< The time step [s]
+  real,          optional, intent(in)    :: rho_factor !< The ratio of the bottom density to the reference density,
+                                                 !! 1 by default [nondim]
   real, allocatable :: Rho_bot(:,:) ! The bottom density, which is the reference density [R ~> kg m-3]
 
   allocate(Rho_bot(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=fx%GV%Rho0)
+  if (present(rho_factor)) Rho_bot(:,:) = rho_factor * fx%GV%Rho0
   call propagate_int_tide(st%h, st%tv, st%Nb, Rho_bot, dt_s*fx%US%s_to_T, fx%G, fx%GV, fx%US, st%in_CS, st%CS)
 end subroutine do_step
 
@@ -493,7 +576,7 @@ subroutine test_init_defaults(error)
   real :: depth_m   ! The depth of the ocean [m]
   integer :: i, j, ig, jg
 
-  call test_fixture_init(fx, "it_init_default", it_lines())
+  call test_fixture_init(fx, "it_init_default", itl())
   allocate(h2(fx%G%ieg-fx%G%isg+1, fx%G%jeg-fx%G%jsg+1), source=100.0)
   h2(1,1) = 1.0e6 ; h2(2,1) = -5.0
   call write_field_file("internal_tides_h2.nc", "h2", h2)
@@ -554,7 +637,7 @@ subroutine test_init_params(error)
   type(it_state) :: st ! The model state and control structures
   integer :: i, j
 
-  call test_fixture_init(fx, "it_init_params", it_lines([character(len=80) :: &
+  call test_fixture_init(fx, "it_init_params", itl([character(len=80) :: &
       'INTERNAL_TIDE_DECAY_RATE = 2.0e-6', 'GAMMA_ITIDES = 0.25', 'DT_ITIDES = 1500.', &
       'INTERNAL_TIDES_REFRACTION = False', 'INTERNAL_TIDES_PROPAGATION = False', 'TURN_CRITICAL_LAT = False', &
       'REFLECT_CRITICAL_LAT = False', 'INTERNAL_TIDES_FORCE_POS_EN = False', 'INTERNAL_TIDES_UPDATE_KD = True', &
@@ -609,7 +692,7 @@ subroutine test_init_params(error)
   call end_tides(fx, st)
 
   ! With the energy fractions for each frequency band set, they are read for the modes of each band.
-  call test_fixture_init(fx, "it_init_frac", it_lines([character(len=80) :: &
+  call test_fixture_init(fx, "it_init_frac", itl([character(len=80) :: &
       'ENERGY_FRACTION_PER_MODE = "0.7 0.3", "0.5 0.25"'], nfreq=2, nmode=2, periods="44712., 43200."))
   call write_h2(fx, 100.0)
   call init_state(fx, st, .false., 200.0)
@@ -650,11 +733,11 @@ subroutine test_init_files(error)
 
   do n=1,3
     select case (n)
-      case (1) ; call test_fixture_init(fx, "it_init_files_1", it_lines([ files, [ character(len=80) :: &
+      case (1) ; call test_fixture_init(fx, "it_init_files_1", itl([ files, [ character(len=80) :: &
                      'INTERNAL_TIDE_RESIDUAL_DRAG = True', 'USE_2D_INTERNAL_TIDE_DECAY_RATE = True'] ]))
-      case (2) ; call test_fixture_init(fx, "it_init_files_2", it_lines([ files, [ character(len=80) :: &
+      case (2) ; call test_fixture_init(fx, "it_init_files_2", itl([ files, [ character(len=80) :: &
                      'INTERNAL_TIDE_RESIDUAL_DRAG = True', 'INTTIDES_SLOPELOSS_BUG = False' ] ]))
-      case default ; call test_fixture_init(fx, "it_init_files_3", it_lines(files))
+      case default ; call test_fixture_init(fx, "it_init_files_3", itl(files))
     end select
     call write_h2(fx, 100.0)
     call init_state(fx, st, .false., 200.0)
@@ -671,8 +754,8 @@ subroutine test_init_files(error)
     call check_near(error, st%CS%trans(i,j), 0.1, "the transmission, case "//to_string(n), 1.0e-13)
     select case (n)
       case (1)
-        ! The residual is 1 - (R - T) if the bug is recovered, which is the default, and the amounts of the
-        ! reflection, 0.6, and the transmission, 0.1 leave 0.3.
+        ! The residual is 1 - (R - T) = 0.5 if the bug is recovered, which is the default, for the reflection of
+        ! 0.6 and the transmission of 0.1.  Without the bug it would be (1 - R) - T = 0.3 (case 2).
         call check_near(error, st%CS%residual(i,j), 1.0 - (0.6 - 0.1), "the residual with the bug", 1.0e-13)
         call check_near(error, st%CS%residual(6 - fx%G%idg_offset, 2 - fx%G%jdg_offset), 1.0 - (0.4 - 0.25), &
                         "the residual of the other cell with the bug", 1.0e-13)
@@ -740,7 +823,7 @@ subroutine test_end(error)
   type(test_fixture_type), target :: fx ! The model setup
   type(it_state) :: st ! The model state and control structures
 
-  call test_fixture_init(fx, "it_end", it_lines(nmode=2))
+  call test_fixture_init(fx, "it_end", itl(nmode=2))
   call write_h2(fx, 100.0)
   call init_state(fx, st, .false., 200.0)
   call init_tides(fx, st, .true.)
@@ -755,6 +838,8 @@ subroutine test_end(error)
              .false., more="the arrays are deallocated by the end")
   call int_tide_input_end(st%in_CS)
   call restart_end(st%restart_CS)
+  call remove_file(written_files(1))
+  call remove_files(issue10_files)
   call test_fixture_end(fx)
 end subroutine test_end
 
@@ -1057,13 +1142,49 @@ subroutine test_reflect(error)
   expected(:) = 0.0
   expected([19, 2, 24]) = [5.0, 1.0, 2.0]
   call check_real_array(error, En(c2(1),c2(2),:), expected, thr=1.0e-13, more="total reflection from a coast at 45")
-  ! The reflection in a cell with the ridge flag conserves energy.
+  ! The reflection in a cell with the ridge flag conserves energy, and the waves that hit the same face as at a coast
+  ! are reflected as at the coast.  The waves that hit the other face of the ridge, here the east-going bin 1, are
+  ! not reflected, as the ridge branch of reflect does not recompute the angle to the wall after it flips the wall
+  ! (issue #257), so the bins 1 and 13 are not checked here (see test_reflect_ridge).
   call check_near(error, sum(En(c3(1),c3(2),:)), 21.0, "a ridge conserves energy", 1.0e-14)
+  call check_near(error, En(c3(1),c3(2),5), 2.4, "the bin 9 is reflected to the bin 5 at a ridge", 1.0e-13)
+  call check_near(error, En(c3(1),c3(2),9), 1.6, "the bin 9 keeps the part that is not reflected at a ridge", &
+                  1.0e-13)
   call check_near(error, En(c4(1),c4(2),13), 10.0, "no reflection outside of the loop bounds", 0.0)
   call check_near(error, En(c5(1),c5(2),13), 10.0, "no reflection without a coast", 0.0)
   call end_tides(fx, st)
 
 end subroutine test_reflect
+
+!> In a ridge cell, waves hit one of the two faces of the ridge, so the waves that are going away from the face that a
+!! coast with the same angle would have are reflected from the other face.  For a ridge at 90 degrees with 60%
+!! reflection, the west-going bin 13 (10) sends 6 to the east-going bin 1, and the east-going bin 1 (7) sends 4.2 to
+!! the bin 13, which gives 2.8 + 6 = 8.8 in the bin 1 and 4 + 4.2 = 8.2 in the bin 13, while the bins 9 and 5 are as at
+!! a coast.  The ridge branch of reflect flips the wall angle for these waves, but does not recompute their angle to
+!! the wall, so they are never reflected and a ridge acts as a coast, which gives 13 and 4 (issue #257).
+!! This test fails on purpose until that is fixed.
+subroutine test_reflect_ridge(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(it_state) :: st ! The model state and control structures
+  type(loop_bounds_type) :: LB ! The bounds of the region that is updated
+  real, allocatable :: En(:,:,:) ! The energy density [H Z2 T-2 ~> m3 s-2 or J m-2]
+  real :: expected(24) ! The expected energies in the bins [H Z2 T-2 ~> m3 s-2 or J m-2]
+  integer :: c3(2) ! The ridge cell
+
+  call setup_test(fx, st, "it_reflect_ridge")
+  allocate(En(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 24), source=0.0)
+  LB = loop_bounds_type(fx%G%isc, fx%G%iec - 1, fx%G%jsc, fx%G%jec)
+  c3 = [fx%G%isc + 5, fx%G%jsc + 1]
+  st%CS%refl_angle(c3(1),c3(2)) = 0.5*pi ; st%CS%refl_pref(c3(1),c3(2)) = 0.6 ; st%CS%refl_dbl(c3(1),c3(2)) = .true.
+  En(c3(1),c3(2),[13, 9, 1]) = [10.0, 4.0, 7.0]
+  call reflect(En, 24, st%CS, fx%G, LB)
+  expected(:) = 0.0
+  expected([1, 5, 9, 13]) = [8.8, 2.4, 1.6, 8.2]
+  call check_real_array(error, En(c3(1),c3(2),:), expected, thr=1.0e-13, &
+                        more="reflection from both faces of a ridge, issue #257")
+  call end_tides(fx, st)
+end subroutine test_reflect_ridge
 
 !> Waves at a latitude where f is larger than the frequency are turned.  With reflection, bins from 15 to 165 degrees
 !! are mirrored about the east-west axis.  The bins are mirrored about the other direction at negative f.
@@ -1295,21 +1416,24 @@ subroutine test_subcycles(error)
   call end_tides(fx, st)
 end subroutine test_subcycles
 
-!> One step of the default scheme, with PPM and minmod limiting, conserves the energy of an east-going blob, keeps it
-!! positive and moves its center of mass by the CFL number.  The positive limiter and the simple second-order
-!! reconstruction do the same.
+!> One step of the default scheme, with PPM and minmod limiting, conserves the energy of a blob, keeps it positive
+!! and moves its center of mass by the CFL number.  This is done for an east-going blob and for a north-going blob,
+!! which use the zonal and meridional PPM schemes.  The positive limiter and the simple second-order reconstruction
+!! do the same.  The volume-based CFL number of scheme 4 is the same as the default on the uniform grid of the tests,
+!! where dy_Cu / areaT = 1 / dx, so it is not distinguished from scheme 1 here.
 subroutine test_ppm_blob(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(it_state) :: st ! The model state and control structures
-  real :: profile(8) ! The energy of the blob in each of the columns [J m-2]
+  real :: profile(8) ! The energy of the blob in each of the columns or rows [J m-2]
   real :: x0, x1, mass0, mass1, shift ! The centers of mass [nondim] and the masses [J m-2] before and after, and
                           ! the shift of the center of mass [nondim]
   real :: expected_shift ! The shift of the center of mass that is expected [nondim]
-  integer :: n, i, j, ig, a
+  real :: E ! The energy in a cell after the step [J m-2]
+  character(len=10) :: dir ! The direction of travel
+  integer :: n, i, j, ig, jg, a, d, a_dir, ip
 
   profile(:) = [0.0, 0.0, 100.0, 200.0, 300.0, 200.0, 100.0, 0.0]
-  expected_shift = 0.3 * cgx_bin(1, 24)
   do n=1,4
     select case (n)
       case (1) ; call setup_test(fx, st, "it_ppm_blob_1", [character(len=80) :: 'UNIFORM_TEST_CG = 3.0'])
@@ -1320,29 +1444,46 @@ subroutine test_ppm_blob(error)
       case default ; call setup_test(fx, st, "it_ppm_blob_4", [character(len=80) :: 'UNIFORM_TEST_CG = 3.0', &
                                           'INTERNAL_TIDE_VOLUME_BASED_CFL = True', 'USE_PPM_ANGULAR = True'])
     end select
-    st%CS%En_restart_mode1(:,:,:,:) = 0.0
-    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isc,fx%G%iec
-      ig = i + fx%G%idg_offset
-      call set_restart_En(fx, st, i, j, 1, 1, 1, profile(ig))
-    enddo ; enddo
-    call do_step(fx, st, dt_prop_s)
-    mass0 = 0.0 ; mass1 = 0.0 ; x0 = 0.0 ; x1 = 0.0
-    j = fx%G%jsc + 2
-    do i=fx%G%isc,fx%G%iec
-      ig = i + fx%G%idg_offset
-      mass0 = mass0 + profile(ig) ; x0 = x0 + real(ig)*profile(ig)
-      mass1 = mass1 + st%CS%En_restart_mode1(i,j,1,1) * J_per_int(fx)
-      x1 = x1 + real(ig)*st%CS%En_restart_mode1(i,j,1,1) * J_per_int(fx)
-    enddo
-    shift = x1/mass1 - x0/mass0
-    call check_near(error, mass1, mass0, "the blob conserves energy, scheme "//to_string(n), 1.0e-13)
-    call check(error, minval(st%CS%En_restart_mode1(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,:,1)) >= 0.0, .true., &
-               more="the blob stays positive, scheme "//to_string(n))
-    call check_near(error, shift, expected_shift, "the center of mass moves by the CFL number, scheme "//to_string(n), &
-                    0.0, 0.03)
-    do a=2,24
-      call check_near(error, maxval(abs(st%CS%En_restart_mode1(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,a,1))), 0.0, &
-                      "no energy in other bins, scheme "//to_string(n), 0.0, 1.0e-6)
+    do d=1,2
+      ! The east-going blob is in the bin 1 and varies in x, and the north-going blob is in the bin 7 and varies in y.
+      if (d == 1) then
+        a_dir = 1 ; expected_shift = 0.3 * cgx_bin(1, 24) ; dir = "east"
+      else
+        a_dir = 7 ; expected_shift = 0.3 * cgy_bin(7, 24) ; dir = "north"
+      endif
+      st%CS%En_restart_mode1(:,:,:,:) = 0.0
+      if (d == 1) then
+        do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isc,fx%G%iec
+          call set_restart_En(fx, st, i, j, a_dir, 1, 1, profile(i + fx%G%idg_offset))
+        enddo ; enddo
+      else
+        do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isd,fx%G%ied
+          call set_restart_En(fx, st, i, j, a_dir, 1, 1, profile(j + fx%G%jdg_offset))
+        enddo ; enddo
+      endif
+      call do_step(fx, st, dt_prop_s)
+      mass0 = 0.0 ; mass1 = 0.0 ; x0 = 0.0 ; x1 = 0.0
+      do ip=1,8
+        if (d == 1) then
+          i = ip - fx%G%idg_offset ; j = fx%G%jsc + 2 ; ig = ip
+        else
+          i = fx%G%isc + 2 ; j = ip - fx%G%jdg_offset ; ig = ip
+        endif
+        E = st%CS%En_restart_mode1(i,j,a_dir,1) * J_per_int(fx)
+        mass0 = mass0 + profile(ig) ; x0 = x0 + real(ig)*profile(ig)
+        mass1 = mass1 + E ; x1 = x1 + real(ig)*E
+      enddo
+      shift = x1/mass1 - x0/mass0
+      call check_near(error, mass1, mass0, "the "//trim(dir)//"-going blob conserves energy, scheme "//to_string(n), &
+                      1.0e-13)
+      call check(error, minval(st%CS%En_restart_mode1(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,:,1)) >= 0.0, .true., &
+                 more="the "//trim(dir)//"-going blob stays positive, scheme "//to_string(n))
+      call check_near(error, shift, expected_shift, "the center of mass of the "//trim(dir)//"-going blob moves by "// &
+                      "the CFL number, scheme "//to_string(n), 0.0, 0.03)
+      do a=1,24 ; if (a /= a_dir) then
+        call check_near(error, maxval(abs(st%CS%En_restart_mode1(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,a,1))), 0.0, &
+                        "no energy in other bins, "//trim(dir)//", scheme "//to_string(n), 0.0, 1.0e-6)
+      endif ; enddo
     enddo
     call end_tides(fx, st)
   enddo
@@ -1397,8 +1538,8 @@ subroutine test_force_positive(error)
   integer :: k, ic, jc
 
   do k=1,2
-    call setup_test(fx, st, "it_forcepos"//to_string(k), [ character(len=80) :: 'INTERNAL_TIDES_PROPAGATION = False', &
-        'INTERNAL_TIDES_REFRACTION = False', 'INTERNAL_TIDES_FORCE_POS_EN = '//merge('True ', 'False', k == 1) ])
+    call setup_test(fx, st, "it_forcepos"//to_string(k), ([ character(len=80) :: 'INTERNAL_TIDES_PROPAGATION = False', &
+        'INTERNAL_TIDES_REFRACTION = False', 'INTERNAL_TIDES_FORCE_POS_EN = '//merge('True ', 'False', k == 1) ]))
     ic = lidx(fx, 4) ; jc = ljdx(fx, 4)
     call set_uniform_En(fx, st, 10.0)
     call set_restart_En(fx, st, ic, jc, 3, 1, 1, -1.0e-3)
@@ -1428,8 +1569,8 @@ subroutine test_debug_sums(error)
   integer :: k, n
 
   do k=1,2
-    call setup_test(fx, st, "it_debug"//to_string(k), [ character(len=80) :: 'UNIFORM_TEST_CG = 3.0', &
-        'DEBUG = '//merge('True ', 'False', k == 2) ])
+    call setup_test(fx, st, "it_debug"//to_string(k), ([ character(len=80) :: 'UNIFORM_TEST_CG = 3.0', &
+        'DEBUG = '//merge('True ', 'False', k == 2) ]))
     st%CS%En_restart_mode1(:,:,:,:) = 0.0
     st%CS%En_restart_mode1(lidx(fx, 4),ljdx(fx, 4),7,1) = 100.0 / J_per_int(fx)
     st%CS%En_restart_mode1(lidx(fx, 4),ljdx(fx, 4),1,1) = 50.0 / J_per_int(fx)
@@ -1536,26 +1677,116 @@ subroutine test_forcing(error)
 end subroutine test_forcing
 
 !> The restart fields hold the energy multiplied by 2**EN_RESTART_POWER, which is divided out of the energy that
-!! the step starts with and put back at the end, so with no sources or sinks the restart is unchanged.
+!! the step starts with and put back at the end, so with no sources or sinks the restart is unchanged.  This is
+!! done for the restart field of each mode, here the first two.
 subroutine test_restart_power(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(it_state) :: st ! The model state and control structures
+  integer :: m
 
-  call setup_test(fx, st, "it_restart_power", [ prop_lines, [ character(len=80) :: 'EN_RESTART_POWER = 2' ] ])
-  call set_restart_En(fx, st, fx%G%isc + 1, fx%G%jsc + 1, 3, 1, 1, 80.0)
-  call set_restart_En(fx, st, fx%G%isc + 2, fx%G%jsc + 2, 7, 1, 1, 8.0)
+  call setup_test(fx, st, "it_restart_power", [ prop_lines, [ character(len=80) :: 'EN_RESTART_POWER = 2' ] ], &
+                  nmode=2)
+  do m=1,2
+    call set_restart_En(fx, st, fx%G%isc + 1, fx%G%jsc + 1, 3, 1, m, 80.0*m)
+    call set_restart_En(fx, st, fx%G%isc + 2, fx%G%jsc + 2, 7, 1, m, 8.0*m)
+  enddo
   call do_step(fx, st, 1000.0)
-  call check_near(error, st%CS%En_restart_mode1(fx%G%isc+1,fx%G%jsc+1,3,1) * J_per_int(fx), 80.0, &
-                  "the restart field is unchanged", 1.0e-14)
-  call check_near(error, st%CS%En(fx%G%isc+2,fx%G%jsc+2,7,1,1) * J_per_int(fx), 2.0, &
-                  "the energy is a quarter of the restart field", 1.0e-14)
+  do m=1,2
+    call check_near(error, restart_En(st, fx%G%isc+1, fx%G%jsc+1, 3, 1, m) * J_per_int(fx), 80.0*m, &
+                    "the restart field is unchanged, mode "//to_string(m), 1.0e-14)
+    call check_near(error, st%CS%En(fx%G%isc+2,fx%G%jsc+2,7,1,m) * J_per_int(fx), 2.0*m, &
+                    "the energy is a quarter of the restart field, mode "//to_string(m), 1.0e-14)
+  enddo
   call end_tides(fx, st)
 end subroutine test_restart_power
 
+!> The background drag of each frequency band and mode uses the decay rate of that band and mode, which the test
+!! sets directly in the control structure, with a different rate for each band and mode.
+subroutine test_decay_per_band(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(it_state) :: st ! The model state and control structures
+  real :: E0, dt_s, lambda ! The initial energy [J m-2], the time step [s] and a decay rate [s-1]
+  integer :: fr, m, i, j
+
+  call setup_test(fx, st, "it_decay_band", [ prop_lines, [ character(len=80) :: &
+      'INTERNAL_TIDE_BACKGROUND_DRAG = True', 'INTERNAL_TIDE_DECAY_RATE = 1.0e-6' ] ], nfreq=2, nmode=2, &
+      periods="44712., 43200.")
+  E0 = 30.0 ; dt_s = 1.0e4
+  do m=1,2 ; do fr=1,2
+    st%CS%decay_rate_2d(:,:,fr,m) = (1.0e-6 * real(fr + 2*m)) * fx%US%T_to_s
+    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+      call set_restart_En(fx, st, i, j, 5, fr, m, E0)
+    enddo ; enddo
+  enddo ; enddo
+  call do_step(fx, st, dt_s)
+  i = fx%G%isc + 1 ; j = fx%G%jsc + 2
+  do m=1,2 ; do fr=1,2
+    lambda = 1.0e-6 * real(fr + 2*m)
+    call check_near(error, restart_En(st, i, j, 5, fr, m) * J_per_int(fx), E0 / (1.0 + dt_s*lambda), &
+                    "the energy after the background drag, band "//to_string(fr)//", mode "//to_string(m), 1.0e-13)
+  enddo ; enddo
+  call end_tides(fx, st)
+end subroutine test_decay_per_band
+
+!> Each frequency band and mode propagates with its own group speed, cn(m) sqrt(1 - f^2 / w(fr)^2), with the wave
+!! speed of the mode from the stratification and a uniform Coriolis parameter of half of the first frequency.  The
+!! wave speeds are found here with wave_speeds, for the same state and wave speed control structure as the module
+!! uses, and the fraction of an east-going spike that crosses the east face in one upwind step is its CFL number.
+subroutine test_band_mode_speeds(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(it_state) :: st ! The model state and control structures
+  real, allocatable :: fB(:,:), f2B(:,:) ! The saved Coriolis parameter [T-1 ~> s-1] and its square [T-2 ~> s-2]
+  real, allocatable :: cn_ws(:,:,:) ! The wave speeds from wave_speeds [L T-1 ~> m s-1]
+  real, allocatable :: w_s(:,:,:,:), u_s(:,:,:,:) ! The structures of the vertical [nondim] and horizontal
+                          ! [Z-1 ~> m-1] velocities of the modes, from wave_speeds
+  real, allocatable :: u_mx(:,:,:), u_bt(:,:,:) ! The maximum and bottom values of u_s [Z-1 ~> m-1]
+  real, allocatable :: Nb_ws(:,:) ! The bottom buoyancy frequency from wave_speeds [T-1 ~> s-1]
+  real, allocatable :: iw2(:,:,:), iU2(:,:,:), iN2w2(:,:,:) ! The integrals of the mode structure, from wave_speeds
+                          ! [H ~> m or kg m-2], [H Z-2 ~> m-1 or kg m-4] and [H T-2 ~> m s-2 or kg m-2 s-2]
+  real :: omega(2), f0, E0, dt_s, px(2,2) ! The frequencies [s-1], the Coriolis parameter [s-1], the energy of the
+                          ! spikes [J m-2], the time step [s] and the CFL numbers of each band and mode [nondim]
+  integer :: ic, jc, fr, m, nz
+
+  call setup_test(fx, st, "it_band_speeds", [ character(len=80) :: 'INTERNAL_TIDE_UPWIND_1ST = True', &
+      'INTERNAL_TIDES_REFRACTION = False' ], use_EOS=.true., nfreq=2, nmode=2, periods="44712., 43200.")
+  omega(:) = 2.0*pi / [44712.0, 43200.0] ; f0 = 0.5*omega(1) ; E0 = 100.0 ; dt_s = 1.0e4
+  call save_coriolis(fx, fB, f2B)
+  call set_coriolis(fx, f0, 0.0, 0.0)
+  nz = fx%GV%ke
+  allocate(cn_ws(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,2), w_s(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz+1,2))
+  allocate(u_s(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz,2), u_mx(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,2))
+  allocate(u_bt(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,2), Nb_ws(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed))
+  allocate(iw2(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,2), iU2(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,2))
+  allocate(iN2w2(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,2))
+  call wave_speeds(st%h, st%tv, fx%G, fx%GV, fx%US, 2, cn_ws, st%CS%wave_speed, w_s, u_s, u_mx, u_bt, Nb_ws, &
+                   iw2, iU2, iN2w2)
+  ic = fx%G%isc + 3 ; jc = fx%G%jsc + 3
+  call check(error, cn_ws(ic,jc,2) < 0.75*cn_ws(ic,jc,1), .true., more="the second mode is slower than the first")
+  do m=1,2 ; do fr=1,2
+    px(fr,m) = (cn_ws(ic,jc,m) * fx%US%L_T_to_m_s) * sqrt(1.0 - (f0/omega(fr))**2) * dt_s * cgx_bin(1, 24) / dx_m
+    call set_restart_En(fx, st, ic, jc, 1, fr, m, E0)
+  enddo ; enddo
+  call do_step(fx, st, dt_s)
+  do m=1,2 ; do fr=1,2
+    call check_near(error, restart_En(st, ic+1, jc, 1, fr, m) * J_per_int(fx), px(fr,m) * E0, &
+                    "the energy that crosses the east face, band "//to_string(fr)//", mode "//to_string(m), 1.0e-10)
+    call check_near(error, restart_En(st, ic, jc, 1, fr, m) * J_per_int(fx), (1.0 - px(fr,m)) * E0, &
+                    "the energy that stays, band "//to_string(fr)//", mode "//to_string(m), 1.0e-10)
+  enddo ; enddo
+  call restore_coriolis(fx, fB, f2B)
+  deallocate(fB, f2B, cn_ws, w_s, u_s, u_mx, u_bt, Nb_ws, iw2, iU2, iN2w2)
+  call end_tides(fx, st)
+end subroutine test_band_mode_speeds
+
 !> Background drag, which gives the implicit loss En / (1 + dt lambda), and quadratic drag, whose rate is
 !! cd sqrt(u_tide^2 + E / D) / D from the tidal velocity and the energy of the mode, are applied to every bin the
-!! same way and sum to the losses that are reported.  The quadratic drag is the same with the non-Boussinesq form.
+!! same way and sum to the losses that are reported.  The quadratic drag is the same with the non-Boussinesq form
+!! when the bottom density is the reference density, and in the non-Boussinesq form it is proportional to the bottom
+!! density, which the third case doubles.  The semi-Boussinesq form is not tested here: it uses the bottom density,
+!! which the internal tide input leaves at zero in semi-Boussinesq mode (issue #256).
 subroutine test_decay_and_quad_drag(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1563,6 +1794,8 @@ subroutine test_decay_and_quad_drag(error)
   real, allocatable :: first(:,:,:) ! The energy after the step in the Boussinesq form [J m-2]
   real :: E0, lambda, dt_s, rho0, drag, E1, E2, leak, quad ! The initial energy [J m-2], rates [s-1], energies [J m-2]
                                                            ! and loss rates [W m-2]
+  real :: E2_dbl, quad_dbl ! The energy [J m-2] and loss rate [W m-2] with the doubled bottom density
+  real :: rf ! The ratio of the bottom density to the reference density [nondim]
   integer :: i, j, a, n
 
   call setup_test(fx, st, "it_decay_quad", [ prop_lines, [ character(len=80) :: &
@@ -1574,15 +1807,24 @@ subroutine test_decay_and_quad_drag(error)
   drag = 0.3 * sqrt(0.04**2 + (24.0*E0/rho0)/1000.0) / 1000.0
   E1 = E0 / (1.0 + dt_s*lambda) ; E2 = E1 / (1.0 + dt_s*drag)
   leak = 24.0 * (E0 - E1) / dt_s ; quad = 24.0 * (E1 - E2) / dt_s
+  E2_dbl = E1 / (1.0 + dt_s*2.0*drag) ; quad_dbl = 24.0 * (E1 - E2_dbl) / dt_s
 
-  do n=1,2
+  do n=1,3
     call set_uniform_En(fx, st, E0)
-    if (n == 2) then
+    rf = 1.0 ; if (n == 3) rf = 2.0
+    if (n >= 2) then
       fx%GV%Boussinesq = .false. ; fx%GV%semi_Boussinesq = .false.
     endif
-    call do_step(fx, st, dt_s)
-    if (n == 2) then
+    call do_step(fx, st, dt_s, rho_factor=rf)
+    if (n >= 2) then
       fx%GV%Boussinesq = .true. ; fx%GV%semi_Boussinesq = .true.
+    endif
+    if (n == 3) then
+      call check_near(error, st%CS%En_restart_mode1(fx%G%isc+2,fx%G%jsc+3,5,1) * J_per_int(fx), E2_dbl, &
+                      "the energy after the drags with twice the bottom density", 1.0e-11)
+      call check_near(error, st%CS%tot_quad_loss(fx%G%isc+1,fx%G%jsc+1) * W_per_int(fx), quad_dbl, &
+                      "the loss to quadratic drag with twice the bottom density", 1.0e-11)
+      cycle
     endif
     do a=1,24
       call check_near(error, st%CS%En_restart_mode1(fx%G%isc+2,fx%G%jsc+3,a,1) * J_per_int(fx), E2, &
@@ -1606,65 +1848,103 @@ subroutine test_decay_and_quad_drag(error)
 end subroutine test_decay_and_quad_drag
 
 !> The wave drag and wave breaking use the velocities of the mode, whose amplitude is found from the energy.  The
-!! equations, in MKS units, are E = (rho/4) [ (U2/K2 + w2) + N2w2/w^2 ] W0^2 for waves at a frequency w with a
-!! horizontal wavenumber K = w / cn and the integrals U2 of the horizontal and w2 of the vertical velocity structure
-!! and N2w2 of the stratification times it, for a velocity of Ub = |u_bot| W0 / (sqrt(2) K) at the bottom, and a
-!! velocity of Umax at its maximum.  The wave drag is an implicit loss with a rate of q F N Ub^2 / E and the
-!! waves break if Umax / cn > 1, which gives En / Fr^2.
+!! equations, in MKS units, are E = (rho/4) [ ((w^2 + f^2) / (w^2 K^2)) U2 + w2 + N2w2 / w^2 ] W0^2 for waves at a
+!! frequency w with a horizontal wavenumber K^2 = (w^2 - f^2) / cn^2 and the integrals U2 of the horizontal and w2
+!! of the vertical velocity structure and N2w2 of the stratification times it, for a velocity amplitude of
+!! U = W0 sqrt((w^2 + f^2) / (2 w^2 K^2)), which is |u_bot| U at the bottom and |u_max| U at its maximum.  The wave
+!! drag is an implicit loss with a rate of q F N Ub^2 / E and the waves break if Umax / cp > 1, which gives En / Fr^2,
+!! where cp = w / K is the phase speed.  The first case has f = 0, and the second a beta plane, on which the wave drag
+!! uses the square of the mean of f at the four corners of a cell, and the wave breaking the mean of the squares of
+!! f, which differ by a quarter of the square of the change of f across the cell.  The wave speed cn is found here
+!! with wave_speeds, for the same state and wave speed control structure as the module uses.
 subroutine test_wave_drag_froude(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(it_state) :: st ! The model state and control structures
-  real :: E0, dt_s, rho0, omega, cn, K, KE, PE, W0, Ub, Umax, Ltot, Fr2, expect, Nb_s ! The energy, time step, density,
-                          ! frequency, wave speed, wavenumber, energies of the mode, velocity scales and the
-                          ! loss rate in MKS units
+  real :: E0, dt_s, rho0, omega, cn, K2, KE, PE, W0, U_amp, Ub, Umax, Ltot, Fr2, expect, Nb_s ! The energy, time step,
+                          ! density, frequency, wave speed, squared wavenumber, energies of the mode, velocity scales
+                          ! and the loss rate in MKS units
+  real :: cp ! The expected phase speed used for the wave breaking [m s-1]
   real :: U2, w2, N2w2, u_bot, u_max, fixed ! The integrals of the mode structure, and the roughness term in MKS units
+  real :: f_mean2, f2_mean ! The square of the mean and the mean of the squares of f at the corners of a cell [s-2]
   real :: conv ! The conversion of the roughness term to MKS units [kg m-2 R-1 Z-4 H L2 ~> 1]
-  integer :: i, j, a, ig, n_break
+  real, allocatable :: fB(:,:), f2B(:,:) ! The saved Coriolis parameter [T-1 ~> s-1] and its square [T-2 ~> s-2]
+  real, allocatable :: cn_ws(:,:,:) ! The wave speed from wave_speeds [L T-1 ~> m s-1]
+  real, allocatable :: w_s(:,:,:,:), u_s(:,:,:,:) ! The structures of the vertical [nondim] and horizontal
+                          ! [Z-1 ~> m-1] velocities of the mode, from wave_speeds
+  real, allocatable :: u_mx(:,:,:), u_bt(:,:,:) ! The maximum and bottom values of u_s [Z-1 ~> m-1]
+  real, allocatable :: Nb_ws(:,:) ! The bottom buoyancy frequency from wave_speeds [T-1 ~> s-1]
+  real, allocatable :: iw2(:,:,:), iU2(:,:,:), iN2w2(:,:,:) ! The integrals of the mode structure, from wave_speeds
+                          ! [H ~> m or kg m-2], [H Z-2 ~> m-1 or kg m-4] and [H T-2 ~> m s-2 or kg m-2 s-2]
+  integer :: i, j, a, ig, n_break, n, nz
 
-  call setup_test(fx, st, "it_wave_froude", [ prop_lines(2:3), [ character(len=80) :: &
-      'INTERNAL_TIDE_WAVE_DRAG = True', 'INTERNAL_TIDE_FROUDE_DRAG = True', 'GAMMA_ITIDES = 0.4' ] ], use_EOS=.true.)
-  dt_s = 1.0e4 ; rho0 = fx%GV%Rho0 * fx%US%R_to_kg_m3 ; omega = 2.0*pi/period_s
-  conv = fx%US%R_to_kg_m3 * fx%US%Z_to_m**4 / (fx%GV%H_to_m * fx%US%L_to_m**2)
-  ! The energy is low in the west half of the domain and high in the east half
-  do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
-    ig = i + fx%G%idg_offset
-    do a=1,24 ; call set_restart_En(fx, st, i, j, a, 1, 1, merge(1.0, 2.0e5, ig <= 4)) ; enddo
-  enddo ; enddo
-  call do_step(fx, st, dt_s)
+  do n=1,2
+    call setup_test(fx, st, "it_wave_froude_"//to_string(n), [ prop_lines(2:3), [ character(len=80) :: &
+        'INTERNAL_TIDE_WAVE_DRAG = True', 'INTERNAL_TIDE_FROUDE_DRAG = True', 'GAMMA_ITIDES = 0.4' ] ], use_EOS=.true.)
+    dt_s = 1.0e4 ; rho0 = fx%GV%Rho0 * fx%US%R_to_kg_m3 ; omega = 2.0*pi/period_s
+    conv = fx%US%R_to_kg_m3 * fx%US%Z_to_m**4 / (fx%GV%H_to_m * fx%US%L_to_m**2)
+    call save_coriolis(fx, fB, f2B)
+    if (n == 2) call set_coriolis(fx, 0.1*omega, 0.04*omega/dx_m, 0.0)
+    nz = fx%GV%ke
+    allocate(cn_ws(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,1), w_s(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz+1,1))
+    allocate(u_s(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz,1), u_mx(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,1))
+    allocate(u_bt(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,1), Nb_ws(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed))
+    allocate(iw2(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,1), iU2(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,1))
+    allocate(iN2w2(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,1))
+    call wave_speeds(st%h, st%tv, fx%G, fx%GV, fx%US, 1, cn_ws, st%CS%wave_speed, w_s, u_s, u_mx, u_bt, Nb_ws, &
+                     iw2, iU2, iN2w2)
+    ! The energy is low in the west half of the domain and high in the east half
+    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+      ig = i + fx%G%idg_offset
+      do a=1,24 ; call set_restart_En(fx, st, i, j, a, 1, 1, merge(1.0, 2.0e5, ig <= 4)) ; enddo
+    enddo ; enddo
+    call do_step(fx, st, dt_s)
 
-  n_break = 0
-  do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
-    ig = i + fx%G%idg_offset
-    E0 = merge(24.0, 24.0*2.0e5, ig <= 4)
-    cn = st%CS%cp(i,j,1,1) * fx%US%L_T_to_m_s
-    U2 = st%CS%int_U2(i,j,1) * fx%GV%H_to_m / fx%US%Z_to_m**2 ; w2 = st%CS%int_w2(i,j,1) * fx%GV%H_to_m
-    N2w2 = st%CS%int_N2w2(i,j,1) * fx%GV%H_to_m * fx%US%s_to_T**2
-    u_bot = st%CS%u_struct_bot(i,j,1) / fx%US%Z_to_m ; u_max = st%CS%u_struct_max(i,j,1) / fx%US%Z_to_m
-    K = omega / cn
-    KE = 0.25*rho0*(U2/K**2 + w2) ; PE = 0.25*rho0*N2w2/omega**2
-    W0 = sqrt(E0 / (KE + PE))
-    Ub = abs(W0 * u_bot / (sqrt(2.0)*K)) ; Umax = abs(W0 * u_max / (sqrt(2.0)*K))
-    fixed = st%CS%TKE_itidal_loss_fixed(i,j) * conv
-    Nb_s = st%Nb(i,j) * fx%US%s_to_T
-    Ltot = st%CS%q_itides * fixed * Nb_s * Ub**2
-    Fr2 = (Umax/cn)**2
-    expect = (E0/24.0) / (1.0 + dt_s*Ltot/E0)
-    if (Fr2 > 1.0) then ; expect = expect / Fr2 ; n_break = n_break + 1 ; endif
-    do a=1,24,7
-      call check_near(error, st%CS%En_restart_mode1(i,j,a,1) * J_per_int(fx), expect, "the energy at ig="// &
-                      to_string(ig)//" j="//to_string(j)//", bin "//to_string(a), 1.0e-7)
-    enddo
-    call check_near(error, st%CS%tot_itidal_loss(i,j) * W_per_int(fx), &
-                    24.0*(E0/24.0) / (1.0) * (1.0 - 1.0/(1.0 + dt_s*Ltot/E0)) / dt_s, &
-                    "the loss to wave drag at ig="//to_string(ig)//" j="//to_string(j), 1.0e-7)
-    call check_near(error, st%CS%cp(i,j,1,1) * fx%US%L_T_to_m_s, cn, "the phase speed is the wave speed at f = 0", &
-                    1.0e-14)
-  enddo ; enddo
-  ! The wave breaking does not happen in the low energy half of the domain, and happens in the high energy half
-  call check(error, n_break > 0, .true., more="some of the waves break")
-  call check(error, n_break < 8*8, .true., more="some of the waves do not break")
-  call end_tides(fx, st)
+    n_break = 0
+    do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+      ig = i + fx%G%idg_offset
+      E0 = merge(24.0, 24.0*2.0e5, ig <= 4)
+      cn = cn_ws(i,j,1) * fx%US%L_T_to_m_s
+      f_mean2 = 0.0 ; f2_mean = 0.0
+      if (n == 2) f_mean2 = (0.5*(f_plane(0.1*omega, 0.04*omega/dx_m, 0.0, I, J-1) + &
+                                  f_plane(0.1*omega, 0.04*omega/dx_m, 0.0, I, J)))**2
+      if (n == 2) f2_mean = 0.5*(f_plane(0.1*omega, 0.04*omega/dx_m, 0.0, I, J-1)**2 + &
+                                 f_plane(0.1*omega, 0.04*omega/dx_m, 0.0, I, J)**2)
+      U2 = st%CS%int_U2(i,j,1) * fx%GV%H_to_m / fx%US%Z_to_m**2 ; w2 = st%CS%int_w2(i,j,1) * fx%GV%H_to_m
+      N2w2 = st%CS%int_N2w2(i,j,1) * fx%GV%H_to_m * fx%US%s_to_T**2
+      u_bot = st%CS%u_struct_bot(i,j,1) / fx%US%Z_to_m ; u_max = st%CS%u_struct_max(i,j,1) / fx%US%Z_to_m
+      K2 = (omega**2 - f_mean2) / cn**2
+      KE = 0.25*rho0*(((omega**2 + f_mean2) / (omega**2 * K2))*U2 + w2) ; PE = 0.25*rho0*N2w2/omega**2
+      W0 = sqrt(E0 / (KE + PE))
+      U_amp = W0 * sqrt((omega**2 + f_mean2) / (2.0 * omega**2 * K2))
+      Ub = abs(U_amp * u_bot) ; Umax = abs(U_amp * u_max)
+      fixed = st%CS%TKE_itidal_loss_fixed(i,j) * conv
+      Nb_s = st%Nb(i,j) * fx%US%s_to_T
+      Ltot = st%CS%q_itides * fixed * Nb_s * Ub**2
+      cp = omega * cn / sqrt(omega**2 - f2_mean)
+      Fr2 = (Umax/cp)**2
+      expect = (E0/24.0) / (1.0 + dt_s*Ltot/E0)
+      if (Fr2 > 1.0) then ; expect = expect / Fr2 ; n_break = n_break + 1 ; endif
+      do a=1,24,7
+        call check_near(error, st%CS%En_restart_mode1(i,j,a,1) * J_per_int(fx), expect, "the energy at ig="// &
+                        to_string(ig)//" j="//to_string(j)//", bin "//to_string(a)//", case "//to_string(n), 1.0e-7)
+      enddo
+      call check_near(error, st%CS%tot_itidal_loss(i,j) * W_per_int(fx), &
+                      E0 * (1.0 - 1.0/(1.0 + dt_s*Ltot/E0)) / dt_s, "the loss to wave drag at ig="// &
+                      to_string(ig)//" j="//to_string(j)//", case "//to_string(n), 1.0e-7)
+      call check_near(error, st%CS%cp(i,j,1,1) * fx%US%L_T_to_m_s, cp, &
+                      "the phase speed w cn / sqrt(w^2 - f^2), case "//to_string(n), 1.0e-12)
+    enddo ; enddo
+    ! On the beta plane the two forms of f^2 differ by much more than the tolerances, at the last point.
+    if (n == 2) call check(error, abs(f2_mean - f_mean2) > 1.0e-4*f2_mean, .true., &
+                           more="the two forms of f^2 differ on the beta plane")
+    ! The wave breaking does not happen in the low energy half of the domain, and happens in the high energy half
+    call check(error, n_break > 0, .true., more="some of the waves break, case "//to_string(n))
+    call check(error, n_break < 8*8, .true., more="some of the waves do not break, case "//to_string(n))
+    call restore_coriolis(fx, fB, f2B)
+    deallocate(fB, f2B, cn_ws, w_s, u_s, u_mx, u_bt, Nb_ws, iw2, iU2, iN2w2)
+    call end_tides(fx, st)
+  enddo
 end subroutine test_wave_drag_froude
 
 !> With all of the losses, a source and the debugging option, the energy that is put in minus the losses is the
@@ -1696,50 +1976,68 @@ end subroutine test_budget
 
 !> At cells with partial reflection the energy that is lost on the slopes is the flux that crosses their faces times
 !! the residual of the reflection and the transmission, so that for a uniform field of east-going waves of speed
-!! cg cx the rate is 2 cg cx res / dx, and the energy is divided by 1 plus the rate times the time step.
+!! cg cx the rate is 2 cg cx res / dx, and the energy is divided by 1 plus the rate times the time step.  The same is
+!! done for north-going waves, with the rate 2 cg cy res / dy, which come from the meridional propagation.  The walls
+!! of the slopes are oriented so that these waves are not reflected.
 subroutine test_slope_loss(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(it_state) :: st ! The model state and control structures
   real, allocatable :: a(:,:) ! A field on the global grid [various]
   real :: E0, rate ! The energy of the uniform field [J m-2] and the rate of the loss [s-1]
+  character(len=10) :: dir ! The direction of travel
   integer :: c1(2), c2(2), c3(2) ! The cells with partial reflection and a cell without
-  integer :: ni, nj
+  integer :: ni, nj, d, a_dir
 
   call test_fixture_init(fx, "it_slope_size", it_lines())
   ni = fx%G%ieg - fx%G%isg + 1 ; nj = fx%G%jeg - fx%G%jsg + 1
   call test_fixture_end(fx)
-  allocate(a(ni,nj), source=nullangle)
-  a(4,4) = 0.5*pi ; a(6,6) = 0.5*pi
-  call write_field_file("internal_tides_angle.nc", "refl_angle", a)
-  a(:,:) = 1.0 ; a(4,4) = 0.6 ; a(6,6) = 0.7
-  call write_field_file("internal_tides_pref.nc", "refl_pref", a)
-  a(:,:) = 0.0 ; a(4,4) = 0.1 ; a(6,6) = 0.05
-  call write_field_file("internal_tides_trans.nc", "trans", a)
+  allocate(a(ni,nj))
 
-  call setup_test(fx, st, "it_slope", [ character(len=80) :: 'UNIFORM_TEST_CG = 3.0', &
-      'INTERNAL_TIDE_UPWIND_1ST = True', 'INTERNAL_TIDE_RESIDUAL_DRAG = True', 'INTTIDES_SLOPELOSS_BUG = False', &
-      'REFL_ANGLE_FILE = "internal_tides_angle.nc"', 'REFL_PREF_FILE = "internal_tides_pref.nc"', &
-      'TRANS_FILE = "internal_tides_trans.nc"' ])
-  E0 = 100.0
-  c1 = [lidx(fx, 4), ljdx(fx, 4)] ; c2 = [lidx(fx, 6), ljdx(fx, 6)] ; c3 = [lidx(fx, 2), ljdx(fx, 2)]
-  st%CS%En_restart_mode1(:,:,:,:) = 0.0
-  st%CS%En_restart_mode1(:,:,1,1) = E0 / J_per_int(fx)
-  call do_step(fx, st, dt_prop_s)
+  do d=1,2
+    ! The walls at 90 degrees do not reflect the east-going waves of the bin 1, and the walls at 180 degrees do not
+    ! reflect the north-going waves of the bin 7.
+    a(:,:) = nullangle
+    if (d == 1) then
+      a(4,4) = 0.5*pi ; a(6,6) = 0.5*pi ; a_dir = 1 ; dir = "east"
+    else
+      a(4,4) = pi ; a(6,6) = pi ; a_dir = 7 ; dir = "north"
+    endif
+    call write_field_file("internal_tides_angle.nc", "refl_angle", a)
+    a(:,:) = 1.0 ; a(4,4) = 0.6 ; a(6,6) = 0.7
+    call write_field_file("internal_tides_pref.nc", "refl_pref", a)
+    a(:,:) = 0.0 ; a(4,4) = 0.1 ; a(6,6) = 0.05
+    call write_field_file("internal_tides_trans.nc", "trans", a)
 
-  ! The east-going waves cross the two faces of a cell with the flux cg cx E dy and the area is dx dy, so the loss
-  ! rate is the mass flux, with the residual of the reflection, 0.9 - 0.6 = 0.3 or 0.25 here.
-  rate = 2.0 * cg_m_s * cgx_bin(1, 24) / dx_m
-  call check_near(error, st%CS%En_restart_mode1(c1(1),c1(2),1,1) * J_per_int(fx), E0 / (1.0 + dt_prop_s*rate*0.3), &
-                  "the energy after the loss at the first slope", 1.0e-6)
-  call check_near(error, st%CS%En_restart_mode1(c2(1),c2(2),1,1) * J_per_int(fx), E0 / (1.0 + dt_prop_s*rate*0.25), &
-                  "the energy after the loss at the second slope", 1.0e-6)
-  call check_near(error, st%CS%En_restart_mode1(c3(1),c3(2),1,1) * J_per_int(fx), E0, "no loss away from slopes", &
-                  1.0e-12)
-  call check_near(error, st%CS%tot_residual_loss(c1(1),c1(2)) * W_per_int(fx), &
-                  E0 * (1.0 - 1.0/(1.0 + dt_prop_s*rate*0.3)) / dt_prop_s, "the loss that is reported", 1.0e-6)
-  call check_near(error, st%CS%tot_residual_loss(c3(1),c3(2)), 0.0, "no loss reported away from slopes", 0.0)
-  call end_tides(fx, st)
+    call setup_test(fx, st, "it_slope_"//trim(dir), [ character(len=80) :: 'UNIFORM_TEST_CG = 3.0', &
+        'INTERNAL_TIDE_UPWIND_1ST = True', 'INTERNAL_TIDE_RESIDUAL_DRAG = True', 'INTTIDES_SLOPELOSS_BUG = False', &
+        'REFL_ANGLE_FILE = "internal_tides_angle.nc"', 'REFL_PREF_FILE = "internal_tides_pref.nc"', &
+        'TRANS_FILE = "internal_tides_trans.nc"' ])
+    E0 = 100.0
+    c1 = [lidx(fx, 4), ljdx(fx, 4)] ; c2 = [lidx(fx, 6), ljdx(fx, 6)] ; c3 = [lidx(fx, 2), ljdx(fx, 2)]
+    st%CS%En_restart_mode1(:,:,:,:) = 0.0
+    st%CS%En_restart_mode1(:,:,a_dir,1) = E0 / J_per_int(fx)
+    call do_step(fx, st, dt_prop_s)
+
+    ! The waves cross the two faces of a cell with the flux cg cx E dy (or cg cy E dx) and the area is dx dy, so the
+    ! loss rate is the mass flux, with the residual of the reflection, 0.9 - 0.6 = 0.3 or 0.25 here.
+    rate = 2.0 * cg_m_s * cgx_bin(1, 24) / dx_m
+    if (d == 2) rate = 2.0 * cg_m_s * cgy_bin(7, 24) / dx_m
+    call check_near(error, st%CS%En_restart_mode1(c1(1),c1(2),a_dir,1) * J_per_int(fx), &
+                    E0 / (1.0 + dt_prop_s*rate*0.3), "the energy after the loss at the first slope, "//trim(dir), &
+                    1.0e-6)
+    call check_near(error, st%CS%En_restart_mode1(c2(1),c2(2),a_dir,1) * J_per_int(fx), &
+                    E0 / (1.0 + dt_prop_s*rate*0.25), "the energy after the loss at the second slope, "//trim(dir), &
+                    1.0e-6)
+    call check_near(error, st%CS%En_restart_mode1(c3(1),c3(2),a_dir,1) * J_per_int(fx), E0, &
+                    "no loss away from slopes, "//trim(dir), 1.0e-12)
+    call check_near(error, st%CS%tot_residual_loss(c1(1),c1(2)) * W_per_int(fx), &
+                    E0 * (1.0 - 1.0/(1.0 + dt_prop_s*rate*0.3)) / dt_prop_s, "the loss that is reported, "//trim(dir), &
+                    1.0e-6)
+    call check_near(error, st%CS%tot_residual_loss(c3(1),c3(2)), 0.0, &
+                    "no loss reported away from slopes, "//trim(dir), 0.0)
+    call end_tides(fx, st)
+  enddo
   call remove_files(written_files(2:))
 end subroutine test_slope_loss
 
@@ -1752,7 +2050,7 @@ subroutine test_multi_band(error)
   real :: q, dt_s, frac(2,5) ! The local dissipation fraction [nondim], the time step [s] and the fractions [nondim]
   integer :: ic, jc, fr, m
 
-  call test_fixture_init(fx, "it_multi", it_lines([ src_lines, [ character(len=80) :: 'UNIFORM_TEST_CG = 3.0', &
+  call test_fixture_init(fx, "it_multi", itl([ src_lines, [ character(len=80) :: 'UNIFORM_TEST_CG = 3.0', &
       'INTERNAL_TIDE_UPWIND_1ST = True', &
       'ENERGY_FRACTION_PER_MODE = "0.7 0.3 0.2 0.1 0.05", "0.5 0.25 0.15 0.1 0.06"' ] ], nfreq=2, nmode=5, &
       periods="44712., 43200."))
@@ -1780,8 +2078,28 @@ end subroutine test_multi_band
 !! (with different scales) and a bottom layer for quadratic drag.  The diffusivities at interfaces are averages of those
 !! of the layers on either side, and layers that are thinner than the limit have no diffusivity.  All the expected
 !! values are calculated in MKS units.
+!!
+!! Without a limit on the diffusivity, get_lowmode_diffusivity does not add the interface diffusivities of the
+!! mechanisms to the total (issue #76), so the total interface diffusivity is only checked here with a limit, and
+!! test_kdint_no_limit checks it without one, failing on purpose until that is fixed.
 subroutine test_lowmode_diffusivity(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_lowmode_diffusivity(error, .false.)
+end subroutine test_lowmode_diffusivity
+
+!> Run the cases of test_lowmode_diffusivity and check the total interface diffusivity without a limit too, which
+!! fails until issue #76 is fixed.
+subroutine test_kdint_no_limit(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call run_lowmode_diffusivity(error, .true.)
+end subroutine test_kdint_no_limit
+
+!> The body of test_lowmode_diffusivity and test_kdint_no_limit
+subroutine run_lowmode_diffusivity(error, check_76)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  logical, intent(in) :: check_76 !< If true, check the total interface diffusivity without a limit (issue #76)
   type(test_fixture_type), target :: fx ! The model setup
   type(it_state) :: st ! The model state and control structures
   real, allocatable :: h(:,:,:)  ! Layer thicknesses [H ~> m or kg m-2]
@@ -1867,32 +2185,34 @@ subroutine test_lowmode_diffusivity(error)
     enddo
     call check_real_array(error, Kd_lay(i,:) / kd_conv, sum_lay, thr=1.0e-12*maxval(sum_lay), &
                           more="the total layer diffusivity, case "//to_string(n))
-    if (kdmax_mks >= 0.0) then
+    ! Without a limit on the diffusivity, the branches of get_lowmode_diffusivity that should add the interface
+    ! diffusivity of each of the five mechanisms to the total assign Kd_int(i,K) = Kd_int(i,K) instead (issue #76,
+    ! src/parameterizations/lateral/MOM_internal_tides.F90, lines 1891, 1906, 1921, 1936 and 1951), so the total is
+    ! only checked without a limit by test_kdint_no_limit, which fails on purpose.
+    if ((kdmax_mks >= 0.0) .or. check_76) &
       call check_real_array(error, Kd_int(i,:) / kd_conv, sum_int, thr=1.0e-12*maxval(sum_int), &
-                            more="the total interface diffusivity, case "//to_string(n))
-    else
-      ! A production bug in get_lowmode_diffusivity (src/parameterizations/lateral/MOM_internal_tides.F90, lines
-      ! 1891, 1906, 1921 and 1936): when there is no limit on the diffusivity
-      ! the branches that should add the diffusivity of each mechanism to the total at the interfaces assign
-      ! Kd_int(i,K) = Kd_int(i,K) instead, so that the total stays at its input value of 0.  This pins that value.
-      call check_real_array(error, Kd_int(i,:), [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], thr=0.0, &
-                            more="the total interface diffusivity is not accumulated without a limit (bug), case "// &
-                            to_string(n))
-    endif
-    ! The energy that is lost is what mixes the water column: the integral over depth of the layer diffusivity
-    ! over TKE_to_Kd (without a limit) and the efficiency is the lost energy of the mechanisms that are not limited.
-    if (n == 1) call check_near(error, sum(Kd_lay(i,:) / kd_conv), sum(sum_lay), "the sum over the layers", 1.0e-12)
+                            more="the total interface diffusivity, case "//to_string(n)//", issue #76 if no limit")
+    ! The energy that is lost is what mixes the water column: with all of the layers thick enough and no limit, the
+    ! sum over the layers of the diffusivity divided by the efficiency, the limited TKE_to_Kd and 1 / rho0 is the
+    ! sum of the energy that is lost by the mechanisms, as each profile integrates to one.
+    if (n == 1) call check_near(error, sum(Kd_lay(i,:) / kd_conv * rho0 / (eff * min(t2k(:), 10.0))), sum(tkeW), &
+                                "the layer diffusivities account for all of the energy that is lost", 1.0e-12)
   enddo
-  ! Cells that are on land have no profile or diffusivity
+  ! Cells that are on land have no profile or diffusivity, and the diffusivities of the mechanisms are set to zero
+  ! there, whatever their values before the call, while the totals are not changed.
   call save_shared_grid(fx, gcopy)
   fx%G%mask2dT(i,j) = 0.0
+  Kd(:,:,:) = 1.0 ; prof(:,:,:) = 1.0 ; Kd_lay(:,:) = 0.0 ; Kd_int(:,:) = 0.0
   call get_lowmode_diffusivity(fx%G, fx%GV, h, st%tv, fx%US, h_bot, k_bot, j, N2_lay, N2_int, TKE_to_Kd, &
                                -1.0, st%CS, Kd(:,:,1), Kd(:,:,2), Kd(:,:,3), Kd(:,:,4), Kd(:,:,5), &
                                Kd_lay, Kd_int, prof(:,:,1), prof(:,:,2), prof(:,:,3), prof(:,:,4), prof(:,:,5))
-  call check_near(error, maxval(abs(prof(i,:,:))), 0.0, "no profiles on land", 0.0, 1.0e-300)
+  call check_near(error, maxval(abs(prof(i,:,:))), 0.0, "no profiles on land", 0.0)
+  call check_near(error, maxval(abs(Kd(i,:,:))), 0.0, "no diffusivity of any mechanism on land", 0.0)
+  call check_near(error, maxval(abs(Kd_lay(i,:))), 0.0, "no layer diffusivity is added on land", 0.0)
+  call check_near(error, maxval(abs(Kd_int(i,:))), 0.0, "no interface diffusivity is added on land", 0.0)
   call restore_shared_grid(fx, gcopy)
   call end_tides(fx, st)
-end subroutine test_lowmode_diffusivity
+end subroutine run_lowmode_diffusivity
 
 !> The diagnostics that the driver requests are registered, and posting them, together with the use of the
 !! equation of state for the mode structure, does not change the energy that the step ends with, so the energy is

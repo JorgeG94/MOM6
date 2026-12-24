@@ -1,0 +1,21 @@
+! This file is part of MOM6, the Modular Ocean Model version 6.
+! See the LICENSE file for licensing information.
+! SPDX-License-Identifier: Apache-2.0
+
+!> Driver for the unit test of the HARMONIC interface heights of the porous barriers with surface heights of
+!! opposite signs on the two sides of a face.  This test fails until #294 is fixed: the harmonic mean
+!! of heights of opposite signs is not between them, so the top layer can close because of a 1 mm change in the
+!! sea surface height.
+program test_MOM_porous_barriers_harmonic
+
+use MOM_porous_barriers_tests, only : collect_harmonic_tests
+use MOM_test_fixture, only : test_infra_end, test_infra_init
+use MOM_testdrive_utils, only : run_unit_test_driver
+
+implicit none
+
+call test_infra_init()
+call run_unit_test_driver(collect_harmonic_tests, "test_MOM_porous_barriers_harmonic")
+call test_infra_end()
+
+end program test_MOM_porous_barriers_harmonic

@@ -14,7 +14,7 @@ module MOM_debugging_tests
 use MOM_debugging, only : check_redundant, check_redundant_C, check_redundant_B, check_redundant_T
 use MOM_debugging, only : vec_chksum, vec_chksum_C, vec_chksum_B, vec_chksum_A, redundant_prints
 use MOM_debugging, only : MOM_debugging_init, query_debugging_checks, totalStuff, totalTandS
-use MOM_debugging, only : check_column_integral, check_column_integrals, hchksum, uvchksum
+use MOM_debugging, only : check_column_integral, check_column_integrals
 use MOM_domains, only : clone_MOM_domain, deallocate_MOM_domain
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
 use MOM_testdrive_utils, only : check, check_real
@@ -91,7 +91,8 @@ subroutine end_aux(fx)
   nullify(fx%G%Domain_aux)
 end subroutine end_aux
 
-!> Duplicated u-points on the western and eastern edges must be equal, in 2-d and 3-d, for any of the interface names.
+!> Duplicated u-points on the western and eastern edges must be equal, in 2-d and 3-d, for any of the interface names,
+!! as must the v-points in a halo column that is included in the range to check.
 subroutine test_redundant_C(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -137,6 +138,28 @@ subroutine test_redundant_C(error)
   u(isc-1,fx%G%jsc+1) = u(isc-1,fx%G%jsc+1) + 1.0
   call check_redundant_C("C2d range", u, v, fx%G, is=isc, ie=fx%G%iec, js=fx%G%jsc, je=fx%G%jec)
   call check(error, redundant_prints(3) - n0, 0, more="a bad point outside the checked range is not reported")
+  u(isc-1,fx%G%jsc+1) = u(isc-1,fx%G%jsc+1) - 1.0
+
+  ! The loop over the v-components starts at i = is+1, so with the default range the v-points that are compared are
+  ! all in the computational domain, where none of them is duplicated on this grid (which is reentrant in x only),
+  ! and no v-point could ever be reported.  Starting the range at is = isc-2 brings in the halo column at i = isc-1,
+  ! which wraps onto the column at i = iec.
+  v(isc-1,fx%G%jsc) = v(isc-1,fx%G%jsc) + 1.0
+  n0 = redundant_prints(3)
+  call check_redundant_C("C2d bad v", u, v, fx%G, is=isc-2, ie=fx%G%iec, js=fx%G%jsc, je=fx%G%jec)
+  call check(error, redundant_prints(3) - n0, 1, more="one inconsistent v-point in the halo is reported once (2d)")
+  v(isc-1,fx%G%jsc) = v(isc-1,fx%G%jsc) - 1.0
+  v3(isc-1,fx%G%jsc+1,2) = v3(isc-1,fx%G%jsc+1,2) + 1.0
+  n0 = redundant_prints(3)
+  call check_redundant_C("C3d bad v", u3, v3, fx%G, is=isc-2, ie=fx%G%iec, js=fx%G%jsc, je=fx%G%jec)
+  call check(error, redundant_prints(3) - n0, 1, more="one inconsistent v-point in the halo is reported once (3d)")
+
+  ! Giving only the last row to check limits the rows that are checked, so a bad u-point in a later row is not
+  ! reported.  check_redundant_vC2d takes the last row from je only if js is present.
+  u(isc-1,fx%G%jec) = u(isc-1,fx%G%jec) + 1.0
+  n0 = redundant_prints(3)
+  call check_redundant_C("C2d je only", u, v, fx%G, je=fx%G%jsc)
+  call check(error, redundant_prints(3) - n0, 0, more="a bad point beyond the last row given by je (bug #72)")
   call end_aux(fx)
   call test_fixture_end(fx)
 end subroutine test_redundant_C
@@ -180,6 +203,13 @@ subroutine test_redundant_B(error)
   a3(isc-1,fx%G%jsc,2) = a3(isc-1,fx%G%jsc,2) + 1.0
   call check_redundant_B("B vector 3d two bad", a3, b3, fx%G)
   call check(error, redundant_prints(2) - n0, 2, more="an inconsistent u-point and v-point are both reported")
+
+  ! Giving only the last row to check limits the rows that are checked, but check_redundant_sB2d takes the last row
+  ! from je only if js is present.
+  a(isc-1,fx%G%JecB) = a(isc-1,fx%G%JecB) + 1.0
+  n0 = redundant_prints(2)
+  call check_redundant_B("B scalar 2d je only", a, fx%G, je=fx%G%jsc)
+  call check(error, redundant_prints(2) - n0, 0, more="a bad point beyond the last row given by je (bug #72)")
   call end_aux(fx)
   call test_fixture_end(fx)
 end subroutine test_redundant_B
@@ -224,15 +254,34 @@ subroutine test_redundant_T(error)
   n0 = redundant_prints(1)
   call check_redundant_T("T scalar 3d bad", a3, fx%G, is=isc-1, ie=iec+1, js=jsc, je=jec)
   call check(error, redundant_prints(1) - n0, 1, more="one inconsistent halo point in layer 2 is reported once")
-  ! check_redundant_vT2d in src/diagnostics/MOM_debugging.F90 (lines 585-608) has three flaws that are avoided here:
-  ! the last row to check is read from je only if js is present (line 585, a typo for present(je)), the loop over the
-  ! u-components starts one row in (j=js_ch+1), and the loop over the v-components starts one column in (i=is_ch+1),
-  ! so that points of the first row or column that is checked are never compared.  The bad v-point is therefore on the
-  ! east side, away from the skipped column, and the bad u-point above is away from the skipped row.
+  ! These bad points are away from the first row and column of the range, which check_redundant_vT2d skips (bug #73,
+  ! checked below), and all four bounds of the range are given, as the last row is taken from je only if js is
+  ! present (bug #72, checked below).
   b(iec+1,jsc+1) = b(iec+1,jsc+1) + 1.0
   n0 = redundant_prints(1)
   call check_redundant_T("T vector 2d bad", a, b, fx%G, is=isc-1, ie=iec+1, js=jsc, je=jec)
   call check(error, redundant_prints(1) - n0, 2, more="halo points of the two components are reported")
+  a(isc-1,jsc+1) = a(isc-1,jsc+1) - 1.0 ; b(iec+1,jsc+1) = b(iec+1,jsc+1) - 1.0
+
+  ! The first row of the u-components and the first column of the v-components in the range are checked like
+  ! any other points.
+  a(isc-1,jsc) = a(isc-1,jsc) + 1.0
+  n0 = redundant_prints(1)
+  call check_redundant_T("T vector 2d bad first row", a, b, fx%G, is=isc-1, ie=iec+1, js=jsc, je=jec)
+  call check(error, redundant_prints(1) - n0, 1, more="a bad u-point in the first row is reported (bug #73)")
+  a(isc-1,jsc) = a(isc-1,jsc) - 1.0
+  b(isc-1,jsc+1) = b(isc-1,jsc+1) + 1.0
+  n0 = redundant_prints(1)
+  call check_redundant_T("T vector 2d bad first column", a, b, fx%G, is=isc-1, ie=iec+1, js=jsc, je=jec)
+  call check(error, redundant_prints(1) - n0, 1, more="a bad v-point in the first column is reported (bug #73)")
+  b(isc-1,jsc+1) = b(isc-1,jsc+1) - 1.0
+
+  ! Giving only the last row to check limits the rows that are checked, but check_redundant_sT2d takes the last row
+  ! from je only if js is present.
+  a(iec+1,jec) = a(iec+1,jec) + 1.0
+  n0 = redundant_prints(1)
+  call check_redundant_T("T scalar 2d je only", a, fx%G, is=isc-1, ie=iec+1, je=jsc)
+  call check(error, redundant_prints(1) - n0, 0, more="a bad point beyond the last row given by je (bug #72)")
   call test_fixture_end(fx)
 end subroutine test_redundant_T
 
@@ -243,7 +292,7 @@ subroutine test_vec_chksum(error)
   real, allocatable :: u(:,:), v(:,:), u3(:,:,:), v3(:,:,:) ! C-grid vector components [A ~> a]
   real, allocatable :: bu(:,:), bv(:,:), bu3(:,:,:), bv3(:,:,:) ! B-grid vector components [A ~> a]
   real, allocatable :: ta(:,:), tb(:,:), ta3(:,:,:), tb3(:,:,:) ! A-grid vector components [A ~> a]
-  integer :: n0, n1, n2, n3, i, j, k, isc, nx
+  integer :: n1, n2, n3, i, j, k, isc, nx
 
   call test_fixture_init(fx, "debug_vec_chksum", [character(len=60) :: 'DEBUG = True'])
   call MOM_debugging_init(fx%PF)
@@ -288,7 +337,11 @@ subroutine test_vec_chksum(error)
   call check(error, abs(redundant_prints(1) - n1) + abs(redundant_prints(2) - n2) + abs(redundant_prints(3) - n3), &
              0, more="consistent arrays give no reports from the vector checksums")
 
-  ! A bad duplicated point is found by the redundancy check of each routine when it is on
+  ! A bad duplicated point is found by the redundancy check of each routine when it is on.  Each routine checks its
+  ! default range, the computational domain, in which the faces and corners on the edges of a symmetric C- or B-grid
+  ! array are shared with the neighboring cells, but no tracer point is, so check_redundant_vT2d returns at once and
+  ! vec_chksum_A never reports anything.  Whether vec_chksum_A should instead check its halo points is not settled
+  ! by the documentation, so nothing is asserted about a bad A-grid point.
   u(isc-1,fx%G%jsc) = u(isc-1,fx%G%jsc) + 1.0 ; u3(isc-1,fx%G%jsc,1) = u3(isc-1,fx%G%jsc,1) + 1.0
   bu(isc-1,fx%G%jsc) = bu(isc-1,fx%G%jsc) + 1.0 ; bu3(isc-1,fx%G%jsc,1) = bu3(isc-1,fx%G%jsc,1) + 1.0
   n3 = redundant_prints(3)
@@ -336,15 +389,18 @@ subroutine test_column_integrals(error)
   real :: f(4), g(3) ! Column fields [A]
   real :: tiny_err ! An error of a few roundoff units in a sum of order 1 [A]
 
-  ! f sums to exactly 1 and 0.1 + 0.2 + 0.7 sums to exactly 1 in floating point to within a few ulp.
+  ! f sums to exactly 1, as does g = [0.1, 0.2, 0.7] in double precision, but in double precision 0.1 + 0.2 is
+  ! 0.30000000000000004, which differs from 0.3 by 5.6e-17, less than the roundoff estimate of
+  ! epsilon * max(0.3, 0.2) = 6.7e-17.
   f = [ 0.25, 0.25, 0.25, 0.25 ] ; g = [ 0.1, 0.2, 0.7 ]
   tiny_err = 4.0 * epsilon(1.0)
   call check(error, check_column_integral(4, f, 1.0), .false., more="a column that sums to the known answer")
   call check(error, check_column_integral(4, f), .true., more="the expected sum defaults to zero")
   call check(error, check_column_integral(4, f - f), .false., more="a zero column sums to zero")
-  call check(error, check_column_integral(3, g, 1.0), .false., more="roundoff differences are tolerated")
+  call check(error, check_column_integral(3, g, 1.0), .false., more="a column of tenths that sums to 1")
+  call check(error, check_column_integral(2, [0.1, 0.2], 0.3), .false., more="roundoff differences are tolerated")
   call check(error, check_column_integral(4, f, 1.0 + 1.0e-6), .true., more="a larger difference is reported")
-  ! The partial sums reach 1e8, so the roundoff estimate (about 2e-8) is larger than a difference of 1e-9
+  ! The partial sums reach 1e8, so the roundoff estimate (about 4e-8) is larger than a difference of 1e-9
   call check(error, check_column_integral(4, [1.0e8, 1.0, -1.0e8, 0.5], 1.5 + 1.0e-9), .false., &
              more="the tolerance grows with the size of the partial sums")
   call check(error, check_column_integral(4, [1.0, 1.0, -1.0, 0.5], 1.5 + 1.0e-9), .true., &
@@ -354,21 +410,46 @@ subroutine test_column_integrals(error)
 
   call check(error, check_column_integrals(4, f, 3, g), .false., more="columns with the same sum")
   call check(error, check_column_integrals(4, f, 3, g * 1.001), .true., more="columns with different sums")
+  call check(error, check_column_integrals(2, [0.1, 0.2], 1, [0.3]), .false., &
+             more="roundoff in the sum of the first column is tolerated")
+  call check(error, check_column_integrals(1, [0.3], 2, [0.1, 0.2]), .false., &
+             more="roundoff in the sum of the second column is tolerated")
   call check(error, check_column_integrals(4, [0.5, 0.25, 7.0, 0.25], 3, g, missing_value=7.0), .false., &
              more="elements at the missing value are omitted from the first column")
   call check(error, check_column_integrals(3, g, 4, [0.5, -9.0, 0.25, 0.25], missing_value=-9.0), .false., &
              more="elements at the missing value are omitted from the second column")
   call check(error, check_column_integrals(4, [0.5, 0.25, 7.0, 0.25], 3, g), .true., &
              more="the value 7 is counted without the missing value")
+  ! Missing values are to be omitted wherever they are in a column, but each sum starts with its first element
+  ! without comparing it with the missing value.
+  call check(error, check_column_integrals(4, [7.0, 0.5, 0.25, 0.25], 3, g, missing_value=7.0), .false., &
+             more="a missing value at the top of the first column is omitted (bug #218)")
+  call check(error, check_column_integrals(3, g, 4, [-9.0, 0.5, 0.25, 0.25], missing_value=-9.0), .false., &
+             more="a missing value at the top of the second column is omitted (bug #218)")
 end subroutine test_column_integrals
 
 !> The total of a field weighted by thickness and area, and the volume totals, agree with sums done by the test.
+!! totalStuff returns its sum in the internal units, with the unscaling factor only used to undo the scaling of the
+!! values while they are summed, so the totals are compared with sums of the rescaled arrays, and their unscaled
+!! values with sums of the values in MKS units that the arrays were set from.
 subroutine test_totals(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
-  real, allocatable :: h(:,:,:), T(:,:,:), S(:,:,:), area(:,:) ! Thickness [H], temperature [C], salinity [S], area [L2]
-  real :: expect, expect_h ! Sums computed here [A H L2] and [H L2]
-  real :: Hscale ! Conversion from thickness units to m [m H-1 ~> 1]
+  real, allocatable :: h(:,:,:)  ! Layer thicknesses [H ~> m]
+  real, allocatable :: T(:,:,:)  ! Temperatures [C ~> degC]
+  real, allocatable :: S(:,:,:)  ! Salinities [S ~> ppt], or other fields to sum [A ~> a]
+  real, allocatable :: area(:,:) ! Cell areas [L2 ~> m2]
+  real :: expect   ! The thickness and area weighted sum of temperature summed here [C H L2 ~> degC m3]
+  real :: expect_h ! The volume summed here [H L2 ~> m3]
+  real :: expect_mks   ! The thickness and area weighted sum of temperature in MKS units [degC m3]
+  real :: expect_h_mks ! The volume in MKS units [m3]
+  real :: area_mks ! The area of a cell in MKS units [m2]
+  real :: total    ! A total returned by totalStuff [C H L2 ~> degC m3] or [A H L2 ~> a m3]
+  real :: Hscale   ! Conversion from thickness units to m [m H-1 ~> 1]
+  real :: HL2_unscale ! Conversion from the internal units of volume to m3 [m3 H-1 L-2 ~> 1]
+  real :: T_unscale   ! Conversion from the internal units of the integrated temperature [degC m3 C-1 H-1 L-2 ~> 1]
+  real :: A_unscale   ! A factor that is so large that the values of a field that is 1 [a] are too small for the
+                      ! fixed-point representation of the reproducing sum [a A-1]
   integer :: i, j, k, isd, ied, jsd, jed
 
   call test_fixture_init(fx, "debug_totals")
@@ -380,18 +461,37 @@ subroutine test_totals(error)
     S(i,j,k) = (34.0 + 0.25*k) * fx%US%ppt_to_S
   enddo ; enddo ; enddo
   area(:,:) = fx%G%areaT(:,:)
-  expect = 0.0 ; expect_h = 0.0
-  do k=1,3 ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
-    expect = expect + (h(i,j,k) * fx%GV%H_to_m) * (T(i,j,k) * fx%US%C_to_degC) * (area(i,j) * fx%US%L_to_m**2)
-    expect_h = expect_h + (h(i,j,k) * fx%GV%H_to_m) * (area(i,j) * fx%US%L_to_m**2)
-  enddo ; enddo ; enddo
   Hscale = fx%GV%H_to_m
-  call check_real(error, totalStuff(fx%G%HI, h, area, T, unscale=fx%US%C_to_degC * Hscale * fx%US%L_to_m**2), &
-                  expect, thr=1.0e-12*expect, more="the thickness and area weighted sum of temperature [degC m3]")
+  HL2_unscale = Hscale * fx%US%L_to_m**2
+  T_unscale = fx%US%C_to_degC * HL2_unscale
+  expect = 0.0 ; expect_h = 0.0 ; expect_mks = 0.0 ; expect_h_mks = 0.0
+  do k=1,3 ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+    expect = expect + (h(i,j,k) * T(i,j,k)) * area(i,j)
+    expect_h = expect_h + h(i,j,k) * area(i,j)
+    area_mks = area(i,j) * fx%US%L_to_m**2
+    expect_mks = expect_mks + ((10.0*k + i) * (5.0 + 0.5*k + 0.1*j)) * area_mks
+    expect_h_mks = expect_h_mks + (10.0*k + i) * area_mks
+  enddo ; enddo ; enddo
+
+  total = totalStuff(fx%G%HI, h, area, T, unscale=T_unscale)
+  call check_real(error, total, expect, thr=1.0e-12*expect, &
+                  more="the thickness and area weighted sum of temperature [C H L2 ~> degC m3]")
+  call check_real(error, total * T_unscale, expect_mks, thr=1.0e-12*expect_mks, &
+                  more="the unscaled thickness and area weighted sum of temperature [degC m3]")
   ! The sum of ones is the volume
   S(:,:,:) = 1.0
-  call check_real(error, totalStuff(fx%G%HI, h, area, S, unscale=Hscale * fx%US%L_to_m**2), expect_h, &
-                  thr=1.0e-12*expect_h, more="the sum of the weights is the volume [m3]")
+  total = totalStuff(fx%G%HI, h, area, S, unscale=HL2_unscale)
+  call check_real(error, total, expect_h, thr=1.0e-12*expect_h, more="the sum of the weights is the volume [H L2]")
+  call check_real(error, total * HL2_unscale, expect_h_mks, thr=1.0e-12*expect_h_mks, &
+                  more="the unscaled volume [m3]")
+  ! The unscaling factor is applied to the values before they are converted to the fixed-point form of the
+  ! reproducing sum, which cannot represent values below 2**-138 [a], so the sum of a field that is too small
+  ! to be represented in its scaled units is still accurate.
+  A_unscale = 2.0**200
+  S(:,:,:) = 1.0 / A_unscale
+  total = totalStuff(fx%G%HI, h, area, S, unscale=A_unscale * HL2_unscale)
+  call check_real(error, total * A_unscale, expect_h, thr=1.0e-12*expect_h, &
+                  more="a field of tiny values is summed accurately when its unscaling factor is given")
 
   ! The totals are written to the output (with changes the second time) whether or not the unit scaling is given.
   ! The text is not read back, so these calls only check that they work for both forms of the arguments.

@@ -63,9 +63,11 @@ subroutine collect_tests(tests)
 
   tests = [ &
     new_unittest("init defaults", test_init_defaults), &
+    new_unittest("init default tolerance from the Angstrom thickness", test_init_tolerance_angstrom), &
     new_unittest("init reads parameters", test_init_params), &
     new_unittest("zero diffusivity gives no entrainment", test_zero_kd), &
     new_unittest("uniform diffusivity entrainment obeys the flux relation", test_uniform_kd), &
+    new_unittest("the iterations stop when the fluxes change by less than the tolerance", test_tolerance), &
     new_unittest("entrainment is linear in a small diffusivity", test_linear_small_kd), &
     new_unittest("a consistent state gives the same entrainment with and without T and S", test_consistent_tv), &
     new_unittest("density correction moves layers toward their target densities", test_density_correction), &
@@ -73,14 +75,16 @@ subroutine collect_tests(tests)
     new_unittest("surface buoyancy loss entrains the second layer from the first", test_buoy_loss), &
     new_unittest("surface buoyancy gain entrains the first layer from the second", test_buoy_gain), &
     new_unittest("uneven stratification obeys the flux relation", test_uneven_stratification), &
-    new_unittest("land columns do not entrain", test_land_and_vanished), &
-    new_unittest("a specific volume of 1/Rho0 changes nothing", test_spv_avg), &
+    new_unittest("land columns do not entrain and a vanished layer regrows", test_land_and_vanished), &
+    new_unittest("the specific volume converts the diffusivity to thickness units", test_spv_avg), &
     new_unittest("a surface buoyancy loss that exceeds the water column", test_buoy_loss_large), &
     new_unittest("few iterations still keep layers positive", test_few_iterations), &
+    new_unittest("the final limits after a single iteration", test_final_limits), &
     new_unittest("bulk mixed layer with no diffusivity", test_bulk_zero_kd), &
     new_unittest("bulk mixed layer with a diffusivity entrains the top interior layer", test_bulk_kd), &
     new_unittest("bulk mixed layer with two buffer layers", test_bulk_two_buffer), &
     new_unittest("bulk mixed layer entrains a thin interior layer", test_bulk_thin_layer), &
+    new_unittest("bulk mixed layer with unevenly spaced interior densities", test_bulk_uneven), &
     new_unittest("bulk mixed layer with a large diffusivity", test_bulk_large_kd), &
     new_unittest("bulk mixed layer density correction", test_bulk_correction), &
     new_unittest("bulk mixed layer sweep of states keeps the entrainment valid", test_bulk_sweep), &
@@ -197,35 +201,76 @@ real function ds_dsp1(fx, k)
   ds_dsp1 = (fx%GV%Rlay(k) - fx%GV%Rlay(k-1)) / (fx%GV%Rlay(k+1) - fx%GV%Rlay(k))
 end function ds_dsp1
 
-!> Check the thickness change, the signs and the end conditions of the entrainment in every column, and that the
-!! column is uniform if it should be.  The total thickness of every column is conserved because the entrainment from
-!! above into the first layer and from below into the last layer vanish.
+!> Change the target densities of the layers in the shared vertical grid, keeping that of the first layer, so that
+!! the density difference across interface K is dR(K), and set the matching reduced gravities, after saving the values
+!! that are there.  The vertical grid is shared, so a test that calls this must restore the saved values with
+!! restore_densities at its end.
+subroutine set_densities(error, fx, dR, Rlay_save, gprime_save)
+  type(error_type), allocatable, intent(inout) :: error !< Accumulated failures
+  type(test_fixture_type),       intent(inout) :: fx    !< The model setup
+  real, dimension(:),            intent(in)    :: dR    !< The density differences across the interfaces, of which
+                                                        !! the first is not used, with one value per layer [kg m-3]
+  real, allocatable,             intent(out)   :: Rlay_save(:)   !< The saved layer densities [R ~> kg m-3]
+  real, allocatable,             intent(out)   :: gprime_save(:) !< The saved reduced gravities [L2 Z-1 T-2 ~> m s-2]
+  ! Local variables
+  real :: g_mks ! The gravitational acceleration [m s-2]
+  integer :: k, nz
+
+  nz = fx%GV%ke
+  allocate(Rlay_save(nz), gprime_save(nz+1))
+  Rlay_save(:) = fx%GV%Rlay(1:nz) ; gprime_save(:) = fx%GV%g_prime(1:nz+1)
+  call check(error, size(dR), nz, more="one density difference is given for each layer")
+  if (size(dR) /= nz) return
+  g_mks = fx%GV%g_Earth * (fx%US%L_to_m**2 * fx%US%m_to_Z * fx%US%s_to_T**2)
+  do k=2,nz
+    fx%GV%Rlay(k) = fx%GV%Rlay(k-1) + dR(k) * fx%US%kg_m3_to_R
+    if (fx%GV%Boussinesq .or. fx%GV%semi_Boussinesq) then
+      fx%GV%g_prime(k) = (dR(k) * g_mks / (fx%GV%Rho0*fx%US%R_to_kg_m3)) * (fx%US%m_s_to_L_T**2 * fx%US%Z_to_m)
+    else
+      fx%GV%g_prime(k) = (2.0*g_mks * (dR(k) / ((fx%GV%Rlay(k)+fx%GV%Rlay(k-1)) * fx%US%R_to_kg_m3))) * &
+                         (fx%US%m_s_to_L_T**2 * fx%US%Z_to_m)
+    endif
+  enddo
+end subroutine set_densities
+
+!> Restore the layer densities and reduced gravities of the shared vertical grid that set_densities saved
+subroutine restore_densities(fx, Rlay_save, gprime_save)
+  type(test_fixture_type), intent(inout) :: fx !< The model setup
+  real, dimension(:),      intent(in)    :: Rlay_save   !< The saved layer densities [R ~> kg m-3]
+  real, dimension(:),      intent(in)    :: gprime_save !< The saved reduced gravities [L2 Z-1 T-2 ~> m s-2]
+
+  fx%GV%Rlay(1:size(Rlay_save)) = Rlay_save(:) ; fx%GV%g_prime(1:size(gprime_save)) = gprime_save(:)
+end subroutine restore_densities
+
+!> Check the signs and the end conditions of the entrainment in every column, and that every layer keeps at least
+!! 0.9 Angstrom after the entrainment, which is the minimum thickness that the iterations aim for.  (The total
+!! thickness of every column is conserved because the entrainment from above into the first layer and from below
+!! into the last layer vanish, so it is not checked separately.)  In all the states of these tests the thinnest
+!! layer keeps more than 0.97 Angstrom.
 subroutine check_entrainment_basics(error, fx, st, label)
   type(error_type), allocatable, intent(inout) :: error !< Accumulated failures
   type(test_fixture_type),       intent(in)    :: fx    !< The model setup
   type(ed_state),                intent(in)    :: st    !< The state, after the entrainment
   character(len=*),              intent(in)    :: label !< A description of the case
   ! Local variables
-  real :: hsum, hnew_sum, ea_min, eb_min, ea_top, eb_bot, h_min ! Column sum, minima and end values [H ~> m or kg m-2]
+  real :: ea_min, eb_min, ea_top, eb_bot, h_min ! Minima and end values [H ~> m or kg m-2]
   integer :: i, j, k, nz
 
   nz = fx%GV%ke
-  hsum = 0.0 ; hnew_sum = 0.0 ; ea_min = 0.0 ; eb_min = 0.0 ; ea_top = 0.0 ; eb_bot = 0.0 ; h_min = huge(h_min)
+  ea_min = 0.0 ; eb_min = 0.0 ; ea_top = 0.0 ; eb_bot = 0.0 ; h_min = huge(h_min)
   do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
     ea_top = max(ea_top, abs(st%ea(i,j,1))) ; eb_bot = max(eb_bot, abs(st%eb(i,j,nz)))
     do k=1,nz
       ea_min = min(ea_min, st%ea(i,j,k)) ; eb_min = min(eb_min, st%eb(i,j,k))
       h_min = min(h_min, new_thickness(st, i, j, k, nz))
-      hsum = hsum + st%h(i,j,k) ; hnew_sum = hnew_sum + new_thickness(st, i, j, k, nz)
     enddo
   enddo ; enddo
   call check(error, ea_min >= 0.0, .true., more=label//": entrainment from above is never negative")
   call check(error, eb_min >= 0.0, .true., more=label//": entrainment from below is never negative")
   call check_real(error, ea_top, 0.0, more=label//": nothing entrains into the first layer from above")
   call check_real(error, eb_bot, 0.0, more=label//": nothing entrains into the last layer from below")
-  call check_real(error, hnew_sum * fx%GV%H_to_m, hsum * fx%GV%H_to_m, rel=.true., thr=1.0e-12, &
-                  more=label//": the total thickness is conserved [m]")
-  call check(error, h_min >= 0.0, .true., more=label//": no layer is left with negative thickness")
+  call check(error, h_min >= 0.9*fx%GV%Angstrom_H, .true., &
+             more=label//": every layer keeps at least 0.9 Angstrom")
 end subroutine check_entrainment_basics
 
 ! ----------------------------------------------------------------------------------------------------------------
@@ -256,6 +301,20 @@ subroutine test_init_defaults(error)
                   more="the offset between potential density and sigma [kg m-3]")
   call test_fixture_end(fx)
 end subroutine test_init_defaults
+
+!> Without a diffusivity in the parameter file the default of TOLERANCE_ENT is 100 Angstrom, the larger of the two
+!! values in its default
+subroutine test_init_tolerance_angstrom(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(entrain_diffusive_CS) :: CS ! The control structure
+
+  call test_fixture_init(fx, "ed_default_tol", [character(len=60) :: 'DT = 1800.0'])
+  call init_ed(fx, CS)
+  call check_real(error, CS%Tolerance_Ent, 100.0*fx%GV%Angstrom_H, rel=.true., thr=1.0e-12, &
+                  more="default TOLERANCE_ENT with no KD is 100 Angstrom")
+  call test_fixture_end(fx)
+end subroutine test_init_tolerance_angstrom
 
 !> Parameters that are set in the file are used, and the length parameters are rescaled from m
 subroutine test_init_params(error)
@@ -349,6 +408,46 @@ subroutine test_uniform_kd(error)
   call test_fixture_end(fx)
 end subroutine test_uniform_kd
 
+!> The iterations stop once no flux changes by more than the tolerance, TOLERANCE_ENT.  With the uniform diffusivity
+!! of test_uniform_kd, the first iteration changes the fluxes from their first guess dtKd / h = 0.09 m by up to 4e-4 m
+!! (in layers 2 and 4), and it leaves a relative error of 4e-10 in the flux relation F hnew = dtKd of layer 3; the
+!! second iteration changes the fluxes by much less than 1e-6 m.  So a tolerance of 1e-3 m stops the iterations after
+!! the first, and one of 1e-6 m after the second, which satisfies the flux relation to roundoff.
+subroutine test_tolerance(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(entrain_diffusive_CS) :: CS ! The control structure
+  type(ed_state), target :: st ! The state
+  real :: dtKd ! The diffusivity times the time step [H2 ~> m2 or kg2 m-4]
+  real :: rel_err ! The largest relative error in the flux relation of the interior layers [nondim]
+  integer :: i, j, k, n, nz
+
+  call test_fixture_init(fx, "ed_tolerance", base_lines)
+  call init_ed(fx, CS)
+  call set_up_state(fx, st, Kd_mks_ref)
+  nz = fx%GV%ke ; i = fx%G%isc ; j = fx%G%jsc
+  dtKd = (fx%GV%Z_to_H * ((dt_s*fx%US%s_to_T) * (Kd_mks_ref*fx%GV%m2_s_to_HZ_T)))
+  do n=1,2
+    CS%Tolerance_Ent = merge(1.0e-3, 1.0e-6, n==1) * fx%GV%m_to_H
+    call run_ed(fx, st, CS, use_tv=.false.)
+    call check_entrainment_basics(error, fx, st, "tolerance")
+    rel_err = 0.0
+    do k=2,nz-1
+      rel_err = max(rel_err, abs((st%eb(i,j,k) * new_thickness(st, i, j, k, nz)) / dtKd - 1.0))
+    enddo
+    if (n == 1) then
+      ! This shows that the first iteration alone is far from converged, so that the next check is sensitive.
+      call check(error, rel_err > 1.0e-11, .true., &
+                 more="a tolerance of 1e-3 m stops after one iteration, with an error in the flux relation")
+    else
+      call check_real(error, rel_err, 0.0, thr=1.0e-12, &
+                      more="a tolerance of 1e-6 m gives the flux relation F hnew = dt Kd to roundoff")
+    endif
+  enddo
+  call clean_up_state(st)
+  call test_fixture_end(fx)
+end subroutine test_tolerance
+
 !> For a diffusivity so small that a layer's entrainment is far below its thickness, the entrainment is
 !! the forward flux F = dtKd (1 + ds_dsp1) / (2 h), which is linear in Kd, so that multiplying Kd by 4 multiplies
 !! it by 4.
@@ -407,14 +506,23 @@ subroutine test_consistent_tv(error)
   call test_fixture_end(fx)
 end subroutine test_consistent_tv
 
-!> A layer that is lighter than its target density entrains denser water from below (eb up, ea down), by an amount
-!! that is limited to the layer's own thickness and the neighboring layers; a heavier layer does the opposite.
+!> A layer that is lighter than its target density entrains denser water from below (eb up, ea down), and a heavier
+!! layer does the opposite.  The correction F_cor that is added to eb(k), and subtracted from ea(k) times dsp1_ds(k),
+!! is h(k) (Rlay(k) - R(k)) / (Rlay(k+1) - Rlay(k)) for a layer of density R(k), but it is limited to 0.9 of the
+!! diffusive flux F(k) = eb(k) in magnitude, among other limits.  For a density 0.05 kg m-3 off the target the
+!! correction would be about 22 F, so the 0.9 F limit is the one that applies, in both layers; for a density
+!! 0.001 kg m-3 off the target it is 0.44 F, and no limit applies.  A correction may also take no more than a quarter
+!! of the thickness of the neighboring layer that it takes water from (as it would be after the entrainment without a
+!! correction, less an Angstrom), which is the limit that applies next to layers that are only 0.2 m thick.
 subroutine test_density_correction(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(entrain_diffusive_CS) :: CS ! The control structure
   type(ed_state), target :: st ! The state
   real, allocatable :: ea0(:,:,:), eb0(:,:,:) ! The entrainment without a correction [H ~> m or kg m-2]
+  real :: F_cor3, F_cor2 ! The expected corrections in layers 3 and 2 without limits [H ~> m or kg m-2]
+  real :: h_guess1, h_guess5 ! The thicknesses of layers 1 and 5 after the entrainment without a correction, less an
+                             ! Angstrom [H ~> m or kg m-2]
   integer :: i, j, nz
 
   call test_fixture_init(fx, "ed_correct", base_lines)
@@ -438,19 +546,61 @@ subroutine test_density_correction(error)
   ! The correction F_cor moves eb up by F_cor and ea down by dsp1_ds F_cor = F_cor with equal density spacing.
   call check_real(error, (st%eb(i,j,3) - eb0(i,j,3)) * fx%GV%H_to_m, (ea0(i,j,3) - st%ea(i,j,3)) * fx%GV%H_to_m, &
                   rel=.true., thr=1.0e-9, more="eb and ea change by the same amount in the correction [m]")
+  ! Without the correction eb(k) = F(k), and the correction is limited to 0.9 F(k) in both layers.
+  call check_real(error, (st%eb(i,j,3) - eb0(i,j,3)) / eb0(i,j,3), 0.9, rel=.true., thr=1.0e-9, &
+                  more="the correction of a light layer is limited to 0.9 F")
+  call check_real(error, (st%eb(i,j,2) - eb0(i,j,2)) / eb0(i,j,2), -0.9, rel=.true., thr=1.0e-9, &
+                  more="the correction of a heavy layer is limited to -0.9 F")
+  call check_real(error, (ea0(i,j,2) - st%ea(i,j,2)) / eb0(i,j,2), -0.9, rel=.true., thr=1.0e-9, &
+                  more="ea of a heavy layer changes by -0.9 F times dsp1_ds = 1")
   call check_entrainment_basics(error, fx, st, "density correction")
+
+  ! Densities 0.001 kg m-3 off their targets give corrections below all the limits.
+  call set_salinity(fx, st)
+  st%tv%S(:,:,3) = st%tv%S(:,:,3) - (0.001 / 0.8) * fx%US%ppt_to_S
+  st%tv%S(:,:,2) = st%tv%S(:,:,2) + (0.001 / 0.8) * fx%US%ppt_to_S
+  call run_ed(fx, st, CS, use_tv=.true.)
+  F_cor3 = st%h(i,j,3) * ((0.001*fx%US%kg_m3_to_R) / (fx%GV%Rlay(4) - fx%GV%Rlay(3)))
+  F_cor2 = -st%h(i,j,2) * ((0.001*fx%US%kg_m3_to_R) / (fx%GV%Rlay(3) - fx%GV%Rlay(2)))
+  call check_real(error, (st%eb(i,j,3) - eb0(i,j,3)) / F_cor3, 1.0, rel=.true., thr=1.0e-8, &
+                  more="a small correction of a light layer is h (Rlay(k) - R) / (Rlay(k+1) - Rlay(k))")
+  call check_real(error, (ea0(i,j,3) - st%ea(i,j,3)) / F_cor3, 1.0, rel=.true., thr=1.0e-8, &
+                  more="a small correction of a light layer reduces ea by the same amount")
+  call check_real(error, (st%eb(i,j,2) - eb0(i,j,2)) / F_cor2, 1.0, rel=.true., thr=1.0e-8, &
+                  more="a small correction of a heavy layer is h (Rlay(k) - R) / (Rlay(k+1) - Rlay(k))")
+  call check_entrainment_basics(error, fx, st, "small density correction")
+
+  ! Layers 1 and 5 only 0.2 m thick, with layer 2 heavier and layer 4 lighter than its target by 0.05 kg m-3, so that
+  ! the corrections take a quarter of what is left of layers 1 and 5 (ds_dsp1(2) = 1 for evenly spaced densities).
+  st%h(:,:,1) = 0.2 * fx%GV%m_to_H ; st%h(:,:,5) = 0.2 * fx%GV%m_to_H
+  call set_salinity(fx, st)
+  call run_ed(fx, st, CS, use_tv=.false.)
+  ea0(:,:,:) = st%ea(:,:,:) ; eb0(:,:,:) = st%eb(:,:,:)
+  h_guess1 = new_thickness(st, i, j, 1, nz) - fx%GV%Angstrom_H
+  h_guess5 = new_thickness(st, i, j, nz, nz) - fx%GV%Angstrom_H
+  st%tv%S(:,:,4) = st%tv%S(:,:,4) - (0.05 / 0.8) * fx%US%ppt_to_S
+  st%tv%S(:,:,2) = st%tv%S(:,:,2) + (0.05 / 0.8) * fx%US%ppt_to_S
+  call run_ed(fx, st, CS, use_tv=.true.)
+  call check_real(error, (st%eb(i,j,4) - eb0(i,j,4)) / (0.25*h_guess5), 1.0, rel=.true., thr=1.0e-9, &
+                  more="the correction of a light layer takes no more than a quarter of the layer below")
+  call check_real(error, (st%eb(i,j,2) - eb0(i,j,2)) / (-0.25*h_guess1), 1.0, rel=.true., thr=1.0e-9, &
+                  more="the correction of a heavy layer takes no more than a quarter of the layer above")
+  call check_entrainment_basics(error, fx, st, "density correction next to thin layers")
   call clean_up_state(st)
   call test_fixture_end(fx)
 end subroutine test_density_correction
 
 !> A diffusivity so large that the diffusive flux hits the maximum that keeps the layers above Angstrom: the
-!! entrainment saturates, the layers remain positive and the column mass is conserved.
+!! entrainment saturates, the layers remain positive and the column mass is conserved.  With a huge diffusivity all
+!! the water collects in layer 3, so that the corrections to the densities, which may take no more than a quarter of
+!! the thickness of the layer below after the entrainment, cannot change a layer 3 that is too light.
 subroutine test_large_kd(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(entrain_diffusive_CS) :: CS ! The control structure
   type(ed_state), target :: st ! The state
   real :: eb_mod, eb_huge ! The entrainment from below in layer 3 for a large and a huge diffusivity [m]
+  real :: ea_huge ! The entrainment from above in layer 3 for a huge diffusivity [m]
 
   call test_fixture_init(fx, "ed_large", base_lines)
   call init_ed(fx, CS)
@@ -461,12 +611,17 @@ subroutine test_large_kd(error)
   st%Kd_lay(:,:,:) = 1.0e4 * fx%GV%m2_s_to_HZ_T ; st%Kd_int(:,:,:) = spread(st%Kd_lay(:,:,1), 3, size(st%Kd_int, 3))
   call run_ed(fx, st, CS, use_tv=.false.)
   call check_entrainment_basics(error, fx, st, "huge Kd")
-  eb_huge = st%eb(fx%G%isc,fx%G%jsc,3) * fx%GV%H_to_m
+  eb_huge = st%eb(fx%G%isc,fx%G%jsc,3) * fx%GV%H_to_m ; ea_huge = st%ea(fx%G%isc,fx%G%jsc,3) * fx%GV%H_to_m
   call check(error, eb_huge < 5.0*layer_m, .true., more="the entrainment of a huge Kd is bounded by the mass")
   call check(error, eb_huge >= eb_mod, .true., more="more diffusivity does not entrain less")
-  ! The same with the density correction active.
+  ! Layer 3 lighter than its target by 0.05 kg m-3, which would be corrected in a thicker column.
+  st%tv%S(:,:,3) = st%tv%S(:,:,3) - (0.05 / 0.8) * fx%US%ppt_to_S
   call run_ed(fx, st, CS, use_tv=.true.)
-  call check_entrainment_basics(error, fx, st, "huge Kd with T and S")
+  call check_entrainment_basics(error, fx, st, "huge Kd with a light layer 3")
+  call check_real(error, st%eb(fx%G%isc,fx%G%jsc,3) * fx%GV%H_to_m, eb_huge, rel=.true., thr=1.0e-12, &
+                  more="no correction of eb when the layer below is drained [m]")
+  call check_real(error, st%ea(fx%G%isc,fx%G%jsc,3) * fx%GV%H_to_m, ea_huge, rel=.true., thr=1.0e-12, &
+                  more="no correction of ea when the layer below is drained [m]")
   call clean_up_state(st)
   call test_fixture_end(fx)
 end subroutine test_large_kd
@@ -561,27 +716,16 @@ subroutine test_uneven_stratification(error)
   type(test_fixture_type), target :: fx ! The model setup
   type(entrain_diffusive_CS) :: CS ! The control structure
   type(ed_state), target :: st ! The state
-  real :: Rlay_save(5), gprime_save(6) ! The saved layer densities and reduced gravities for restoring
-  real :: dR(5) ! The new layer density increments [kg m-3]
+  real, allocatable :: Rlay_save(:)   ! The saved layer densities [R ~> kg m-3]
+  real, allocatable :: gprime_save(:) ! The saved reduced gravities [L2 Z-1 T-2 ~> m s-2]
+  real, allocatable :: ea0(:,:,:), eb0(:,:,:) ! The entrainment without T and S [H ~> m or kg m-2]
   real :: dtKd, F_hnew, r ! The diffusivity times the time step [H2], the product of flux and thickness [H2]
                           ! and the density difference ratio dsp1_ds [nondim]
   integer :: k, nz, i, j
-  real :: g_mks ! The gravitational acceleration [m s-2]
 
   call test_fixture_init(fx, "ed_uneven", base_lines)
   nz = fx%GV%ke
-  Rlay_save(:) = fx%GV%Rlay(1:nz) ; gprime_save(:) = fx%GV%g_prime(1:nz+1)
-  dR(:) = [0.0, 0.3, 0.6, 1.0, 1.7]
-  g_mks = fx%GV%g_Earth * (fx%US%L_to_m**2 * fx%US%m_to_Z * fx%US%s_to_T**2)
-  do k=2,nz
-    fx%GV%Rlay(k) = fx%GV%Rlay(k-1) + dR(k) * fx%US%kg_m3_to_R
-    if (fx%GV%Boussinesq .or. fx%GV%semi_Boussinesq) then
-      fx%GV%g_prime(k) = (dR(k) * g_mks / (fx%GV%Rho0*fx%US%R_to_kg_m3)) * (fx%US%m_s_to_L_T**2 * fx%US%Z_to_m)
-    else
-      fx%GV%g_prime(k) = (2.0*g_mks * (dR(k) / ((fx%GV%Rlay(k)+fx%GV%Rlay(k-1)) * fx%US%R_to_kg_m3))) * &
-                         (fx%US%m_s_to_L_T**2 * fx%US%Z_to_m)
-    endif
-  enddo
+  call set_densities(error, fx, [0.0, 0.3, 0.6, 1.0, 1.7], Rlay_save, gprime_save)
   call init_ed(fx, CS)
   call set_up_state(fx, st, Kd_mks_ref)
   call run_ed(fx, st, CS, use_tv=.false.)
@@ -598,24 +742,35 @@ subroutine test_uneven_stratification(error)
     call check_real(error, st%ea(i,j,k) / st%eb(i,j,k), r, rel=.true., thr=1.0e-9, &
                     more="ea(k) = dsp1_ds(k) eb(k) for uneven stratification")
   enddo
-  ! The same with the density correction active, for a state in which every layer is at its new target density.
+  ! With T and S that put every layer at its new target density the corrections to the densities are zero, so the
+  ! entrainment is the same as without them.
+  allocate(ea0, mold=st%ea) ; allocate(eb0, mold=st%eb)
+  ea0(:,:,:) = st%ea(:,:,:) ; eb0(:,:,:) = st%eb(:,:,:)
   call set_salinity(fx, st)
   call run_ed(fx, st, CS, use_tv=.true.)
   call check_entrainment_basics(error, fx, st, "uneven stratification with T and S")
-  fx%GV%Rlay(1:nz) = Rlay_save(:) ; fx%GV%g_prime(1:nz+1) = gprime_save(:)
+  call check_real_array(error, [st%ea(fx%G%isc:fx%G%iec,j,:)] * fx%GV%H_to_m, &
+                        [ea0(fx%G%isc:fx%G%iec,j,:)] * fx%GV%H_to_m, thr=1.0e-9, &
+                        more="ea for uneven stratification with consistent T and S matches ea without [m]")
+  call check_real_array(error, [st%eb(fx%G%isc:fx%G%iec,j,:)] * fx%GV%H_to_m, &
+                        [eb0(fx%G%isc:fx%G%iec,j,:)] * fx%GV%H_to_m, thr=1.0e-9, &
+                        more="eb for uneven stratification with consistent T and S matches eb without [m]")
+  call restore_densities(fx, Rlay_save, gprime_save)
   call clean_up_state(st)
   call test_fixture_end(fx)
 end subroutine test_uneven_stratification
 
-!> A column that is land is left alone while its neighbors entrain.  The land mask of the shared grid is changed for
-!! this test and restored at its end.
+!> A column that is land is left alone while its neighbors entrain.  A vanished layer, one Angstrom thick, in the
+!! ocean columns regrows by entraining from its neighbors, about 1.8 m in this state, and still obeys the flux relation
+!! F hnew = dtKd.  The land mask of the shared grid is changed for this test and restored at its end.
 subroutine test_land_and_vanished(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(entrain_diffusive_CS) :: CS ! The control structure
   type(ed_state), target :: st ! The state
   real :: mask_save ! The saved value of the mask in the land column [nondim]
-  integer :: i, j, nz
+  real :: dtKd ! The diffusivity times the time step [H2 ~> m2 or kg2 m-4]
+  integer :: i, j, k, nz
 
   call test_fixture_init(fx, "ed_land", base_lines)
   call init_ed(fx, CS)
@@ -628,6 +783,19 @@ subroutine test_land_and_vanished(error)
   call check_real(error, (maxval(abs(st%ea(i,j,:))) + maxval(abs(st%eb(i,j,:)))) * fx%GV%H_to_m, 0.0, &
                   more="a land column does not entrain [m]")
   call check(error, st%eb(i+1,j,3) > 0.0, .true., more="the neighboring ocean column does entrain")
+  ! A vanished layer 3 in every column.
+  st%h(:,:,3) = fx%GV%Angstrom_H
+  call run_ed(fx, st, CS, use_tv=.false.)
+  call check_entrainment_basics(error, fx, st, "vanished layer")
+  call check_real(error, (maxval(abs(st%ea(i,j,:))) + maxval(abs(st%eb(i,j,:)))) * fx%GV%H_to_m, 0.0, &
+                  more="a land column with a vanished layer does not entrain [m]")
+  call check(error, new_thickness(st, i+1, j, 3, nz) > 1.0*fx%GV%m_to_H, .true., &
+             more="a vanished layer regrows to more than 1 m")
+  dtKd = (fx%GV%Z_to_H * ((dt_s*fx%US%s_to_T) * (Kd_mks_ref*fx%GV%m2_s_to_HZ_T)))
+  do k=2,nz-1
+    call check_real(error, (st%eb(i+1,j,k) * new_thickness(st, i+1, j, k, nz)) / dtKd, 1.0, rel=.true., thr=1.0e-9, &
+                    more="F hnew = dt Kd around a vanished layer")
+  enddo
   fx%G%mask2dT(i,j) = mask_save
   call clean_up_state(st)
   call test_fixture_end(fx)
@@ -635,7 +803,9 @@ end subroutine test_land_and_vanished
 
 !> When the specific volume of the layers is given and is 1 / Rho0, the diffusivities are converted to thickness
 !! units with a factor that is 1, so the results are the same as without the specific volume.  This is the path
-!! that the model takes when it is not Boussinesq.
+!! that the model takes when it is not Boussinesq.  A specific volume of 2 / Rho0 halves the diffusivity in thickness
+!! units, so it gives the same entrainment as half the diffusivity without the specific volume.  (Without a bulk
+!! mixed layer only the layer diffusivities are used, not those at the interfaces.)
 subroutine test_spv_avg(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -657,18 +827,42 @@ subroutine test_spv_avg(error)
   call check_real_array(error, [st%eb(fx%G%isc:fx%G%iec,fx%G%jsc,:)] * fx%GV%H_to_m, &
                         [eb0(fx%G%isc:fx%G%iec,fx%G%jsc,:)] * fx%GV%H_to_m, thr=1.0e-9, &
                         more="eb with a specific volume of 1/Rho0 matches eb without [m]")
+  ! Half the diffusivity without the specific volume, then the full diffusivity with a specific volume of 2/Rho0.
+  deallocate(st%tv%SpV_avg)
+  st%Kd_lay(:,:,:) = 0.5*Kd_mks_ref * fx%GV%m2_s_to_HZ_T ; st%Kd_int(:,:,:) = 0.5*Kd_mks_ref * fx%GV%m2_s_to_HZ_T
+  call run_ed(fx, st, CS, use_tv=.true.)
+  ea0(:,:,:) = st%ea(:,:,:) ; eb0(:,:,:) = st%eb(:,:,:)
+  st%Kd_lay(:,:,:) = Kd_mks_ref * fx%GV%m2_s_to_HZ_T ; st%Kd_int(:,:,:) = Kd_mks_ref * fx%GV%m2_s_to_HZ_T
+  allocate(st%tv%SpV_avg(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,fx%GV%ke), source=2.0/fx%GV%Rho0)
+  call run_ed(fx, st, CS, use_tv=.true.)
+  call check_real_array(error, [st%ea(fx%G%isc:fx%G%iec,fx%G%jsc,:)] * fx%GV%H_to_m, &
+                        [ea0(fx%G%isc:fx%G%iec,fx%G%jsc,:)] * fx%GV%H_to_m, thr=1.0e-12, &
+                        more="ea with a specific volume of 2/Rho0 matches ea with Kd/2 and no specific volume [m]")
+  call check_real_array(error, [st%eb(fx%G%isc:fx%G%iec,fx%G%jsc,:)] * fx%GV%H_to_m, &
+                        [eb0(fx%G%isc:fx%G%iec,fx%G%jsc,:)] * fx%GV%H_to_m, thr=1.0e-12, &
+                        more="eb with a specific volume of 2/Rho0 matches eb with Kd/2 and no specific volume [m]")
+  call check(error, maxval(st%eb(fx%G%isc:fx%G%iec,fx%G%jsc,:)) > 0.01*fx%GV%m_to_H, .true., &
+             more="the entrainment with a specific volume of 2/Rho0 is not trivial")
   deallocate(st%tv%SpV_avg)
   call clean_up_state(st)
   call test_fixture_end(fx)
 end subroutine test_spv_avg
 
-!> A buoyancy loss that would entrain more than the whole water column is limited, with the layers kept positive
+!> A buoyancy loss that would entrain more than the whole water column is limited, with the layers kept positive.
+!! Without a diffusivity the fluxes F through the layers are all negative, so that the corrections to the densities,
+!! which apply only where F > 0, change nothing even for a layer that is off its target density.
+!!
+!! This state goes through the code (MOM_entrain_diffusive.F90, lines 433-436) that spreads the correction to the
+!! maximum fluxes, maxF_correct, from a buoyancy loss that exceeds the column.  That loop runs down to k = 1 and
+!! multiplies maxF_correct by dsp1_ds(i,1), which is never set (only k = 2 to nz are), so it reads an undefined value.
+!! The product is not used afterwards, so the results do not depend on it, and it is not checked here.
 subroutine test_buoy_loss_large(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(entrain_diffusive_CS) :: CS ! The control structure
   type(ed_state), target :: st ! The state
   real :: unlimited ! The entrainment without limits [H ~> m or kg m-2]
+  real, allocatable :: ea0(:,:,:), eb0(:,:,:) ! The entrainment without T and S [H ~> m or kg m-2]
 
   call test_fixture_init(fx, "ed_buoy_large", base_lines)
   call init_ed(fx, CS)
@@ -679,15 +873,26 @@ subroutine test_buoy_loss_large(error)
   call check_entrainment_basics(error, fx, st, "buoyancy loss that is too large")
   call check(error, unlimited > 5.0*layer_m*fx%GV%m_to_H, .true., more="the buoyancy loss exceeds the water column")
   call check(error, st%ea(fx%G%isc,fx%G%jsc,2) < unlimited, .true., more="the entrainment is limited")
+  allocate(ea0, mold=st%ea) ; allocate(eb0, mold=st%eb)
+  ea0(:,:,:) = st%ea(:,:,:) ; eb0(:,:,:) = st%eb(:,:,:)
+  ! Layer 3 lighter than its target by 0.05 kg m-3.
+  st%tv%S(:,:,3) = st%tv%S(:,:,3) - (0.05 / 0.8) * fx%US%ppt_to_S
   call run_ed(fx, st, CS, use_tv=.true.)
   call check_entrainment_basics(error, fx, st, "buoyancy loss that is too large with T and S")
+  call check_real_array(error, [st%ea(fx%G%isc:fx%G%iec,fx%G%jsc,:)] * fx%GV%H_to_m, &
+                        [ea0(fx%G%isc:fx%G%iec,fx%G%jsc,:)] * fx%GV%H_to_m, thr=1.0e-9, &
+                        more="no correction of ea where all the fluxes are negative [m]")
+  call check_real_array(error, [st%eb(fx%G%isc:fx%G%iec,fx%G%jsc,:)] * fx%GV%H_to_m, &
+                        [eb0(fx%G%isc:fx%G%iec,fx%G%jsc,:)] * fx%GV%H_to_m, thr=1.0e-9, &
+                        more="no correction of eb where all the fluxes are negative [m]")
   deallocate(st%fluxes%buoy)
   call clean_up_state(st)
   call test_fixture_end(fx)
 end subroutine test_buoy_loss_large
 
-!> With only one or two iterations allowed the fluxes are limited by the final clipping, so that the layers stay
-!! positive and the column mass is conserved, with and without a bulk mixed layer
+!> With only one or two iterations allowed, the layers stay positive with and without a bulk mixed layer.  The final
+!! limits on the fluxes after the iterations are applied here, but none of them changes a flux in these states;
+!! test_final_limits has states in which they do.
 subroutine test_few_iterations(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -716,6 +921,80 @@ subroutine test_few_iterations(error)
   enddo
   call test_fixture_end(fx)
 end subroutine test_few_iterations
+
+!> Set up the state of test_final_limits, in which the final limit that keeps the layer above
+!! from being depleted applies, and run the entrainment with a single iteration.  The layers are 20 m thick, with
+!! density differences of 1.0, 0.2, 1.0 and 0.2 kg m-3 across the interior interfaces, a diffusivity of 1e-3 m2 s-1
+!! and a surface buoyancy gain of 1e-3 m2 s-3, which makes layer 1 entrain nearly the whole column.  The shared
+!! vertical grid must be restored with restore_densities afterward.
+subroutine run_final_limits_gain(error, fx, st, CS, Rlay_save, gprime_save)
+  type(error_type), allocatable, intent(inout) :: error !< Accumulated failures
+  type(test_fixture_type),       intent(inout) :: fx    !< The model setup
+  type(ed_state),                intent(inout) :: st    !< The state, which is allocated here
+  type(entrain_diffusive_CS),    intent(inout) :: CS    !< The control structure
+  real, allocatable,             intent(out)   :: Rlay_save(:)   !< The saved layer densities [R ~> kg m-3]
+  real, allocatable,             intent(out)   :: gprime_save(:) !< The saved reduced gravities [L2 Z-1 T-2 ~> m s-2]
+
+  call set_densities(error, fx, [0.0, 1.0, 0.2, 1.0, 0.2], Rlay_save, gprime_save)
+  call init_ed(fx, CS)
+  CS%max_ent_it = 1
+  call set_up_state(fx, st, 1.0e-3)
+  allocate(st%fluxes%buoy(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=1.0e-3 * fx%US%m_to_L**2 * fx%US%T_to_s**3)
+  call run_ed(fx, st, CS, use_tv=.false.)
+  deallocate(st%fluxes%buoy)
+end subroutine run_final_limits_gain
+
+!> With a single iteration the final limits on the fluxes after the iterations take effect.
+!!
+!! With a surface buoyancy loss of 1e-4 m2 s-3, a diffusivity of 1e-2 m2 s-1 and uniform layers, the flux through layer
+!! 3 after one iteration (0.47 m) is less than its minimum minF(3), which is the flux into a layer of thickness h from
+!! its neighbors alone, 0.9 I2p2dsp1_ds fk / (h + sqrt(h^2 + fk)) with fk = grats dtKd, or 1.8 dtKd / (h + sqrt(h^2 +
+!! 8 dtKd)) = 0.748 m with evenly spaced densities.  The final limit raises it to minF(3).
+!!
+!! In the state of run_final_limits_gain, the limit that keeps the layer above from being depleted reduces the fluxes
+!! through layers 3 and 4, which leaves layers 2 and 3 with a thickness of one Angstrom, rather than negative ones.
+!! It leaves layer 4 with a thickness of -1.26 m instead: the limits are single sweeps, so they do not guarantee
+!! that every layer stays positive after one iteration.  In a random search of states without a bulk mixed layer this
+!! limit changed the fluxes only with a single iteration (MAX_ENT_IT defaults to 5), a surface buoyancy gain above
+!! 4e-5 m2 s-3 (a heat gain of order 1e5 W m-2) and unevenly spaced densities, and then it always left a layer
+!! negative.  That is far outside the physical range, so it is noted here rather than tested as a bug.
+subroutine test_final_limits(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(entrain_diffusive_CS) :: CS ! The control structure
+  type(ed_state), target :: st ! The state
+  real, allocatable :: Rlay_save(:)   ! The saved layer densities [R ~> kg m-3]
+  real, allocatable :: gprime_save(:) ! The saved reduced gravities [L2 Z-1 T-2 ~> m s-2]
+  real :: dtKd ! The diffusivity times the time step [H2 ~> m2 or kg2 m-4]
+  real :: h3   ! The thickness of layer 3 [H ~> m or kg m-2]
+  real :: minF ! The minimum flux through layer 3 [H ~> m or kg m-2]
+  integer :: i, j, k, nz
+
+  call test_fixture_init(fx, "ed_final_limits", base_lines)
+  call init_ed(fx, CS)
+  CS%max_ent_it = 1
+  call set_up_state(fx, st, 1.0e-2)
+  nz = fx%GV%ke ; i = fx%G%isc ; j = fx%G%jsc
+  allocate(st%fluxes%buoy(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=-1.0e-4 * fx%US%m_to_L**2 * fx%US%T_to_s**3)
+  call run_ed(fx, st, CS, use_tv=.false.)
+  deallocate(st%fluxes%buoy)
+  call check_entrainment_basics(error, fx, st, "final limit to the minimum flux")
+  dtKd = (fx%GV%Z_to_H * ((dt_s*fx%US%s_to_T) * (1.0e-2*fx%GV%m2_s_to_HZ_T)))
+  h3 = st%h(i,j,3)
+  minF = (1.8 * dtKd) / (h3 + sqrt(h3*h3 + 8.0*dtKd))
+  call check_real(error, st%eb(i,j,3) / minF, 1.0, rel=.true., thr=1.0e-12, &
+                  more="after one iteration the flux through layer 3 is raised to its minimum")
+  call clean_up_state(st)
+
+  call run_final_limits_gain(error, fx, st, CS, Rlay_save, gprime_save)
+  do k=2,3
+    call check(error, new_thickness(st, i, j, k, nz) >= 0.9*fx%GV%Angstrom_H, .true., &
+               more="the final limit keeps a layer above the limited fluxes from being depleted")
+  enddo
+  call restore_densities(fx, Rlay_save, gprime_save)
+  call clean_up_state(st)
+  call test_fixture_end(fx)
+end subroutine test_final_limits
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Bulk mixed layer
@@ -834,7 +1113,6 @@ subroutine test_bulk_kd(error)
   call check(error, st%kb(i,j), 3, more="kb is the first interior layer")
   call check(error, st%ea(i,j,3) > 0.0, .true., more="the first interior layer entrains from the buffer layer")
   call check(error, st%eb(i,j,4) > 0.0, .true., more="the second interior layer entrains from below")
-  call check_real(error, st%ea(i,j,1), 0.0, more="no entrainment into the mixed layer from above")
   call restore_bulk(fx, nkml_s, nkmb_s)
   call clean_up_state(st)
   call test_fixture_end(fx)
@@ -857,7 +1135,6 @@ subroutine test_bulk_two_buffer(error)
   i = fx%G%isc ; j = fx%G%jsc
   call check_bulk_basics(error, fx, st, 3, "bulk with two buffer layers")
   call check(error, st%kb(i,j), 4, more="kb is the first interior layer")
-  call check(error, st%ea(i,j,2) >= 0.0, .true., more="the first buffer layer entrains from above")
   call check(error, st%ea(i,j,4) > 0.0, .true., more="the first interior layer entrains from the buffer layers")
   ! A much larger diffusivity across the buffer layers, to exercise the limits on entrainment between them.
   st%Kd_int(:,:,2:3) = 1.0e3 * fx%GV%m2_s_to_HZ_T ; st%Kd_lay(:,:,2:3) = 1.0e3 * fx%GV%m2_s_to_HZ_T
@@ -894,6 +1171,40 @@ subroutine test_bulk_thin_layer(error)
   call test_fixture_end(fx)
 end subroutine test_bulk_thin_layer
 
+!> With a bulk mixed layer of one mixed and one buffer layer and the unevenly spaced densities of
+!! test_uneven_stratification, the interior layer below kb = 3 entrains ea(4) = dsp1_ds(4) eb(4) from above, with
+!! dsp1_ds(4) = (Rlay(5) - Rlay(4)) / (Rlay(4) - Rlay(3)) = 1.7.  The layer densities and reduced gravities of the
+!! shared vertical grid are changed for this test and restored at its end.
+subroutine test_bulk_uneven(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(entrain_diffusive_CS) :: CS ! The control structure
+  type(ed_state), target :: st ! The state
+  real, allocatable :: Rlay_save(:)   ! The saved layer densities [R ~> kg m-3]
+  real, allocatable :: gprime_save(:) ! The saved reduced gravities [L2 Z-1 T-2 ~> m s-2]
+  real :: r ! The density difference ratio dsp1_ds(4) [nondim]
+  integer :: nkml_s, nkmb_s ! The saved numbers of layers
+  integer :: i, j
+
+  call test_fixture_init(fx, "ed_bulk_uneven", base_lines)
+  call set_densities(error, fx, [0.0, 0.3, 0.6, 1.0, 1.7], Rlay_save, gprime_save)
+  call set_bulk(fx, 1, 2, nkml_s, nkmb_s)
+  call init_ed(fx, CS)
+  call set_up_bulk_state(fx, st, Kd_mks_ref, 2)
+  call run_ed(fx, st, CS, use_tv=.true.)
+  i = fx%G%isc ; j = fx%G%jsc
+  call check_bulk_basics(error, fx, st, 2, "bulk with uneven stratification")
+  call check(error, st%kb(i,j), 3, more="kb is the first interior layer")
+  call check(error, st%eb(i,j,4) > 0.0, .true., more="the layer below kb entrains from below")
+  r = (fx%GV%Rlay(5) - fx%GV%Rlay(4)) / (fx%GV%Rlay(4) - fx%GV%Rlay(3))
+  call check_real(error, st%ea(i,j,4) / st%eb(i,j,4), r, rel=.true., thr=1.0e-9, &
+                  more="ea(k) = dsp1_ds(k) eb(k) below kb for uneven stratification")
+  call restore_bulk(fx, nkml_s, nkmb_s)
+  call restore_densities(fx, Rlay_save, gprime_save)
+  call clean_up_state(st)
+  call test_fixture_end(fx)
+end subroutine test_bulk_uneven
+
 !> A very large diffusivity with a bulk mixed layer, with no iterations allowed, and with thin interior layers,
 !! exercises the limits on the fluxes
 subroutine test_bulk_large_kd(error)
@@ -926,14 +1237,19 @@ subroutine test_bulk_large_kd(error)
   call test_fixture_end(fx)
 end subroutine test_bulk_large_kd
 
-!> With a bulk mixed layer, a layer below the first interior layer that is lighter than its target density entrains
-!! more from below, and so does the first interior layer
+!> With a bulk mixed layer, a layer below the first interior layer kb = 3 that is lighter than its target density
+!! entrains more from below and less from above, by F_cor = h (Rlay(k) - R) / (Rlay(k+1) - Rlay(k)), which is limited
+!! to 0.9 F(k) = 0.9 eb(k).  For a density 0.05 kg m-3 off the target the limit applies (F_cor would be 22 F), and for
+!! one 0.001 kg m-3 off it does not (0.44 F).  When layer kb itself is 0.1 kg m-3 lighter or heavier than its target,
+!! its entrainment from the buffer layer, ea(kb), is corrected by an amount that is limited to 0.9 ea(kb) in magnitude,
+!! which applies here in both directions.
 subroutine test_bulk_correction(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(entrain_diffusive_CS) :: CS ! The control structure
   type(ed_state), target :: st ! The state
-  real, allocatable :: eb0(:,:,:) ! The entrainment from below without a correction [H ~> m or kg m-2]
+  real, allocatable :: ea0(:,:,:), eb0(:,:,:) ! The entrainment without a correction [H ~> m or kg m-2]
+  real :: F_cor ! The expected correction of layer 4 without limits [H ~> m or kg m-2]
   integer :: nkml_s, nkmb_s ! The saved numbers of layers
   integer :: i, j, n
 
@@ -942,19 +1258,34 @@ subroutine test_bulk_correction(error)
   call init_ed(fx, CS)
   call set_up_bulk_state(fx, st, Kd_mks_ref, 2)
   call run_ed(fx, st, CS, use_tv=.true.)
+  allocate(ea0, mold=st%ea) ; ea0(:,:,:) = st%ea(:,:,:)
   allocate(eb0, mold=st%eb) ; eb0(:,:,:) = st%eb(:,:,:)
   i = fx%G%isc ; j = fx%G%jsc
   ! Layer 4 lighter than its target by 0.05 kg m-3.
   call set_layer_density(fx, st, 4, 1036.45)
   call run_ed(fx, st, CS, use_tv=.true.)
   call check_bulk_basics(error, fx, st, 2, "bulk with a light interior layer")
-  call check(error, st%eb(i,j,4) > eb0(i,j,4), .true., more="a light layer entrains more from below")
-  ! The first interior layer too light, and too heavy.
+  call check_real(error, (st%eb(i,j,4) - eb0(i,j,4)) / eb0(i,j,4), 0.9, rel=.true., thr=1.0e-9, &
+                  more="the correction of a light layer below kb is limited to 0.9 F")
+  call check_real(error, (ea0(i,j,4) - st%ea(i,j,4)) / eb0(i,j,4), 0.9, rel=.true., thr=1.0e-9, &
+                  more="ea of a light layer below kb changes by 0.9 F times dsp1_ds = 1")
+  ! Layer 4 lighter than its target by 0.001 kg m-3.
+  call set_layer_density(fx, st, 4, 1036.499)
+  call run_ed(fx, st, CS, use_tv=.true.)
+  call check_bulk_basics(error, fx, st, 2, "bulk with a slightly light interior layer")
+  F_cor = st%h(i,j,4) * ((0.001*fx%US%kg_m3_to_R) / (fx%GV%Rlay(5) - fx%GV%Rlay(4)))
+  call check_real(error, (st%eb(i,j,4) - eb0(i,j,4)) / F_cor, 1.0, rel=.true., thr=1.0e-8, &
+                  more="a small correction below kb is h (Rlay(k) - R) / (Rlay(k+1) - Rlay(k))")
+  call check_real(error, (ea0(i,j,4) - st%ea(i,j,4)) / F_cor, 1.0, rel=.true., thr=1.0e-8, &
+                  more="a small correction below kb reduces ea by the same amount")
+  ! The first interior layer too light, and too heavy: ea(kb) is corrected by -0.9 and +0.9 times itself.
   do n=1,2
     call set_layer_density(fx, st, 4, 1036.5)
     call set_layer_density(fx, st, 3, merge(1035.9, 1036.1, n==1))
     call run_ed(fx, st, CS, use_tv=.true.)
     call check_bulk_basics(error, fx, st, 2, "bulk with a layer kb that is off its target density")
+    call check_real(error, st%ea(i,j,3) / ea0(i,j,3), merge(0.1, 1.9, n==1), rel=.true., thr=1.0e-9, &
+                    more="the correction of ea(kb) is limited to 0.9 ea(kb)")
   enddo
   call restore_bulk(fx, nkml_s, nkmb_s)
   call clean_up_state(st)

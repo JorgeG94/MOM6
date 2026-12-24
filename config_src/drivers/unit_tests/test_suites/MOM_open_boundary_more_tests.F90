@@ -48,7 +48,7 @@ implicit none ; private
 
 #include <MOM_memory.h>
 
-public :: collect_tests, collect_turned_tests
+public :: collect_tests, collect_turned_tests, collect_known_bug_tests
 
 !> The parameters of four segments with radiation and oblique conditions, with temperature and salinity given by
 !! value, for the tests of the reservoirs: west and south are Orlanski and east and north are oblique.
@@ -106,6 +106,7 @@ subroutine collect_tests(testsuite)
   testsuite = [ &
     new_unittest("oblique radiation of the tangential velocity and its gradient", test_oblique_tangential), &
     new_unittest("oblique radiation with a gradient along the boundary", test_oblique_gradient), &
+    new_unittest("oblique radiation with curvature along the boundary on all four sides", test_oblique_curved), &
     new_unittest("radiation rates that are filtered in time, and the restart copies", test_radiation_filtered), &
     new_unittest("thickness reservoirs relax toward the interior and the boundary values", &
                  test_thickness_reservoirs), &
@@ -114,6 +115,7 @@ subroutine collect_tests(testsuite)
     new_unittest("cells outside a box of boundaries are masked", test_mask_box), &
     new_unittest("segment data are rotated by single quarter turns", test_rotated_data), &
     new_unittest("tidal constituents given by value", test_tides), &
+    new_unittest("two tidal constituents from a file", test_tide_file), &
     new_unittest("the negligible thicknesses of the remapping depend on the vertical coordinate", &
                  test_remap_neglect), &
     new_unittest("segment data from a file is interpolated in time and remapped", test_file_data), &
@@ -129,8 +131,20 @@ subroutine collect_turned_tests(testsuite)
 
   testsuite = [ &
     new_unittest("segment data from a file are rotated for a grid that has been turned", test_file_data_turned), &
-    new_unittest("temperature on southern and salinity on eastern segments from files", test_file_tracers) ]
+    new_unittest("temperature on southern and salinity on eastern segments from files", test_file_tracers), &
+    new_unittest("tidal amplitudes and DVDX from files are rotated for a grid that has been turned", &
+                 test_tide_file_turned) ]
 end subroutine collect_turned_tests
+
+!> Collect the tests that fail because of known bugs in the open boundary code, which are run by a driver of their own
+!! so that the other drivers pass
+subroutine collect_known_bug_tests(testsuite)
+  type(unittest_type), allocatable, intent(out) :: testsuite(:) !< The tests in this suite
+
+  testsuite = [ &
+    new_unittest("the thickness reservoirs do not depend on the length scales of the tracers", &
+                 test_thickness_reservoirs_tracer_scales) ]
+end subroutine collect_known_bug_tests
 
 !> Oblique radiation, and nudging, of the tangential velocity and its normal gradient.  For velocity profiles that
 !! are uniform along the boundary the gradients along the boundary vanish, so the oblique radiation reduces to
@@ -187,12 +201,19 @@ subroutine test_oblique_tangential(error)
         u_old(:,1+jo,k) = s*(at + ratio_in_layer(k)*d) ; u_old(:,2+jo,k) = s*(at - d + ratio_in_layer(k)*d)
       endif
     enddo
+    ! The nudged gradient is only allocated for segments with NUDGED_GRAD, which case 2 does not have.
     do n=1,4
       do k=1,5
         cs%OBC%segment(n)%nudged_tangential_vel(:,:,k) = (7.0 + k)*s
-        cs%OBC%segment(n)%nudged_tangential_grad(:,:,k) = 2.0e-6*(1.0 + k)*fx%US%T_to_s
       enddo
+      if (allocated(cs%OBC%segment(n)%nudged_tangential_grad)) then
+        do k=1,5
+          cs%OBC%segment(n)%nudged_tangential_grad(:,:,k) = 2.0e-6*(1.0 + k)*fx%US%T_to_s
+        enddo
+      endif
     enddo
+    if (n0 == 2) call check(error, allocated(cs%OBC%segment(3)%nudged_tangential_grad), .false., &
+                            more="no nudged gradient is allocated without NUDGED_GRAD")
     call radiation_open_bdry_conds(cs%OBC, u_new, u_old, v_new, v_old, fx%G, fx%GV, fx%US, 86400.0*fx%US%s_to_T)
     do n=n_first,merge(2, 4, n0 == 1)
       do k=1,5
@@ -300,160 +321,417 @@ subroutine test_oblique_gradient(error)
   enddo
 end subroutine test_oblique_gradient
 
+!> The parameters of four segments with oblique radiation of the normal and tangential velocities and the gradient,
+!! with the southern and northern segments in the interior (J = 1 and J = 5) rather than on the walls, so that the
+!! gradients along all four segments are not masked.  The radiation rates are not filtered in time.
+character(len=100) function curved_segments(n)
+  integer, intent(in) :: n !< The line, from 1 to 6
+
+  select case (n)
+    case (1) ; curved_segments = 'OBC_NUMBER_OF_SEGMENTS = 4'
+    case (2) ; curved_segments = 'OBC_SEGMENT_001 = "I=0,J=N:0,OBLIQUE,OBLIQUE_TAN,OBLIQUE_GRAD"'
+    case (3) ; curved_segments = 'OBC_SEGMENT_002 = "I=N,J=0:N,OBLIQUE,OBLIQUE_TAN,OBLIQUE_GRAD"'
+    case (4) ; curved_segments = 'OBC_SEGMENT_003 = "J=1,I=0:N,OBLIQUE,OBLIQUE_TAN,OBLIQUE_GRAD"'
+    case (5) ; curved_segments = 'OBC_SEGMENT_004 = "J=5,I=N:0,OBLIQUE,OBLIQUE_TAN,OBLIQUE_GRAD"'
+    case default ; curved_segments = 'OBC_RAD_VEL_WT = 1.0'
+  end select
+end function curved_segments
+
+!> A velocity of the arrays u and v in the coordinates of one of the segments of curved_segments: side 1 to 4 is
+!! the western (I = 0), eastern (I = 8), southern (J = 1) and northern (J = 5) segment.  If normal is true this is
+!! the velocity normal to the segment at the face d faces inward from the boundary face (d = 0) in the row or
+!! column of faces m (the global index along the segment); otherwise it is the tangential velocity at node m (the
+!! global index of the node) in the d-th column or row of tangential velocity points inward, with d = 0 for the one
+!! next to the boundary that the radiation of the tangential velocity uses as the value at the boundary.
+real function seg_vel(fx, u, v, side, normal, d, m, k)
+  type(test_fixture_type), intent(in) :: fx !< The model setup
+  real, intent(in) :: u(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke) !< Zonal velocity [L T-1 ~> m s-1]
+  real, intent(in) :: v(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,fx%GV%ke) !< Meridional velocity [L T-1 ~> m s-1]
+  integer, intent(in) :: side   !< The segment, 1 to 4 for west, east, south and north
+  logical, intent(in) :: normal !< True for the normal velocity, false for the tangential velocity
+  integer, intent(in) :: d      !< The distance inward from the boundary, in faces or columns of points
+  integer, intent(in) :: m      !< The global index along the segment, of a face or a node
+  integer, intent(in) :: k      !< The layer
+  integer :: io, jo
+
+  io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
+  if (normal) then
+    select case (side)
+      case (1) ; seg_vel = u(io+d,m+jo,k)
+      case (2) ; seg_vel = u(8+io-d,m+jo,k)
+      case (3) ; seg_vel = v(m+io,1+jo+d,k)
+      case default ; seg_vel = v(m+io,5+jo-d,k)
+    end select
+  else
+    select case (side)
+      case (1) ; seg_vel = v(1+io+d,m+jo,k)
+      case (2) ; seg_vel = v(8+io-d,m+jo,k)
+      case (3) ; seg_vel = u(m+io,2+jo+d,k)
+      case default ; seg_vel = u(m+io,5+jo-d,k)
+    end select
+  endif
+end function seg_vel
+
+!> The coefficients of the oblique radiation at one point in the coordinates of a segment, from the change in time
+!! dt_chg and the inward change d_chg of the value at the first point inside, and the changes lo and hi of that
+!! value along the boundary on the side of lower and higher indices: the change along the boundary is lo if
+!! dt_chg (lo + hi) is positive (the upwind side for the flow along the boundary), hi if it is negative and zero if
+!! it is zero; on inflow (dt_chg d_chg negative) dt_chg is taken to be zero; and the denominator cff is the sum of
+!! the squares of the space changes, the normal coefficient rx is dt_chg d_chg (at most cff) and the coefficient
+!! along the boundary ry is dt_chg times the change along the boundary, between -cff and cff.
+subroutine oblique_coefs(dt_chg, d_chg, lo, hi, eps, rx, ry, cff)
+  real, intent(in)  :: dt_chg !< The old value less the new value at the first point inside [L T-1 ~> m s-1]
+  real, intent(in)  :: d_chg  !< The value at the first point inside less that at the second [L T-1 ~> m s-1]
+  real, intent(in)  :: lo     !< The change along the boundary toward lower indices [L T-1 ~> m s-1]
+  real, intent(in)  :: hi     !< The change along the boundary toward higher indices [L T-1 ~> m s-1]
+  real, intent(in)  :: eps    !< The smallest denominator [L2 T-2 ~> m2 s-2]
+  real, intent(out) :: rx     !< The normal coefficient [L2 T-2 ~> m2 s-2]
+  real, intent(out) :: ry     !< The coefficient along the boundary [L2 T-2 ~> m2 s-2]
+  real, intent(out) :: cff    !< The denominator [L2 T-2 ~> m2 s-2]
+  real :: dt_out, d_along ! The time change on outflow and the change along the boundary [L T-1 ~> m s-1]
+
+  d_along = 0.0
+  if (dt_chg*(lo + hi) > 0.0) then ; d_along = lo
+  elseif (dt_chg*(lo + hi) < 0.0) then ; d_along = hi ; endif
+  dt_out = dt_chg ; if (dt_chg*d_chg < 0.0) dt_out = 0.0
+  cff = max(d_chg**2 + d_along**2, eps)
+  rx = min(dt_out*d_chg, cff)
+  ry = min(cff, max(dt_out*d_along, -cff))
+end subroutine oblique_coefs
+
+!> The value at the boundary given by oblique radiation with the coefficients of oblique_coefs, from the value b
+!! at the boundary and a at the first point inside, and the changes lo and hi of the value at the boundary along it
+!! on the side of lower and higher indices, of which the upwind one is taken from the sign of ry.
+real function oblique_value(rx, ry, cff, b, a, lo, hi)
+  real, intent(in) :: rx  !< The normal coefficient [L2 T-2 ~> m2 s-2]
+  real, intent(in) :: ry  !< The coefficient along the boundary [L2 T-2 ~> m2 s-2]
+  real, intent(in) :: cff !< The denominator [L2 T-2 ~> m2 s-2]
+  real, intent(in) :: b   !< The value at the boundary [A]
+  real, intent(in) :: a   !< The value at the first point inside [A]
+  real, intent(in) :: lo  !< The change of b toward lower indices along the boundary [A]
+  real, intent(in) :: hi  !< The change of b toward higher indices along the boundary [A]
+
+  oblique_value = ((cff*b + rx*a) - (max(ry, 0.0)*lo + min(ry, 0.0)*hi)) / (cff + rx)
+end function oblique_value
+
+!> Oblique radiation of the normal velocity, the tangential velocity and its gradient on all four sides, for
+!! velocities that are curved along the boundaries and whose differences normal to the boundaries and in time
+!! vary along them, so that the terms of the advection along the boundary differ from zero and depend on which
+!! side is upwind.  The velocities are quadratic in the global indices x and y, with the vertex of the curvature
+!! along each boundary inside the segment, so that the flow along the boundary changes direction, and the old
+!! values differ by an amount that has a different sign and size in each layer, so that there are outflows (some
+!! at the limit of the normal coefficient), inflows and a layer without change in time.  The expected values
+!! follow from the oblique formulas, written in the coordinates of each segment (oblique_coefs and oblique_value)
+!! and applied to the values that the test put in the arrays.  The tangential gradient on a western or southern
+!! segment has the sign of the x or y direction, so it is minus the inward difference.  The test is run for both
+!! signs of the curvature, and the points where each side was upwind are counted, so that the test fails if it
+!! does not try both.
+subroutine test_oblique_curved(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx
+  type(obc_case) :: cs
+  real, allocatable :: u_new(:,:,:), u_old(:,:,:), v_new(:,:,:), v_old(:,:,:) ! Velocities [L T-1 ~> m s-1]
+  real, allocatable :: u_in(:,:,:), v_in(:,:,:) ! Copies of the new velocities before the call [L T-1 ~> m s-1]
+  real :: s ! The scaling of velocities [L T-1 s m-1 ~> 1]
+  real :: sg ! The sign of the curvature [nondim]
+  real :: x, y ! Global indices of a point [nondim]
+  real :: eps ! The smallest denominator of the oblique radiation [L2 T-2 ~> m2 s-2]
+  real :: Idx ! The inverse of the grid spacing [L-1 ~> m-1]
+  real :: rx, ry, cff ! The oblique coefficients [L2 T-2 ~> m2 s-2]
+  real :: b(0:2,-1:1), bo ! Values in the coordinates of a segment, at three distances in and three positions
+                          ! along the boundary, and the old value at the first point inside [L T-1 ~> m s-1]
+  real :: gr(0:1,-1:1) ! Tangential gradients in the coordinates of a segment [T-1 ~> s-1]
+  real :: exp_n(5), exp_t(5), exp_g(5), got_n(5), got_t(5), got_g(5) ! Expected and actual values [m s-1] or [s-1]
+  real :: ca, cb, cc, cq, ce, cr ! The coefficients of the velocity in a layer [m s-1]
+  real, parameter :: rt_u(5) = [0.5, 3.0, -1.0, 0.0, 0.25]  ! The time change of u in each layer [nondim]
+  real, parameter :: rt_v(5) = [-0.6, 0.4, 2.5, 0.0, -0.3]  ! The time change of v in each layer [nondim]
+  real, parameter :: sgn(4) = [-1.0, 1.0, -1.0, 1.0] ! The sign of the inward direction relative to x or y [nondim]
+  integer :: n_up(4,2,2) ! The number of points where the side of lower (1) or higher (2) indices along the
+                         ! boundary was upwind, for each side and for the normal (1) and tangential (2) velocity
+  integer :: io, jo, i, j, k, side, m, d, dm, pass, m_end(4), up
+  character(len=100) :: params(6)
+  character(len=1), parameter :: side_name(4) = ['W', 'E', 'S', 'N']
+
+  do i=1,6 ; params(i) = curved_segments(i) ; enddo
+  n_up(:,:,:) = 0
+  do pass=1,2
+    sg = merge(1.0, -1.0, pass == 1)
+    call begin_case(fx, "obc_oblique_curved", params, cs)
+    s = fx%US%m_s_to_L_T ; io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
+    eps = 1.0e-20*s**2 ; Idx = 1.0 / (1.0e5*fx%US%m_to_L)
+    call check_real(error, cs%OBC%rx_max, 1.0, thr=0.0, more="the oblique normal coefficient is at most cff")
+    allocate(u_new(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke), u_old(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,5))
+    allocate(v_new(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,fx%GV%ke), v_old(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,5))
+    do k=1,fx%GV%ke
+      ca = 1.0 + 0.2*k ; cb = 0.3 + 0.05*k ; cc = sg*(0.02 + 0.01*k) ; cq = sg*(0.03 + 0.005*k)
+      ce = 0.01*(k - 2) ; cr = rt_u(k)
+      do j=fx%G%jsd,fx%G%jed ; do i=fx%G%IsdB,fx%G%IedB
+        x = real(i - io) ; y = real(j - jo)
+        u_new(i,j,k) = s*((ca + cb*x) + ((cc*(x - 4.3)**2 + cq*(y - 3.4)**2) + ce*x*y))
+        u_old(i,j,k) = u_new(i,j,k) + s*cr*((cb + ce*y) + 0.05*x)
+      enddo ; enddo
+      ca = -0.5 + 0.1*k ; cb = -0.25 - 0.04*k ; cc = sg*(0.025 + 0.008*k) ; cq = sg*(0.015 + 0.006*k)
+      ce = 0.012*(3 - k) ; cr = rt_v(k)
+      do j=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied
+        x = real(i - io) ; y = real(j - jo)
+        v_new(i,j,k) = s*((ca + cb*y) + ((cc*(y - 3.3)**2 + cq*(x - 4.6)**2) + ce*x*y))
+        v_old(i,j,k) = v_new(i,j,k) + s*cr*((cb + ce*x) + 0.05*y)
+      enddo ; enddo
+    enddo
+    ! The velocities that the radiation uses, as the call changes u_new and v_new on the boundaries and in the halos
+    allocate(u_in, source=u_new) ; allocate(v_in, source=v_new)
+    call radiation_open_bdry_conds(cs%OBC, u_new, u_old, v_new, v_old, fx%G, fx%GV, fx%US, 600.0*fx%US%s_to_T)
+
+    ! The faces and nodes that are checked are those whose stencils along the boundary are not at the walls
+    m_end = [6, 6, 8, 8]
+    do side=1,4
+      associate (seg => cs%OBC%segment(side))
+        call check(error, seg%oblique .and. seg%oblique_tan .and. seg%oblique_grad, .true., &
+                   more=side_name(side)//": oblique radiation of all three components")
+        ! The normal velocity at the faces m away from the ends of the segment
+        do m=2,m_end(side)-1
+          do k=1,5
+            do d=0,2 ; do dm=-1,1
+              b(d,dm) = seg_vel(fx, u_in, v_in, side, .true., d, m+dm, k)
+            enddo ; enddo
+            bo = seg_vel(fx, u_old, v_old, side, .true., 1, m, k)
+            call oblique_coefs(bo - b(1,0), b(1,0) - b(2,0), b(1,0) - b(1,-1), b(1,1) - b(1,0), eps, rx, ry, cff)
+            exp_n(k) = oblique_value(rx, ry, cff, b(0,0), b(1,0), b(0,0) - b(0,-1), b(0,1) - b(0,0))
+            if (ry /= 0.0) then ; up = merge(1, 2, ry > 0.0) ; n_up(side,1,up) = n_up(side,1,up) + 1 ; endif
+          enddo
+          if (seg%is_E_or_W) then ; got_n(:) = seg%normal_vel(seg%HI%IsdB,m+jo,:)
+          else ; got_n(:) = seg%normal_vel(m+io,seg%HI%JsdB,:) ; endif
+          call check_real_array(error, got_n*fx%US%L_T_to_m_s, exp_n*fx%US%L_T_to_m_s, thr=1.0e-12, &
+                                more=side_name(side)//" oblique normal velocity with curvature along the boundary")
+        enddo
+        ! The tangential velocity and its gradient at the nodes between the ends of the segment
+        do m=1,m_end(side)-1
+          do k=1,5
+            do d=0,2 ; do dm=-1,1
+              b(d,dm) = seg_vel(fx, u_in, v_in, side, .false., d, m+dm, k)
+            enddo ; enddo
+            do d=0,1 ; do dm=-1,1
+              gr(d,dm) = sgn(side) * (b(d,dm) - b(d+1,dm)) * Idx
+            enddo ; enddo
+            bo = seg_vel(fx, u_old, v_old, side, .false., 0, m, k)
+            call oblique_coefs(bo - b(0,0), b(0,0) - b(1,0), b(1,0) - b(1,-1), b(1,1) - b(1,0), eps, rx, ry, cff)
+            exp_t(k) = oblique_value(rx, ry, cff, b(0,0), b(1,0), b(0,0) - b(0,-1), b(0,1) - b(0,0))
+            exp_g(k) = oblique_value(rx, ry, cff, gr(0,0), gr(1,0), gr(0,0) - gr(0,-1), gr(0,1) - gr(0,0))
+            if (ry /= 0.0) then ; up = merge(1, 2, ry > 0.0) ; n_up(side,2,up) = n_up(side,2,up) + 1 ; endif
+          enddo
+          if (seg%is_E_or_W) then
+            got_t(:) = seg%tangential_vel(seg%HI%IsdB,m+jo,:) ; got_g(:) = seg%tangential_grad(seg%HI%IsdB,m+jo,:)
+          else
+            got_t(:) = seg%tangential_vel(m+io,seg%HI%JsdB,:) ; got_g(:) = seg%tangential_grad(m+io,seg%HI%JsdB,:)
+          endif
+          call check_real_array(error, got_t*fx%US%L_T_to_m_s, exp_t*fx%US%L_T_to_m_s, thr=1.0e-12, &
+                                more=side_name(side)//" oblique tangential velocity with curvature along the boundary")
+          call check_real_array(error, got_g*fx%US%s_to_T, exp_g*fx%US%s_to_T, thr=1.0e-17, &
+                                more=side_name(side)//" oblique tangential gradient with curvature along the boundary")
+        enddo
+      end associate
+    enddo
+    deallocate(u_new, u_old, v_new, v_old, u_in, v_in)
+    call end_case(fx, cs)
+  enddo
+  do side=1,4 ; do d=1,2
+    call check(error, min(n_up(side,d,1), n_up(side,d,2)) > 0, .true., &
+               more=side_name(side)//": the test has points with flow along the boundary in both directions")
+  enddo ; enddo
+end subroutine test_oblique_curved
+
 !> The thickness reservoirs of the segments are set to the interior thicknesses when they are filled, and are then
 !! updated in the same implicit way as the tracer reservoirs: with the exchange c, the reservoir R, the interior
 !! thickness h and the thickness h_e of the open boundary data, outflow gives (R + c h) / (1 + c) and inflow gives
-!! (R + |c| h_e) / (1 + |c|) for finite length scales.  With zero length scales for the tracers and an infinite one
-!! for the inflow of the thickness, outflow replaces the reservoir by h and inflow by h_e, and if the inflow length
-!! scale is zero (so the thickness reservoir is not changed on inflow) and the tracer scales are finite, inflow
-!! leaves the reservoir as it was.  The restart arrays hold the reservoirs with the scaling that the segments hold.
+!! (R + |c| h_e) / (1 + |c|), with c the distance moved through the face over the length scale of outflow or inflow
+!! (OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_OUT and _IN), for finite length scales.  If the inflow length scale is zero the
+!! thickness reservoir is not changed on inflow.  The descriptions of these two parameters say the opposite (restoring
+!! to the external values on outflow and to the interior values on inflow); this test follows the code and the tracer
+!! reservoirs, and the descriptions are reported as #290.  The restart arrays hold the reservoirs
+!! divided by the scale of h_Reg (#149).  The fluxes are the distance times the interior thickness and the length
+!! of the face, dy on the eastern and western segments and dx on the others; the other spacings of the faces (dx at u
+!! faces and dy at v faces) are set to 170 km for this test so that using them in place of the length of a face
+!! would be seen.
+!!
+!! This is done with finite length scales for the tracers.  With length scales of zero for the tracers (their
+!! default) the thickness reservoirs are instead replaced at once by the interior or external thickness, whatever
+!! the length scales of the thickness; that case is in collect_known_bug_tests (#289).
 subroutine test_thickness_reservoirs(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call check_thickness_reservoirs(error, 1)
+  call check_thickness_reservoirs(error, 3)
+end subroutine test_thickness_reservoirs
+
+!> The thickness reservoirs do not depend on the length scales of the tracer reservoirs: with tracer length scales of
+!! zero, a thickness length scale of 1000 m for outflow and none for inflow give the same results as with tracer
+!! length scales of 5000 m (the "frozen" case of test_thickness_reservoirs): outflow relaxes the reservoir toward the
+!! interior thickness over 1000 m and inflow leaves it as it was.  The code replaces the reservoir by the interior
+!! thickness on outflow and by the external thickness on inflow, as it does for the tracers with zero length scales
+!! (#289), so this test fails.
+subroutine test_thickness_reservoirs_tracer_scales(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call check_thickness_reservoirs(error, 2)
+end subroutine test_thickness_reservoirs_tracer_scales
+
+!> The checks of test_thickness_reservoirs for one choice of the length scales: mode 1 has finite length scales for
+!! the tracers and for the outflow and inflow of the thickness, mode 3 has finite tracer scales and no thickness length
+!! scale for inflow, and mode 2 has that of mode 3 with zero length scales for the tracers.
+subroutine check_thickness_reservoirs(error, mode)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  integer, intent(in) :: mode !< The choice of the length scales, from 1 to 3
   type(test_fixture_type), target :: fx
   type(obc_state), target :: st
   type(ocean_OBC_type), pointer :: OBC ! The open boundaries
   real, allocatable :: uhr(:,:,:), vhr(:,:,:) ! The accumulated fluxes [H L2 ~> m3 or kg]
   real :: c, dir, lscale, r0, h_int, h_ext, expected ! Local values [m]
-  integer :: mode, n, m, k, io, jo, ii, I0, i, j
+  integer :: n, m, k, io, jo, ii, I0, i, j
   character(len=100) :: lines(4)
-  character(len=8), parameter :: mode_name(3) = [character(len=8) :: 'finite', 'instant', 'frozen']
+  character(len=8), parameter :: mode_name(3) = [character(len=8) :: 'finite', 'zero_tr', 'frozen']
   real, parameter :: l_out = 1000.0, l_in = 3000.0 ! The length scales of the outflow and inflow [m]
+  real, allocatable :: dxCu_save(:,:), dyCv_save(:,:) ! The spacings that are changed [L ~> m]
 
-  do mode=1,3
-    select case (mode)
-      case (1) ; lines = [character(len=100) :: 'OBC_TRACER_RESERVOIR_LENGTH_SCALE_OUT = 5000.0', &
-                          'OBC_TRACER_RESERVOIR_LENGTH_SCALE_IN = 5000.0', &
-                          'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_OUT = 1000.0', &
-                          'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_IN = 3000.0']
-      case (2) ; lines = [character(len=100) :: 'OBC_TRACER_RESERVOIR_LENGTH_SCALE_OUT = 0.0', &
-                          'OBC_TRACER_RESERVOIR_LENGTH_SCALE_IN = 0.0', &
-                          'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_OUT = 1000.0', &
-                          'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_IN = 0.0']
-      case (3) ; lines = [character(len=100) :: 'OBC_TRACER_RESERVOIR_LENGTH_SCALE_OUT = 5000.0', &
-                          'OBC_TRACER_RESERVOIR_LENGTH_SCALE_IN = 5000.0', &
-                          'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_OUT = 1000.0', &
-                          'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_IN = 0.0']
-    end select
-    call setup_obc_state(fx, st, "obc_hres_"//trim(mode_name(mode)), [character(len=100) :: data_segments, lines])
-    OBC => st%cs%OBC
-    io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
-    associate (G => fx%G, GV => fx%GV, US => fx%US)
-      call check(error, OBC%thickness_x_reservoirs_used .and. OBC%thickness_y_reservoirs_used, .true., &
-                 more=mode_name(mode)//": thickness reservoirs are used on both kinds of segment")
-      call check(error, allocated(OBC%h_res_x) .and. allocated(OBC%h_res_y), .true., &
-                 more=mode_name(mode)//": restart arrays of the thickness reservoirs")
-      call check(error, associated(OBC%segment(2)%h_Reg), .true., more=mode_name(mode)//": h_Reg is allocated")
-      call check(error, OBC%segment(2)%h_Reg%is_initialized, .false., more=mode_name(mode)//": not yet initialized")
+  select case (mode)
+    case (1) ; lines = [character(len=100) :: 'OBC_TRACER_RESERVOIR_LENGTH_SCALE_OUT = 5000.0', &
+                        'OBC_TRACER_RESERVOIR_LENGTH_SCALE_IN = 5000.0', &
+                        'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_OUT = 1000.0', &
+                        'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_IN = 3000.0']
+    case (2) ; lines = [character(len=100) :: 'OBC_TRACER_RESERVOIR_LENGTH_SCALE_OUT = 0.0', &
+                        'OBC_TRACER_RESERVOIR_LENGTH_SCALE_IN = 0.0', &
+                        'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_OUT = 1000.0', &
+                        'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_IN = 0.0']
+    case (3) ; lines = [character(len=100) :: 'OBC_TRACER_RESERVOIR_LENGTH_SCALE_OUT = 5000.0', &
+                        'OBC_TRACER_RESERVOIR_LENGTH_SCALE_IN = 5000.0', &
+                        'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_OUT = 1000.0', &
+                        'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_IN = 0.0']
+  end select
+  call setup_obc_state(fx, st, "obc_hres_"//trim(mode_name(mode)), ([character(len=100) :: data_segments, lines]))
+  OBC => st%cs%OBC
+  io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
+  allocate(dxCu_save, source=fx%G%dxCu) ; allocate(dyCv_save, source=fx%G%dyCv)
+  fx%G%dxCu(:,:) = 1.7e5*fx%US%m_to_L ; fx%G%dyCv(:,:) = 1.7e5*fx%US%m_to_L
+  associate (G => fx%G, GV => fx%GV, US => fx%US)
+    call check(error, OBC%thickness_x_reservoirs_used .and. OBC%thickness_y_reservoirs_used, .true., &
+               more=mode_name(mode)//": thickness reservoirs are used on both kinds of segment")
+    call check(error, allocated(OBC%h_res_x) .and. allocated(OBC%h_res_y), .true., &
+               more=mode_name(mode)//": restart arrays of the thickness reservoirs")
+    call check(error, associated(OBC%segment(2)%h_Reg), .true., more=mode_name(mode)//": h_Reg is allocated")
+    call check(error, OBC%segment(2)%h_Reg%is_initialized, .false., more=mode_name(mode)//": not yet initialized")
 
-      ! Before the reservoirs are initialized the restart arrays are set from the thicknesses of the segments
-      OBC%segment(2)%h_Reg%h(8+io,:,:) = 30.0 ; OBC%segment(3)%h_Reg%h(:,3+jo,:) = 40.0
-      call setup_OBC_thickness_reservoirs(G, GV, OBC)
-      call check_real(error, OBC%h_res_x(8+io,4+jo,2)*US%Z_to_m, 30.0, rel=.true., thr=1.0e-14, &
-                      more=mode_name(mode)//": the restart array of the east follows the thickness before filling")
-      call check_real(error, OBC%h_res_y(4+io,3+jo,3)*US%Z_to_m, 40.0, rel=.true., thr=1.0e-14, &
-                      more=mode_name(mode)//": the restart array of the south follows the thickness before filling")
+    ! Before the reservoirs are initialized the restart arrays are set from the thicknesses of the segments.  The
+    ! restart arrays hold the thicknesses divided by the scale of h_Reg, which does not give MKS units when the units
+    ! are rescaled (#149), so they are checked through that scale.
+    OBC%segment(2)%h_Reg%h(8+io,:,:) = 30.0 ; OBC%segment(3)%h_Reg%h(:,3+jo,:) = 40.0
+    call setup_OBC_thickness_reservoirs(G, GV, OBC)
+    call check_real(error, OBC%h_res_x(8+io,4+jo,2)*OBC%segment(2)%h_Reg%scale, 30.0, rel=.true., thr=1.0e-14, &
+                    more=mode_name(mode)//": the restart array of the east follows the thickness before filling")
+    call check_real(error, OBC%h_res_y(4+io,3+jo,3)*OBC%segment(3)%h_Reg%scale, 40.0, rel=.true., thr=1.0e-14, &
+                    more=mode_name(mode)//": the restart array of the south follows the thickness before filling")
 
-      ! The thicknesses of the interior vary with position, so that the cell that the reservoir uses is identified
-      do j=G%jsd,G%jed ; do i=G%isd,G%ied ; do k=1,GV%ke
-        st%h(i,j,k) = (100.0 + 10.0*k + 1.0*(i-io) + 0.1*(j-jo)) * GV%m_to_H
-      enddo ; enddo ; enddo
-      call fill_thickness_segments(G, GV, US, OBC, st%h)
-      call check(error, OBC%segment(1)%h_Reg%is_initialized, .true., more=mode_name(mode)//": initialized by filling")
-      call check_real(error, OBC%segment(1)%h_Reg%h(io,3+jo,2)*GV%H_to_m, 120.0 + 1.0 + 0.3, thr=1.0e-12, &
-                      more=mode_name(mode)//": h_Reg%h on the west uses the cell inside")
-      call check_real(error, OBC%segment(2)%h_Reg%h(8+io,5+jo,4)*GV%H_to_m, 140.0 + 8.0 + 0.5, thr=1.0e-12, &
-                      more=mode_name(mode)//": h_Reg%h on the east uses the cell inside")
-      call check_real(error, OBC%segment(3)%h_Reg%h(4+io,3+jo,1)*GV%H_to_m, 110.0 + 4.0 + 0.4, thr=1.0e-12, &
-                      more=mode_name(mode)//": h_Reg%h on the south (J=3) uses the cell inside")
-      call check_real(error, OBC%segment(4)%h_Reg%h(2+io,6+jo,5)*GV%H_to_m, 150.0 + 2.0 + 0.6, thr=1.0e-12, &
-                      more=mode_name(mode)//": h_Reg%h on the north uses the cell inside")
-      call check_real(error, OBC%segment(4)%h_Reg%h_res(2+io,6+jo,5), OBC%segment(4)%h_Reg%h(2+io,6+jo,5), &
-                      thr=0.0, more=mode_name(mode)//": the reservoir starts as the interior thickness")
+    ! The thicknesses of the interior vary with position, so that the cell that the reservoir uses is identified
+    do j=G%jsd,G%jed ; do i=G%isd,G%ied ; do k=1,GV%ke
+      st%h(i,j,k) = (100.0 + 10.0*k + 1.0*(i-io) + 0.1*(j-jo)) * GV%m_to_H
+    enddo ; enddo ; enddo
+    call fill_thickness_segments(G, GV, US, OBC, st%h)
+    call check(error, OBC%segment(1)%h_Reg%is_initialized, .true., more=mode_name(mode)//": initialized by filling")
+    call check_real(error, OBC%segment(1)%h_Reg%h(io,3+jo,2)*GV%H_to_m, 120.0 + 1.0 + 0.3, thr=1.0e-12, &
+                    more=mode_name(mode)//": h_Reg%h on the west uses the cell inside")
+    call check_real(error, OBC%segment(2)%h_Reg%h(8+io,5+jo,4)*GV%H_to_m, 140.0 + 8.0 + 0.5, thr=1.0e-12, &
+                    more=mode_name(mode)//": h_Reg%h on the east uses the cell inside")
+    call check_real(error, OBC%segment(3)%h_Reg%h(4+io,3+jo,1)*GV%H_to_m, 110.0 + 4.0 + 0.4, thr=1.0e-12, &
+                    more=mode_name(mode)//": h_Reg%h on the south (J=3) uses the cell inside")
+    call check_real(error, OBC%segment(4)%h_Reg%h(2+io,6+jo,5)*GV%H_to_m, 150.0 + 2.0 + 0.6, thr=1.0e-12, &
+                    more=mode_name(mode)//": h_Reg%h on the north uses the cell inside")
+    call check_real(error, OBC%segment(4)%h_Reg%h_res(2+io,6+jo,5), OBC%segment(4)%h_Reg%h(2+io,6+jo,5), &
+                    thr=0.0, more=mode_name(mode)//": the reservoir starts as the interior thickness")
 
-      ! The restart arrays follow the reservoirs, and the reservoirs follow the restart arrays
-      call setup_OBC_thickness_reservoirs(G, GV, OBC)
-      call check_real(error, OBC%h_res_x(io,3+jo,2)*US%Z_to_m, OBC%segment(1)%h_Reg%h_res(io,3+jo,2), rel=.true., &
-                      thr=1.0e-14, more=mode_name(mode)//": restart array of the reservoir on the west")
-      call check_real(error, OBC%h_res_y(5+io,6+jo,3)*US%Z_to_m, OBC%segment(4)%h_Reg%h_res(5+io,6+jo,3), &
-                      rel=.true., thr=1.0e-14, more=mode_name(mode)//": restart array of the reservoir on the north")
-      OBC%h_res_x(8+io,4+jo,5) = 7.0 ; OBC%h_res_y(3+io,3+jo,1) = 9.0
-      call copy_OBC_thickness_reservoirs(OBC, G, GV)
-      call check_real(error, OBC%segment(2)%h_Reg%h_res(8+io,4+jo,5), 7.0*US%Z_to_m, rel=.true., thr=1.0e-14, &
-                      more=mode_name(mode)//": the reservoir on the east is copied from the restart array")
-      call check_real(error, OBC%segment(3)%h_Reg%h_res(3+io,3+jo,1), 9.0*US%Z_to_m, rel=.true., thr=1.0e-14, &
-                      more=mode_name(mode)//": the reservoir on the south is copied from the restart array")
+    ! The restart arrays follow the reservoirs, and the reservoirs follow the restart arrays
+    call setup_OBC_thickness_reservoirs(G, GV, OBC)
+    call check_real(error, OBC%h_res_x(io,3+jo,2)*OBC%segment(1)%h_Reg%scale, &
+                    OBC%segment(1)%h_Reg%h_res(io,3+jo,2), rel=.true., &
+                    thr=1.0e-14, more=mode_name(mode)//": restart array of the reservoir on the west")
+    call check_real(error, OBC%h_res_y(5+io,6+jo,3)*OBC%segment(4)%h_Reg%scale, &
+                    OBC%segment(4)%h_Reg%h_res(5+io,6+jo,3), rel=.true., thr=1.0e-14, &
+                    more=mode_name(mode)//": restart array of the reservoir on the north")
+    OBC%h_res_x(8+io,4+jo,5) = 7.0 ; OBC%h_res_y(3+io,3+jo,1) = 9.0
+    call copy_OBC_thickness_reservoirs(OBC, G, GV)
+    call check_real(error, OBC%segment(2)%h_Reg%h_res(8+io,4+jo,5), 7.0*OBC%segment(2)%h_Reg%scale, rel=.true., &
+                    thr=1.0e-14, &
+                    more=mode_name(mode)//": the reservoir on the east is copied from the restart array")
+    call check_real(error, OBC%segment(3)%h_Reg%h_res(3+io,3+jo,1), 9.0*OBC%segment(3)%h_Reg%scale, rel=.true., &
+                    thr=1.0e-14, &
+                    more=mode_name(mode)//": the reservoir on the south is copied from the restart array")
 
-      ! The update of the dynamics data sets the external thickness from the interior, which is changed here
-      call read_OBC_dynamics_data(G, GV, US, OBC, st%tv, st%h, fx%Time)
-      call read_OBC_tracer_data(G, GV, US, OBC, fx%Time, st%h, st%tv)
-      call update_OBC_tracer_data(OBC)
-      call initialize_OBC_tracer_reservoirs(OBC)
-      st%h(:,:,:) = 200.0 * GV%m_to_H
-      call update_OBC_dynamics_data(G, GV, US, OBC, st%h, fx%Time)
-      call check_real(error, OBC%segment(1)%h_Reg%h(io,3+jo,2)*GV%H_to_m, 200.0, thr=1.0e-12, &
-                      more=mode_name(mode)//": the external thickness is the interior thickness")
-      do n=1,4
-        OBC%segment(n)%h_Reg%h(:,:,:) = 300.0 * GV%m_to_H
-        OBC%segment(n)%h_Reg%h_res(:,:,:) = 100.0 * GV%m_to_H
-      enddo
-      allocate(uhr(G%IsdB:G%IedB,G%jsd:G%jed,GV%ke), source=0.0)
-      allocate(vhr(G%isd:G%ied,G%JsdB:G%JedB,GV%ke), source=0.0)
-      do n=1,4
-        associate (seg => OBC%segment(n))
-          dir = 1.0 ; if ((seg%direction == OBC_DIRECTION_W) .or. (seg%direction == OBC_DIRECTION_S)) dir = -1.0
-          do k=1,GV%ke
-            c = exchange_in_layer(k)
-            lscale = l_out*US%m_to_L ; if (c < 0.0) lscale = l_in*US%m_to_L
-            if (seg%is_E_or_W) then
-              ii = seg%HI%isd
-              do m=1+jo,6+jo
-                uhr(seg%HI%IsdB,m,k) = dir*c*lscale*(st%h(ii,m,k) + GV%H_subroundoff)*G%dyCu(seg%HI%IsdB,m)
-              enddo
-            else
-              ii = seg%HI%jsd
-              do m=1+io,8+io
-                vhr(m,seg%HI%JsdB,k) = dir*c*lscale*(st%h(m,ii,k) + GV%H_subroundoff)*G%dxCv(m,seg%HI%JsdB)
-              enddo
-            endif
-          enddo
-        end associate
-      enddo
-      call update_segment_thickness_reservoirs(G, GV, uhr, vhr, st%h, OBC)
-      do n=1,4 ; do k=1,GV%ke
-        associate (seg => OBC%segment(n))
+    ! The update of the dynamics data sets the external thickness from the interior, which is changed here
+    call read_OBC_dynamics_data(G, GV, US, OBC, st%tv, st%h, fx%Time)
+    call read_OBC_tracer_data(G, GV, US, OBC, fx%Time, st%h, st%tv)
+    call update_OBC_tracer_data(OBC)
+    call initialize_OBC_tracer_reservoirs(OBC)
+    st%h(:,:,:) = 200.0 * GV%m_to_H
+    call update_OBC_dynamics_data(G, GV, US, OBC, st%h, fx%Time)
+    call check_real(error, OBC%segment(1)%h_Reg%h(io,3+jo,2)*GV%H_to_m, 200.0, thr=1.0e-12, &
+                    more=mode_name(mode)//": the external thickness is the interior thickness")
+    do n=1,4
+      OBC%segment(n)%h_Reg%h(:,:,:) = 300.0 * GV%m_to_H
+      OBC%segment(n)%h_Reg%h_res(:,:,:) = 100.0 * GV%m_to_H
+    enddo
+    allocate(uhr(G%IsdB:G%IedB,G%jsd:G%jed,GV%ke), source=0.0)
+    allocate(vhr(G%isd:G%ied,G%JsdB:G%JedB,GV%ke), source=0.0)
+    do n=1,4
+      associate (seg => OBC%segment(n))
+        dir = 1.0 ; if ((seg%direction == OBC_DIRECTION_W) .or. (seg%direction == OBC_DIRECTION_S)) dir = -1.0
+        do k=1,GV%ke
           c = exchange_in_layer(k)
-          r0 = 100.0 ; h_int = 200.0 ; h_ext = 300.0
-          select case (mode)
-            case (1)
-              if (c > 0.0) then ; expected = (r0 + c*h_int) / (1.0 + c)
-              else ; expected = (r0 - c*h_ext) / (1.0 - c) ; endif
-            case (2)
-              if (c > 0.0) then ; expected = h_int
-              else ; expected = h_ext ; endif
-            case default
-              if (c > 0.0) then ; expected = (r0 + c*h_int) / (1.0 + c)
-              else ; expected = r0 ; endif
-          end select
+          lscale = l_out*US%m_to_L ; if (c < 0.0) lscale = l_in*US%m_to_L
           if (seg%is_E_or_W) then
-            I0 = seg%HI%IsdB ; m = 2 + jo
-            call check_real(error, seg%h_Reg%h_res(I0,m,k)*GV%H_to_m, expected, rel=.true., thr=1.0e-10, &
-                            more=mode_name(mode)//": thickness reservoir of an east-west segment")
-            call check_real(error, OBC%h_res_x(I0,m,k)*US%Z_to_m, seg%h_Reg%h_res(I0,m,k), rel=.true., &
-                            thr=1.0e-14, more=mode_name(mode)//": restart array of the east-west thickness reservoirs")
+            ii = seg%HI%isd
+            do m=1+jo,6+jo
+              uhr(seg%HI%IsdB,m,k) = dir*c*lscale*(st%h(ii,m,k) + GV%H_subroundoff)*G%dyCu(seg%HI%IsdB,m)
+            enddo
           else
-            I0 = seg%HI%JsdB ; m = 3 + io
-            call check_real(error, seg%h_Reg%h_res(m,I0,k)*GV%H_to_m, expected, rel=.true., thr=1.0e-10, &
-                            more=mode_name(mode)//": thickness reservoir of a north-south segment")
-            call check_real(error, OBC%h_res_y(m,I0,k)*US%Z_to_m, seg%h_Reg%h_res(m,I0,k), rel=.true., &
-                            thr=1.0e-14, more=mode_name(mode)//": restart array of the north-south h reservoirs")
+            ii = seg%HI%jsd
+            do m=1+io,8+io
+              vhr(m,seg%HI%JsdB,k) = dir*c*lscale*(st%h(m,ii,k) + GV%H_subroundoff)*G%dxCv(m,seg%HI%JsdB)
+            enddo
           endif
-        end associate
-      enddo ; enddo
-      deallocate(uhr, vhr)
-    end associate
-    call end_obc_state(fx, st)
-  enddo
-end subroutine test_thickness_reservoirs
+        enddo
+      end associate
+    enddo
+    call update_segment_thickness_reservoirs(G, GV, uhr, vhr, st%h, OBC)
+    do n=1,4 ; do k=1,GV%ke
+      associate (seg => OBC%segment(n))
+        c = exchange_in_layer(k)
+        r0 = 100.0 ; h_int = 200.0 ; h_ext = 300.0
+        select case (mode)
+          case (1)
+            if (c > 0.0) then ; expected = (r0 + c*h_int) / (1.0 + c)
+            else ; expected = (r0 - c*h_ext) / (1.0 - c) ; endif
+          case default
+            if (c > 0.0) then ; expected = (r0 + c*h_int) / (1.0 + c)
+            else ; expected = r0 ; endif
+        end select
+        if (seg%is_E_or_W) then
+          I0 = seg%HI%IsdB ; m = 2 + jo
+          call check_real(error, seg%h_Reg%h_res(I0,m,k)*GV%H_to_m, expected, rel=.true., thr=1.0e-10, &
+                          more=mode_name(mode)//": thickness reservoir of an east-west segment")
+          call check_real(error, OBC%h_res_x(I0,m,k)*seg%h_Reg%scale, seg%h_Reg%h_res(I0,m,k), rel=.true., &
+                          thr=1.0e-14, more=mode_name(mode)//": restart array of the east-west thickness reservoirs")
+        else
+          I0 = seg%HI%JsdB ; m = 3 + io
+          call check_real(error, seg%h_Reg%h_res(m,I0,k)*GV%H_to_m, expected, rel=.true., thr=1.0e-10, &
+                          more=mode_name(mode)//": thickness reservoir of a north-south segment")
+          call check_real(error, OBC%h_res_y(m,I0,k)*seg%h_Reg%scale, seg%h_Reg%h_res(m,I0,k), rel=.true., &
+                          thr=1.0e-14, more=mode_name(mode)//": restart array of the north-south h reservoirs")
+        endif
+      end associate
+    enddo ; enddo
+    deallocate(uhr, vhr)
+  end associate
+  fx%G%dxCu(:,:) = dxCu_save(:,:) ; fx%G%dyCv(:,:) = dyCv_save(:,:)
+  deallocate(dxCu_save, dyCv_save)
+  call end_obc_state(fx, st)
+end subroutine check_thickness_reservoirs
 
 !> The average of a piecewise constant profile over the layers of a new grid, which is what remapping with
 !! piecewise constant reconstructions gives: each new layer takes the thickness-weighted mean of the parts of the old
@@ -531,7 +809,7 @@ subroutine test_radiation_filtered(error)
   real :: vel(5), grd(5), nrm(5), sgn(4) ! The expected velocity [m s-1] and gradient [s-1], normal velocity [m s-1]
   character(len=140) :: p(16) ! The parameters
   type(obc_state), target :: st
-  integer :: k, n, m, n0, n_opt, step, n_first, io, jo, nk
+  integer :: k, n, m, n0, n_opt, step, n_first, io, jo, nk, m_last
   logical :: orl ! True if the radiation is Orlanski
   character(len=1), parameter :: side(4) = ['W', 'E', 'S', 'N']
   character(len=80), parameter :: opts(2) = [character(len=80) :: &
@@ -596,21 +874,33 @@ subroutine test_radiation_filtered(error)
         nrm(k) = (ub + ce*a) / (1.0 + ce)
       enddo
       associate (seg => cs%OBC%segment(n))
-        do m=1,merge(5, 7, n0 == 1)
+        ! The tangential velocity at every node, including the corners at the ends of the segment, whose rates are
+        ! those of the faces next to them rather than the averages of two faces.  The oblique gradient is only
+        ! nudged at the ends, so it is checked inside them.
+        m_last = merge(6, 8, n0 == 1)
+        do m=0,m_last
           if (n0 == 1) then
             call check_real_array(error, seg%tangential_vel(seg%HI%IsdB,m+jo,:)*fx%US%L_T_to_m_s, vel, thr=1.0e-12, &
                                   more=side(n)//" tangential velocity of filtered radiation")
-            call check_real_array(error, seg%tangential_grad(seg%HI%IsdB,m+jo,:)*fx%US%s_to_T, grd, thr=1.0e-17, &
-                                  more=side(n)//" tangential gradient of filtered radiation")
-            call check_real_array(error, seg%normal_vel(seg%HI%IsdB,m+jo,:)*fx%US%L_T_to_m_s, nrm, thr=1.0e-12, &
-                                  more=side(n)//" normal velocity of filtered radiation")
+            if (orl .or. ((m > 0) .and. (m < m_last))) &
+              call check_real_array(error, seg%tangential_grad(seg%HI%IsdB,m+jo,:)*fx%US%s_to_T, grd, thr=1.0e-17, &
+                                    more=side(n)//" tangential gradient of filtered radiation")
           else
             call check_real_array(error, seg%tangential_vel(m+io,seg%HI%JsdB,:)*fx%US%L_T_to_m_s, vel, thr=1.0e-12, &
                                   more=side(n)//" tangential velocity of filtered radiation")
-            ! The nudging of the gradient of an oblique southern boundary is not checked (see test_oblique_tangential)
-            if (orl .or. (n /= 3)) &
+            ! The nudging of the gradient of an oblique southern boundary is not checked (see test_oblique_tangential
+            ! and #99).
+            if (orl .or. ((n /= 3) .and. (m > 0) .and. (m < m_last))) &
               call check_real_array(error, seg%tangential_grad(m+io,seg%HI%JsdB,:)*fx%US%s_to_T, grd, thr=1.0e-17, &
                                     more=side(n)//" tangential gradient of filtered radiation")
+          endif
+        enddo
+        ! The normal velocity at every face
+        do m=1,m_last
+          if (n0 == 1) then
+            call check_real_array(error, seg%normal_vel(seg%HI%IsdB,m+jo,:)*fx%US%L_T_to_m_s, nrm, thr=1.0e-12, &
+                                  more=side(n)//" normal velocity of filtered radiation")
+          else
             call check_real_array(error, seg%normal_vel(m+io,seg%HI%JsdB,:)*fx%US%L_T_to_m_s, nrm, thr=1.0e-12, &
                                   more=side(n)//" normal velocity of filtered radiation")
           endif
@@ -663,10 +953,11 @@ end subroutine test_radiation_filtered
 
 !> The profile in the layers that is set for each kind of array that is remapped, on segment n: temperature and
 !! salinity reservoirs (kinds 1 and 2), the thickness reservoir [m], the radiation rate [nondim], and the
-!! three oblique coefficients [m2 s-2].
-function old_profile(kind, n) result(p)
+!! three oblique coefficients [m2 s-2].  With uniform, every layer has the value of the third layer.
+function old_profile(kind, n, uniform) result(p)
   integer, intent(in) :: kind !< The kind of array, from 1 to 7
   integer, intent(in) :: n    !< The segment number
+  logical, optional, intent(in) :: uniform !< If present and true, the profile is uniform in the vertical
   real :: p(5) !< The values in each layer [various]
   integer :: k
 
@@ -681,25 +972,27 @@ function old_profile(kind, n) result(p)
       case default ; p(k) = 1.0 + 0.5*k + 0.01*n
     end select
   enddo
+  if (present(uniform)) then ; if (uniform) p(:) = p(3) ; endif
 end function old_profile
 
 !> Set the arrays of the segments that are remapped to the profiles of old_profile
-subroutine set_old_profiles(fx, OBC)
+subroutine set_old_profiles(fx, OBC, uniform)
   type(test_fixture_type), intent(in) :: fx !< The model setup
   type(ocean_OBC_type), pointer :: OBC !< The open boundaries
+  logical, intent(in) :: uniform !< If true, the profiles are uniform in the vertical
   real :: p(5) ! A profile [various]
   integer :: n, m, k
 
   do n=1,4
     associate (seg => OBC%segment(n))
       do m=1,2
-        p = old_profile(m, n)
+        p = old_profile(m, n, uniform)
         do k=1,5 ; seg%tr_Reg%Tr(m)%tres(:,:,k) = seg%tr_Reg%Tr(m)%scale * p(k) ; enddo
       enddo
-      p = old_profile(3, n)
+      p = old_profile(3, n, uniform)
       do k=1,5 ; seg%h_Reg%h_res(:,:,k) = p(k) * fx%GV%m_to_H ; enddo
       if (seg%radiation) then
-        p = old_profile(4, n)
+        p = old_profile(4, n, uniform)
         if (seg%is_E_or_W) then
           do k=1,5 ; seg%rx_norm_rad(:,:,k) = p(k) ; enddo
         else
@@ -707,9 +1000,9 @@ subroutine set_old_profiles(fx, OBC)
         endif
       endif
       if (seg%oblique) then
-        p = old_profile(5, n) ; do k=1,5 ; seg%rx_norm_obl(:,:,k) = p(k) ; enddo
-        p = old_profile(6, n) ; do k=1,5 ; seg%ry_norm_obl(:,:,k) = p(k) ; enddo
-        p = old_profile(7, n) ; do k=1,5 ; seg%cff_normal(:,:,k) = p(k) ; enddo
+        p = old_profile(5, n, uniform) ; do k=1,5 ; seg%rx_norm_obl(:,:,k) = p(k) ; enddo
+        p = old_profile(6, n, uniform) ; do k=1,5 ; seg%ry_norm_obl(:,:,k) = p(k) ; enddo
+        p = old_profile(7, n, uniform) ; do k=1,5 ; seg%cff_normal(:,:,k) = p(k) ; enddo
       endif
     end associate
   enddo
@@ -745,8 +1038,15 @@ end function seg_column
 !! constant remapping in every cell the result is the overlap average of the old values, which is worked out here
 !! for two new grids, one for the columns with an even index sum and its reverse for the others, so that using the
 !! wrong column would be seen.  A remapping with the default reconstruction conserves the integral of each profile
-!! and does not change a uniform profile, and remapping to the same grid does not change the reservoirs.  The restart
-!! arrays of the reservoirs and radiation rates follow the segment values.
+!! and does not change a uniform profile, and remapping to the same grid does not change the reservoirs.  After each
+!! remapping the restart arrays of the reservoirs (tres_x, tres_y, h_res_x and h_res_y), of the radiation rates
+!! (rx_normal on the west and ry_normal on the south) and of the oblique coefficients (rx_oblique_u, ry_oblique_u and
+!! cff_normal_u on the east and their v versions on the north) hold the values of the segments.
+!!
+!! The thickness reservoir is remapped as if it were a concentration, so that a uniform reservoir thickness is not
+!! changed when the layers are remapped to other thicknesses.  Whether that is intended is not clear (the source asks
+!! "Vertically remap the reservoir thicknesses?"), so the values of the remapped thickness reservoir are only checked
+!! for a remapping to the same grid, and its restart arrays are checked to follow it.
 subroutine test_remap_reservoirs(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -756,19 +1056,22 @@ subroutine test_remap_reservoirs(error)
   logical, allocatable :: pcm(:,:,:) ! True in cells that are remapped with piecewise constant reconstructions
   real :: base(5), expected(5), old(5), got(5) ! Profiles in layers [m] and [various]
   real :: hn(5), ho(5) ! The new and old thicknesses of a column [m]
-  integer :: n, kind, pos, k, io, jo, i, j, phase, p1, p2, ci, cj, nk
+  integer :: n, kind, pos, k, io, jo, i, j, phase, p1, p2, ci, cj, nk, Ib, Jb
   character(len=24), parameter :: kind_name(7) = [character(len=24) :: 'temperature reservoir', &
       'salinity reservoir', 'thickness reservoir', 'radiation rate', 'oblique x-rate', 'oblique y-rate', &
       'oblique denominator']
+  character(len=10), parameter :: phase_name(4) = [character(len=10) :: 'PCM', 'default', 'same grid', 'uniform']
 
-  call setup_obc_state(fx, st, "obc_remap", [character(len=100) :: radiating_segments, &
+  call setup_obc_state(fx, st, "obc_remap", ([character(len=100) :: radiating_segments, &
       'OBC_TRACER_RESERVOIR_LENGTH_SCALE_OUT = 5000.0', 'OBC_TRACER_RESERVOIR_LENGTH_SCALE_IN = 5000.0', &
-      'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_OUT = 1000.0', 'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_IN = 3000.0'])
+      'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_OUT = 1000.0', 'OBC_THICKNESS_RESERVOIR_LENGTH_SCALE_IN = 3000.0']))
   OBC => st%cs%OBC
   io = fx%G%isc - 1 ; jo = fx%G%jsc - 1 ; nk = fx%GV%ke
   base = [100.0, 150.0, 200.0, 250.0, 300.0]
   associate (G => fx%G, GV => fx%GV, US => fx%US)
     call check(error, OBC%gamma_uv < 1.0, .true., more="the radiation rates are filtered in time")
+    call check(error, OBC%segment(1)%radiation .and. OBC%segment(3)%radiation .and. OBC%segment(2)%oblique .and. &
+               OBC%segment(4)%oblique, .true., more="Orlanski segments on the west and south, oblique on the others")
     call fill_temp_salt_segments(G, GV, US, OBC, st%tv)
     call fill_thickness_segments(G, GV, US, OBC, st%h)
     call open_boundary_halo_update(G, OBC)
@@ -780,55 +1083,90 @@ subroutine test_remap_reservoirs(error)
     enddo ; enddo
     ho(:) = 200.0
 
-    do phase=1,3
-      call set_old_profiles(fx, OBC)
+    do phase=1,4
+      call set_old_profiles(fx, OBC, uniform=(phase == 4))
       select case (phase)
         case (1) ; call remap_OBC_fields(G, GV, st%h, h_new, OBC, PCM_cell=pcm)
-        case (2) ; call remap_OBC_fields(G, GV, st%h, h_new, OBC)
         case (3) ; call remap_OBC_fields(G, GV, st%h, st%h, OBC)
+        case default ; call remap_OBC_fields(G, GV, st%h, h_new, OBC)
       end select
       do n=1,4
         associate (seg => OBC%segment(n))
           if (seg%is_E_or_W) then ; p1 = seg%HI%jsd ; p2 = seg%HI%jed ; else ; p1 = seg%HI%isd ; p2 = seg%HI%ied ; endif
+          Ib = seg%HI%IsdB ; Jb = seg%HI%JsdB
           do kind=1,7
             if ((kind == 4) .and. (.not.seg%radiation)) cycle
             if ((kind >= 5) .and. (.not.seg%oblique)) cycle
+            ! The remapped thickness reservoir is only checked for the same grid (see above).
+            if ((kind == 3) .and. (phase /= 3)) cycle
             do pos=p1,p2
               if (seg%is_E_or_W) then ; ci = seg%HI%isd ; cj = pos ; else ; ci = pos ; cj = seg%HI%jsd ; endif
               hn = h_new(ci,cj,:)*GV%H_to_m
-              old = old_profile(kind, n) ; got = seg_column(fx, OBC, n, kind, pos)
-              if (phase == 1) then
-                expected = overlap_average(ho, old, hn)
-                call check_real_array(error, got, expected, thr=1.0e-10, &
-                                      more="piecewise constant remapping of the "//trim(kind_name(kind)))
-              elseif (phase == 2) then
-                call check_real(error, sum(hn*got), sum(ho*old), rel=.true., thr=1.0e-12, &
-                                more="remapping conserves the integral of the "//trim(kind_name(kind)))
-              else
-                call check_real_array(error, got, old, thr=1.0e-11, &
-                                      more="remapping to the same grid keeps the "//trim(kind_name(kind)))
-              endif
+              old = old_profile(kind, n, phase == 4) ; got = seg_column(fx, OBC, n, kind, pos)
+              select case (phase)
+                case (1)
+                  expected = overlap_average(ho, old, hn)
+                  call check_real_array(error, got, expected, thr=1.0e-10, &
+                                        more="piecewise constant remapping of the "//trim(kind_name(kind)))
+                case (2)
+                  call check_real(error, sum(hn*got), sum(ho*old), rel=.true., thr=1.0e-12, &
+                                  more="remapping conserves the integral of the "//trim(kind_name(kind)))
+                case (3)
+                  call check_real_array(error, got, old, thr=1.0e-11, &
+                                        more="remapping to the same grid keeps the "//trim(kind_name(kind)))
+                case default
+                  call check_real_array(error, got, old, thr=1.0e-11*maxval(abs(old)), &
+                                        more="remapping keeps a uniform "//trim(kind_name(kind)))
+              end select
             enddo
           enddo
-          ! The restart arrays hold the same reservoirs, with the scaling removed
-          if (phase == 1) then
-            do pos=p1,p2
-              do kind=1,2
-                if (seg%is_E_or_W) then
-                  call check_real_array(error, OBC%tres_x(seg%HI%IsdB,pos,:,kind), seg_column(fx, OBC, n, kind, pos), &
-                                        thr=1.0e-12, more="restart array of the remapped reservoir, east-west")
-                else
-                  call check_real_array(error, OBC%tres_y(pos,seg%HI%JsdB,:,kind), seg_column(fx, OBC, n, kind, pos), &
-                                        thr=1.0e-12, more="restart array of the remapped reservoir, north-south")
-                endif
-              enddo
+          ! The restart arrays hold the same values, with the scaling of the reservoirs removed
+          do pos=p1,p2
+            do kind=1,2
               if (seg%is_E_or_W) then
-                call check_real_array(error, OBC%h_res_x(seg%HI%IsdB,pos,:)*US%Z_to_m*GV%H_to_m, &
-                                      seg_column(fx, OBC, n, 3, pos), thr=1.0e-10, &
-                                      more="restart array of the thickness reservoir")
+                call check_real_array(error, OBC%tres_x(Ib,pos,:,kind), seg_column(fx, OBC, n, kind, pos), &
+                                      thr=1.0e-12, more=trim(phase_name(phase))//&
+                                      ": restart array of the remapped reservoir, east-west")
+              else
+                call check_real_array(error, OBC%tres_y(pos,Jb,:,kind), seg_column(fx, OBC, n, kind, pos), &
+                                      thr=1.0e-12, more=trim(phase_name(phase))//&
+                                      ": restart array of the remapped reservoir, north-south")
               endif
             enddo
-          endif
+            ! The restart arrays of the thickness hold the reservoirs divided by the scale of h_Reg, which does not
+            ! give MKS units when the units are rescaled (#149), so they are checked through that scale.
+            if (seg%is_E_or_W) then
+              call check_real_array(error, OBC%h_res_x(Ib,pos,:)*seg%h_Reg%scale*GV%H_to_m, &
+                                    seg_column(fx, OBC, n, 3, pos), thr=1.0e-10, &
+                                    more=trim(phase_name(phase))//": restart array of the east-west h reservoir")
+            else
+              call check_real_array(error, OBC%h_res_y(pos,Jb,:)*seg%h_Reg%scale*GV%H_to_m, &
+                                    seg_column(fx, OBC, n, 3, pos), thr=1.0e-10, &
+                                    more=trim(phase_name(phase))//": restart array of the north-south h reservoir")
+            endif
+            select case (n)
+              case (1)
+                call check_real_array(error, OBC%rx_normal(Ib,pos,:), seg%rx_norm_rad(Ib,pos,:), thr=0.0, &
+                                      more=trim(phase_name(phase))//": restart array of the west radiation rates")
+              case (2)
+                call check_real_array(error, OBC%rx_oblique_u(Ib,pos,:), seg%rx_norm_obl(Ib,pos,:), thr=0.0, &
+                                      more=trim(phase_name(phase))//": restart array of the east oblique x-rates")
+                call check_real_array(error, OBC%ry_oblique_u(Ib,pos,:), seg%ry_norm_obl(Ib,pos,:), thr=0.0, &
+                                      more=trim(phase_name(phase))//": restart array of the east oblique y-rates")
+                call check_real_array(error, OBC%cff_normal_u(Ib,pos,:), seg%cff_normal(Ib,pos,:), thr=0.0, &
+                                      more=trim(phase_name(phase))//": restart array of the east denominators")
+              case (3)
+                call check_real_array(error, OBC%ry_normal(pos,Jb,:), seg%ry_norm_rad(pos,Jb,:), thr=0.0, &
+                                      more=trim(phase_name(phase))//": restart array of the south radiation rates")
+              case default
+                call check_real_array(error, OBC%rx_oblique_v(pos,Jb,:), seg%rx_norm_obl(pos,Jb,:), thr=0.0, &
+                                      more=trim(phase_name(phase))//": restart array of the north oblique x-rates")
+                call check_real_array(error, OBC%ry_oblique_v(pos,Jb,:), seg%ry_norm_obl(pos,Jb,:), thr=0.0, &
+                                      more=trim(phase_name(phase))//": restart array of the north oblique y-rates")
+                call check_real_array(error, OBC%cff_normal_v(pos,Jb,:), seg%cff_normal(pos,Jb,:), thr=0.0, &
+                                      more=trim(phase_name(phase))//": restart array of the north denominators")
+            end select
+          enddo
         end associate
       enddo
     enddo
@@ -901,7 +1239,10 @@ subroutine test_restart_reservoirs(error)
                                   thr=1.0e-12, more=trim(cfg_name(cfg))//": temperature restart array is set")
             call check_real_array(error, OBC%tres_x(io,2+jo,:,2), st%S(1+io,2+jo,:)*US%S_to_ppt, &
                                   thr=1.0e-12, more=trim(cfg_name(cfg))//": salinity restart array is set")
-            call check_real_array(error, OBC%h_res_x(io,4+jo,:)*US%Z_to_m*GV%H_to_m, [(200.0, k=1,5)], &
+            ! The thickness restart arrays are checked through the scale of h_Reg, which is not that of MKS units
+            ! (#149).
+            call check_real_array(error, OBC%h_res_x(io,4+jo,:)*OBC%segment(1)%h_Reg%scale*GV%H_to_m, &
+                                  [(200.0, k=1,5)], &
                                   thr=1.0e-12, more=trim(cfg_name(cfg))//": thickness restart array is set")
           else
             call check_real_array(error, OBC%tres_x(io,3+jo,:,1), [(99.0, k=1,5)], thr=0.0, &
@@ -914,7 +1255,8 @@ subroutine test_restart_reservoirs(error)
           if (pass == 1) then
             call check_real_array(error, OBC%tres_y(4+io,2+jo,:,1), st%T(4+io,3+jo,:)*US%C_to_degC, &
                                   thr=1.0e-12, more=trim(cfg_name(cfg))//": north-south T restart array is set")
-            call check_real_array(error, OBC%h_res_y(5+io,2+jo,:)*US%Z_to_m*GV%H_to_m, [(200.0, k=1,5)], &
+            call check_real_array(error, OBC%h_res_y(5+io,2+jo,:)*OBC%segment(nseg)%h_Reg%scale*GV%H_to_m, &
+                                  [(200.0, k=1,5)], &
                                   thr=1.0e-12, more=trim(cfg_name(cfg))//": north-south thickness restart array is set")
           else
             call check_real_array(error, OBC%tres_y(4+io,2+jo,:,2), [(99.0, k=1,5)], thr=0.0, &
@@ -932,14 +1274,17 @@ end subroutine test_restart_reservoirs
 !> Four segments that form a box, with the open ocean inside the box (the eastern segment faces east, and so on), leave
 !! only the cells of the box wet when MASK_OUTSIDE_OBCS is true: the box of the cells with global indices i = 3 to 6 and
 !! j = 2 to 5 has the western segment on the face i = 2, the eastern on i = 6, the southern on j = 1 and the northern on
-!! j = 5, with 16 wet cells, and the faces outside the box are masked on both sides of each segment.  A second box, with
-!! its segments facing inward (the ocean outside), masks the cells inside instead.
+!! j = 5, with 16 wet cells.  A face is wet if the cells on both sides are wet, or if it is a face of a segment, which
+!! takes the mask of the cell inside, so that the faces of the segments are open and the faces outside the box are
+!! masked.  A second box, with its segments facing inward (the ocean outside), masks the cells inside instead, and
+!! the faces of its segments are open toward the outside.  The domain is periodic in x and has walls at the north and
+!! south.
 subroutine test_mask_box(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(obc_case) :: cs
-  integer :: i, j, io, jo, nwet, nbad, pass
-  logical :: inside
+  integer :: i, j, io, jo, nwet, nbad, pass, nbad_u, nbad_v, nseg_u, nseg_v
+  logical :: seg_face, wet_face
   character(len=100) :: lines(7)
 
   do pass=1,2
@@ -956,16 +1301,48 @@ subroutine test_mask_box(error)
     io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
     nwet = 0 ; nbad = 0
     do j=cs%dG%jsc,cs%dG%jec ; do i=cs%dG%isc,cs%dG%iec
-      inside = (i-io >= 3) .and. (i-io <= 6) .and. (j-jo >= 2) .and. (j-jo <= 5)
-      if (pass == 2) inside = .not.inside
-      if (cs%dG%mask2dT(i,j) == 1.0) then ; nwet = nwet + 1 ; if (.not.inside) nbad = nbad + 1
-      else ; if (inside) nbad = nbad + 1 ; endif
+      if (cs%dG%mask2dT(i,j) == 1.0) then ; nwet = nwet + 1 ; if (.not.wet_cell(i-io, j-jo, pass)) nbad = nbad + 1
+      else ; if (wet_cell(i-io, j-jo, pass)) nbad = nbad + 1 ; endif
     enddo ; enddo
     call check(error, nwet, merge(16, 48 - 16, pass == 1), more="number of wet cells with a box of boundaries")
     call check(error, nbad, 0, more="every cell is on the right side of the box of boundaries")
+    ! The faces of the compute domain, with the faces at I = 0 and 8 being the same by the periodicity
+    nbad_u = 0 ; nseg_u = 0
+    do j=cs%dG%jsc,cs%dG%jec ; do i=cs%dG%isc,cs%dG%iec
+      seg_face = ((i-io == 2) .or. (i-io == 6)) .and. (j-jo >= 2) .and. (j-jo <= 5)
+      wet_face = (wet_cell(i-io, j-jo, pass) .and. wet_cell(i-io+1, j-jo, pass)) .or. &
+                 (seg_face .and. (wet_cell(i-io, j-jo, pass) .or. wet_cell(i-io+1, j-jo, pass)))
+      if (seg_face .and. (cs%dG%mask2dCu(i,j) == 1.0)) nseg_u = nseg_u + 1
+      if ((cs%dG%mask2dCu(i,j) == 1.0) .neqv. wet_face) nbad_u = nbad_u + 1
+    enddo ; enddo
+    nbad_v = 0 ; nseg_v = 0
+    do j=cs%dG%jsc-1,cs%dG%jec ; do i=cs%dG%isc,cs%dG%iec
+      seg_face = ((j-jo == 1) .or. (j-jo == 5)) .and. (i-io >= 3) .and. (i-io <= 6)
+      wet_face = (wet_cell(i-io, j-jo, pass) .and. wet_cell(i-io, j-jo+1, pass)) .or. &
+                 (seg_face .and. (wet_cell(i-io, j-jo, pass) .or. wet_cell(i-io, j-jo+1, pass)))
+      if (seg_face .and. (cs%dG%mask2dCv(i,j) == 1.0)) nseg_v = nseg_v + 1
+      if ((cs%dG%mask2dCv(i,j) == 1.0) .neqv. wet_face) nbad_v = nbad_v + 1
+    enddo ; enddo
+    call check(error, nbad_u, 0, more="every u face is wet only between wet cells or on a segment")
+    call check(error, nbad_v, 0, more="every v face is wet only between wet cells or on a segment")
+    call check(error, nseg_u + nseg_v, 16, more="the 16 faces of the segments are open")
     call end_case(fx, cs)
   enddo
 end subroutine test_mask_box
+
+!> True if the cell with global indices i and j is wet in a case of test_mask_box: in the box i = 3 to 6 and j = 2
+!! to 5 for pass 1, and outside it for pass 2, with i periodic and j limited to the 6 rows of the domain.
+logical function wet_cell(i, j, pass)
+  integer, intent(in) :: i    !< The global i index, which is periodic with a period of 8
+  integer, intent(in) :: j    !< The global j index
+  integer, intent(in) :: pass !< 1 for the ocean inside the box, 2 for the ocean outside
+  integer :: ip ! The i index in the range 1 to 8
+
+  ip = modulo(i - 1, 8) + 1
+  wet_cell = (ip >= 3) .and. (ip <= 6) .and. (j >= 2) .and. (j <= 5)
+  if (pass == 2) wet_cell = .not.wet_cell
+  if ((j < 1) .or. (j > 6)) wet_cell = .false.
+end function wet_cell
 
 !> The segment data given by value, read for a grid that is rotated by one, two or three quarter turns, follow the
 !! rotation of the vector (u, v) by a quarter turn, (u', v') = (-v, u) for each turn: the names of the fields are
@@ -1079,7 +1456,7 @@ subroutine test_tides(error)
                             'TIDE_ADD_NODAL = True', 'TIDE_REF_DATE = 2000, 1, 1', 'TIDE_NODAL_REF_DATE = 0, 0, 0']
     if (pass == 4) extra = [ character(len=60) :: 'TIDES = False', 'TIDE_USE_EQ_PHASE = True', &
                             'TIDE_ADD_NODAL = True', 'TIDE_REF_DATE = 2000, 1, 1', 'TIDE_NODAL_REF_DATE = 0, 0, 0']
-    call setup_obc_state(fx, st, "obc_tides"//char(ichar('0')+pass), [character(len=220) :: lines, extra])
+    call setup_obc_state(fx, st, "obc_tides"//char(ichar('0')+pass), ([character(len=220) :: lines, extra]))
     OBC => st%cs%OBC
     io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
     associate (G => fx%G, GV => fx%GV, US => fx%US)
@@ -1142,6 +1519,170 @@ subroutine test_tides(error)
   enddo
 end subroutine test_tides
 
+!> The sum over the tidal constituents of test_tide_file of A_c cos(w_c t - phi_c), with the amplitudes A_c and phases
+!! phi_c of entry m of the file variables with the bases amp and phase (constituent c being the level c of the file),
+!! interpolated to the fraction f of the way between the two records, and the frequencies w_c [rad s-1].
+real function tide_sum(amp, phase, m, f, t_s, w)
+  real,    intent(in) :: amp   !< The base of the amplitudes in the file [m s-1] or [m]
+  real,    intent(in) :: phase !< The base of the phases in the file [rad]
+  integer, intent(in) :: m     !< The entry along the segment
+  real,    intent(in) :: f     !< The fraction of the way from the first record to the second [nondim]
+  real,    intent(in) :: t_s   !< The time since the reference time [s]
+  real,    intent(in) :: w(:)  !< The frequencies of the constituents [rad s-1]
+  integer :: c
+
+  tide_sum = 0.0
+  do c=1,size(w)
+    tide_sum = tide_sum + (file_value(amp, m, c, 0) + 0.5*f) * cos(w(c)*t_s - (file_value(phase, m, c, 0) + 0.5*f))
+  enddo
+end function tide_sum
+
+!> Tidal boundary conditions with two constituents, M2 and K1 with frequencies of 1e-4 and 0.7e-4 rad s-1, whose
+!! amplitudes and phases are read from a file (tidal data given by value can only have one constituent).  The
+!! amplitudes and phases differ between the constituents and along the segments, and the tidal parts of the normal
+!! velocity, the tangential velocity and SSH are the sums over the constituents of A cos(w t - phi), which are added
+!! to the steady values.  There are no equilibrium phases or nodal corrections, and the time is 2 days after the
+!! reference time, a fifth of the way between the records of the file.  A western Flather segment has the normal
+!! velocity and SSH on its faces, and a southern segment the normal velocity on its faces and the tangential velocity
+!! at its nodes.
+subroutine test_tide_file(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(obc_state), target :: st
+  type(ocean_OBC_type), pointer :: OBC ! The open boundaries
+  type(nc_var) :: v(12)
+  real :: t_s, f ! The time since the reference time [s] and the time fraction between the records [nondim]
+  real, parameter :: w(2) = [1.0e-4, 0.7e-4] ! The frequencies of the constituents [rad s-1]
+  integer :: io, jo, m, n
+  character(len=300) :: lines(13)
+  character(len=160) :: tide_data ! The tidal part of the data of the segments
+  character(len=2), parameter :: tvar(6) = ['ua', 'up', 'va', 'vp', 'sa', 'sp'] ! The names of the tidal variables
+  real, parameter :: tbase(6) = [0.2, 0.5, 0.15, 1.0, 0.3, 1.5] ! The bases of the tidal values in the file
+                                                                ! [m s-1], [rad] or [m]
+
+  call set_calendar_type(GREGORIAN)
+  ! The faces and nodes of the western segment have 7 entries, and those of the southern one 9.  The names are short
+  ! to keep the lines of the parameters within the 200 characters of the test fixture.
+  do n=1,6
+    v(n) = make_var(tvar(n)//"_segment_001", 1, 7, 2, tbase(n))
+    v(n+6) = make_var(tvar(n)//"_segment_002", 9, 1, 2, tbase(n))
+  enddo
+  call write_seg_file("t.nc", v)
+  tide_data = 'Uamp=file:t.nc(ua),Uphase=file:t.nc(up),Vamp=file:t.nc(va),Vphase=file:t.nc(vp),' // &
+              'SSHamp=file:t.nc(sa),SSHphase=file:t.nc(sp)"'
+  lines = [ character(len=300) :: 'OBC_NUMBER_OF_SEGMENTS = 2', 'OBC_TEMP_SALT_NEEDED_BUG = True', &
+    'OBC_TIDE_N_CONSTITUENTS = 2', 'OBC_TIDE_CONSTITUENTS = "M2", "K1"', 'TIDE_M2_FREQ = 1.0e-4', &
+    'TIDE_K1_FREQ = 0.7e-4', 'OBC_SEGMENT_001 = "I=0,J=N:0,FLATHER"', &
+    'OBC_SEGMENT_001_DATA = "U=value:0.1,SSH=value:0.05,'//trim(tide_data), &
+    'OBC_SEGMENT_002 = "J=2,I=0:N,SIMPLE,SIMPLE_TAN"', &
+    'OBC_SEGMENT_002_DATA = "V=value:0.3,U=value:0.02,'//trim(tide_data), &
+    'ENABLE_BUGS_BY_DEFAULT = False', 'TIDE_USE_EQ_PHASE = False', 'TIDE_ADD_NODAL = False' ]
+  call setup_obc_state(fx, st, "obc_tide_file", lines)
+  OBC => st%cs%OBC
+  io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
+  t_s = 2.0*86400.0 ; f = 0.2
+  associate (G => fx%G, GV => fx%GV, US => fx%US)
+    call check(error, OBC%n_tide_constituents, 2, more="two constituents")
+    call check(error, trim(OBC%tide_names(2)), "K1", more="the name of the second constituent")
+    call check_real_array(error, OBC%tide_frequencies(:)*US%s_to_T, w, thr=1.0e-18, &
+                          more="the frequencies that are set by TIDE_M2_FREQ and TIDE_K1_FREQ")
+    call check(error, OBC%segment(1)%field(6)%nk_src, 2, more="the third axis of the tidal data is the constituent")
+    call read_OBC_dynamics_data(G, GV, US, OBC, st%tv, st%h, set_date(1, 1, 3, 0, 0, 0))
+    call update_OBC_dynamics_data(G, GV, US, OBC, st%h, set_date(1, 1, 3, 0, 0, 0))
+    ! West: the normal velocity and SSH on the faces, entry m at face m
+    do m=1,6
+      call check_real(error, OBC%segment(1)%tidal_vn(io,m+jo)*US%L_T_to_m_s, tide_sum(0.2, 0.5, m, f, t_s, w), &
+                      thr=1.0e-12, more="tidal normal velocity with two constituents on the west")
+      call check_real(error, OBC%segment(1)%normal_vel(io,m+jo,3)*US%L_T_to_m_s, &
+                      0.1 + tide_sum(0.2, 0.5, m, f, t_s, w), thr=1.0e-12, &
+                      more="steady plus tidal normal velocity with two constituents on the west")
+      call check_real(error, OBC%segment(1)%SSH(io,m+jo)*US%Z_to_m, 0.05 + tide_sum(0.3, 1.5, m, f, t_s, w), &
+                      thr=1.0e-12, more="steady plus tidal SSH with two constituents on the west")
+    enddo
+    ! South: the normal velocity v on the faces and the tangential velocity u at the nodes, entry m at node m-1
+    do m=1,8
+      call check_real(error, OBC%segment(2)%normal_vel(m+io,2+jo,4)*US%L_T_to_m_s, &
+                      0.3 + tide_sum(0.15, 1.0, m, f, t_s, w), thr=1.0e-12, &
+                      more="steady plus tidal normal velocity with two constituents on the south")
+    enddo
+    do m=1,9
+      call check_real(error, OBC%segment(2)%tangential_vel(m-1+io,2+jo,2)*US%L_T_to_m_s, &
+                      0.02 + tide_sum(0.2, 0.5, m, f, t_s, w), thr=1.0e-12, &
+                      more="steady plus tidal tangential velocity with two constituents on the south")
+    enddo
+  end associate
+  call end_obc_state(fx, st)
+  call remove_file("t.nc")
+end subroutine test_tide_file
+
+!> Tidal amplitudes of the normal and tangential velocities (Uamp and Vamp) and the tangential gradient DVDX of an
+!! eastern segment are read from files for a grid that is turned by one, two and three quarter turns, as in
+!! test_file_data_turned, with one tidal constituent whose phases are given by value.  The data are rotated into
+!! the model orientation, with the entries along the segment in the order of turned_entry, and Uamp changes sign for
+!! one and two turns, Vamp for two and three turns and DVDX for odd numbers of turns, as U, V and DUDY do.  The
+!! gradient is remapped from source levels of 400 and 600 m to the layers of 200 m.
+subroutine test_tide_file_turned(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(obc_state), target :: st
+  type(ocean_OBC_type), pointer :: OBC ! The open boundaries
+  type(nc_var) :: v(4)
+  real :: t_s, f, su, sv, sg ! The time [s], time fraction [nondim] and the signs of Uamp, Vamp and DVDX [nondim]
+  real :: vals(2), dz_dst(5) ! Source values [s-1] and the layer thicknesses [m]
+  real, parameter :: w = 1.0e-4 ! The frequency of the constituent [rad s-1]
+  integer :: turns, io, jo, m, e, kz
+  character(len=300) :: lines(11)
+  character(len=5) :: fname ! The name of the file, which is short to keep the lines of the parameters within the
+                            ! 200 characters of the test fixture
+
+  call set_calendar_type(GREGORIAN)
+  t_s = 2.0*86400.0 ; f = 0.2 ; dz_dst(:) = 200.0
+  do turns=1,3
+    ! The input routines keep the size of a variable that they have read, so a file with exchanged axes has its own
+    ! name.
+    fname = merge('u1.nc', 'u0.nc', modulo(turns, 2) == 1)
+    v(1) = make_var("ua_segment_001", 1, 7, 1, 0.2) ; v(2) = make_var("va_segment_001", 1, 7, 1, 0.25)
+    v(3) = make_var("g_segment_001", 1, 7, 2, 2.0)
+    v(4) = make_var("dz_g_segment_001", 1, 7, 2, 0.0, [400.0, 600.0])
+    call write_seg_file(fname, v, transposed=(modulo(turns, 2) == 1))
+    lines = [ character(len=300) :: 'OBC_NUMBER_OF_SEGMENTS = 1', 'OBC_TEMP_SALT_NEEDED_BUG = True', &
+      'OBC_TIDE_N_CONSTITUENTS = 1', 'OBC_TIDE_CONSTITUENTS = "M2"', 'TIDE_M2_FREQ = 1.0e-4', &
+      'OBC_SEGMENT_001 = "I=N,J=0:N,SIMPLE,SIMPLE_TAN,SIMPLE_GRAD"', &
+      'OBC_SEGMENT_001_DATA = "U=value:-0.1,V=value:0.02,DVDX=file:'//fname//'(g),Uamp=file:'//fname//'(ua),'// &
+         'Uphase=value:0.1,Vamp=file:'//fname//'(va),Vphase=value:1.2,SSHamp=value:0.0,SSHphase=value:0.0"', &
+      'ENABLE_BUGS_BY_DEFAULT = False', 'OBC_REMAPPING_SCHEME = "PCM"', 'TIDE_USE_EQ_PHASE = False', &
+      'TIDE_ADD_NODAL = False' ]
+    su = merge(-1.0, 1.0, turns <= 2) ; sv = merge(-1.0, 1.0, turns >= 2) ; sg = merge(-1.0, 1.0, modulo(turns, 2) == 1)
+    call setup_obc_state(fx, st, "obc_tide_turned", lines)
+    OBC => st%cs%OBC
+    io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
+    fx%G%HI%turns = turns
+    associate (G => fx%G, GV => fx%GV, US => fx%US)
+      call read_OBC_dynamics_data(G, GV, US, OBC, st%tv, st%h, set_date(1, 1, 3, 0, 0, 0))
+      call update_OBC_dynamics_data(G, GV, US, OBC, st%h, set_date(1, 1, 3, 0, 0, 0))
+      do m=1,6
+        e = turned_entry(m, 7, .true., turns, .true.)
+        call check_real(error, OBC%segment(1)%tidal_vn(8+io,m+jo)*US%L_T_to_m_s, &
+                        su*(file_value(0.2, e, 1, 0) + 0.5*f)*cos(w*t_s - 0.1), thr=1.0e-12, &
+                        more="turned tidal normal velocity from Uamp in a file")
+      enddo
+      do m=1,7
+        e = turned_entry(m, 7, .true., turns, .false.)
+        call check_real(error, OBC%segment(1)%tidal_vt(8+io,m-1+jo)*US%L_T_to_m_s, &
+                        sv*(file_value(0.25, e, 1, 0) + 0.5*f)*cos(w*t_s - 1.2), thr=1.0e-12, &
+                        more="turned tidal tangential velocity from Vamp in a file")
+        vals = [(file_value(2.0, e, kz, 0) + 0.5*f, kz=1,2)]
+        call check_real_array(error, OBC%segment(1)%tangential_grad(8+io,m-1+jo,:)*US%s_to_T, &
+                              sg*overlap_average([400.0, 600.0], vals, dz_dst), thr=1.0e-12, &
+                              more="turned tangential gradient DVDX from a file")
+      enddo
+    end associate
+    fx%G%HI%turns = 0
+    call end_obc_state(fx, st)
+    call remove_file(fname)
+  enddo
+end subroutine test_tide_file_turned
+
 !> The negligible thickness of the vertical remapping of the open boundaries depends on the vertical coordinate for the
 !! earlier answers: it is 1e-30 m for a Boussinesq model, 1e-30 kg m-2 (as a height) for a semi-Boussinesq one and the
 !! roundoff thickness of the grid for the later answers.
@@ -1156,10 +1697,10 @@ subroutine test_remap_neglect(error)
 
   dates = [ character(len=20) :: '20181231', '20181231', '20230101' ]
   do pass=1,3
-    call begin_case(fx, "obc_neglect"//char(ichar('0')+pass), [character(len=100) :: &
+    call begin_case(fx, "obc_neglect"//char(ichar('0')+pass), ([character(len=100) :: &
          'OBC_NUMBER_OF_SEGMENTS = 1', 'OBC_SEGMENT_001 = "I=0,J=N:0,ORLANSKI"', &
          'OBC_SEGMENT_001_DATA = "TEMP=value:10.0,SALT=value:35.0"', 'OBC_TEMP_SALT_NEEDED_BUG = False', &
-         'REMAPPING_ANSWER_DATE = '//trim(dates(pass))], cs)
+         'REMAPPING_ANSWER_DATE = '//trim(dates(pass))]), cs)
     call save_shared_grid(fx, gcopy)
     associate (GV => fx%GV, US => fx%US, OBC => cs%OBC)
       GV%Boussinesq = (pass == 1) ; GV%semi_Boussinesq = (pass <= 2)
@@ -1218,8 +1759,6 @@ subroutine write_obc_file(filename, transposed)
   character(len=*), intent(in) :: filename !< The name of the file to write
   logical, optional, intent(in) :: transposed !< If true, exchange the horizontal axes of the variables
   type(nc_var) :: v(21)
-  integer :: ncid, dim_x(3), dim_y(3), dim_z(2), dim_t, var_t, n, k, ids(4)
-  real, allocatable :: tmp(:,:,:,:) ! A variable before its axes are exchanged [various]
 
   v(1) = make_var("u_segment_001", 1, 7, 2, 1.0) ; v(2) = make_var("dz_u_segment_001", 1, 7, 2, 0.0, [400.0, 600.0])
   v(3) = make_var("ssh_segment_001", 1, 7, 1, 0.2)
@@ -1237,6 +1776,24 @@ subroutine write_obc_file(filename, transposed)
   v(19) = make_var("dz_temp_segment_003", 9, 1, 2, 0.0, [500.0, 500.0])
   v(20) = make_var("salt_segment_002", 1, 7, 2, 33.0)
   v(21) = make_var("dz_salt_segment_002", 1, 7, 2, 0.0, [300.0, 700.0])
+  call write_seg_file(filename, v, transposed)
+end subroutine write_obc_file
+
+!> Write a netCDF file with the variables v of segment data, each of which has x, y and level (or constituent) axes of
+!! the sizes of its array and two records, at 0 and 10 days.  Variables with axes of the same size share them.  With
+!! transposed, the horizontal axes of every variable are exchanged, as the file data of a grid that has been turned
+!! by an odd number of quarter turns.
+subroutine write_seg_file(filename, v, transposed)
+  character(len=*), intent(in) :: filename !< The name of the file to write
+  type(nc_var), intent(inout) :: v(:) !< The variables, whose axes are exchanged if transposed is true
+  logical, optional, intent(in) :: transposed !< If true, exchange the horizontal axes of the variables
+  integer :: ncid, dim_t, var_t, n, a, d, ids(4)
+  integer :: nd(3) ! The number of dimensions of each axis
+  integer :: dim_len(3,10), dim_id(3,10) ! The sizes and identifiers of the dimensions of each axis
+  real, allocatable :: tmp(:,:,:,:) ! A variable before its axes are exchanged [various]
+  character(len=1), parameter :: axis(3) = ['x', 'y', 'z']
+  character(len=8) :: dname ! The name of a dimension
+
   if (present(transposed)) then ; if (transposed) then
     do n=1,size(v)
       allocate(tmp(size(v(n)%a, 1), size(v(n)%a, 2), size(v(n)%a, 3), 2))
@@ -1249,33 +1806,30 @@ subroutine write_obc_file(filename, transposed)
     enddo
   endif ; endif
   call nc_check(nf90_create(filename, NF90_CLOBBER, ncid))
-  call nc_check(nf90_def_dim(ncid, "x1", 1, dim_x(1))) ; call nc_check(nf90_def_dim(ncid, "x7", 7, dim_x(2)))
-  call nc_check(nf90_def_dim(ncid, "x9", 9, dim_x(3)))
-  call nc_check(nf90_def_dim(ncid, "y1", 1, dim_y(1))) ; call nc_check(nf90_def_dim(ncid, "y7", 7, dim_y(2)))
-  call nc_check(nf90_def_dim(ncid, "y9", 9, dim_y(3)))
-  call nc_check(nf90_def_dim(ncid, "z1", 1, dim_z(1))) ; call nc_check(nf90_def_dim(ncid, "z2", 2, dim_z(2)))
+  nd(:) = 0
+  do n=1,size(v) ; do a=1,3
+    if (any(dim_len(a,1:nd(a)) == size(v(n)%a, a))) cycle
+    nd(a) = nd(a) + 1 ; dim_len(a,nd(a)) = size(v(n)%a, a)
+    write(dname, '(A,I0)') axis(a), dim_len(a,nd(a))
+    call nc_check(nf90_def_dim(ncid, trim(dname), dim_len(a,nd(a)), dim_id(a,nd(a))))
+  enddo ; enddo
   call nc_check(nf90_def_dim(ncid, "Time", NF90_UNLIMITED, dim_t))
   call nc_check(nf90_def_var(ncid, "Time", NF90_DOUBLE, [dim_t], var_t))
   call nc_check(nf90_put_att(ncid, var_t, "cartesian_axis", "T"))
   call nc_check(nf90_put_att(ncid, var_t, "units", "days since 0001-01-01 00:00:00"))
   call nc_check(nf90_put_att(ncid, var_t, "calendar", "gregorian"))
   do n=1,size(v)
-    ids(1) = dim_x(h_dim_index(size(v(n)%a, 1))) ; ids(2) = dim_y(h_dim_index(size(v(n)%a, 2)))
-    ids(3) = dim_z(merge(1, 2, size(v(n)%a, 3) == 1)) ; ids(4) = dim_t
+    do a=1,3 ; do d=1,nd(a)
+      if (dim_len(a,d) == size(v(n)%a, a)) ids(a) = dim_id(a,d)
+    enddo ; enddo
+    ids(4) = dim_t
     call nc_check(nf90_def_var(ncid, trim(v(n)%name), NF90_DOUBLE, ids, v(n)%id))
   enddo
   call nc_check(nf90_enddef(ncid))
   call nc_check(nf90_put_var(ncid, var_t, [0.0, 10.0]))
   do n=1,size(v) ; call nc_check(nf90_put_var(ncid, v(n)%id, v(n)%a)) ; enddo
   call nc_check(nf90_close(ncid))
-end subroutine write_obc_file
-
-!> The index of the dimension that has a length of 1, 7 or 9 points among those of the test files
-integer function h_dim_index(n)
-  integer, intent(in) :: n !< The number of points, 1, 7 or 9
-
-  h_dim_index = merge(1, merge(2, 3, n == 7), n == 1)
-end function h_dim_index
+end subroutine write_seg_file
 
 !> Stop with a message if a netCDF call failed
 subroutine nc_check(status)
@@ -1285,36 +1839,99 @@ subroutine nc_check(status)
     call MOM_error(FATAL, "MOM_open_boundary_more_tests: netCDF error: "//trim(nf90_strerror(status)))
 end subroutine nc_check
 
+!> The thickness [m] of layer k of the cell with global indices ig and jg in test_file_data: the layers of a column
+!! are 200 m plus or minus a multiple of the distance from the middle layer that depends on ig (periodically, as
+!! the domain is periodic in x), so that the total is 1000 m, times a factor 0.9 + 0.04 jg, so that the total depth
+!! changes from row to row.
+real function file_test_h(ig, jg, k)
+  integer, intent(in) :: ig !< The global i index of the cell
+  integer, intent(in) :: jg !< The global j index of the cell
+  integer, intent(in) :: k  !< The layer
+
+  file_test_h = (200.0 + (10.0*modulo(ig - 1, 8) - 30.0)*(k - 3)) * (0.9 + 0.04*jg)
+end function file_test_h
+
+!> The layer thicknesses of test_file_data [m] at the face or node m of segment n of file_segments (1 to 4 for the
+!! west at I = 0, east at I = 8, south at J = 2 and north at J = 4): at a face those of the cell inside it, and at a
+!! node the average of the cells inside on the two sides of it, or of the one cell inside the segment at the end
+!! of an eastern or western segment, which ends at the walls.  Nodes at the ends of the southern and northern segments
+!! have cells on both sides, as the domain is periodic in x.
+function file_test_column(n, m, at_node) result(dz)
+  integer, intent(in) :: n       !< The segment
+  integer, intent(in) :: m       !< The global index of the face or node along the segment
+  logical, intent(in) :: at_node !< True for a node, false for a face
+  real :: dz(5) !< The thicknesses of the layers [m]
+  integer :: k, ic, jc ! The fixed global index of the cells inside the segment
+
+  ic = merge(1, 8, n == 1) ; jc = merge(3, 4, n == 3)
+  do k=1,5
+    if (n <= 2) then
+      if (.not.at_node) then ; dz(k) = file_test_h(ic, m, k)
+      elseif (m == 0) then ; dz(k) = file_test_h(ic, 1, k)
+      elseif (m == 6) then ; dz(k) = file_test_h(ic, 6, k)
+      else ; dz(k) = 0.5*(file_test_h(ic, m, k) + file_test_h(ic, m+1, k)) ; endif
+    else
+      if (.not.at_node) then ; dz(k) = file_test_h(m, jc, k)
+      else ; dz(k) = 0.5*(file_test_h(m, jc, k) + file_test_h(m+1, jc, k)) ; endif
+    endif
+  enddo
+end function file_test_column
+
+!> The value of segment data from two source levels of thicknesses d1 and d2 on the layers dz, after the source
+!! column is fitted to the total depth of dz: the bottom of the source column is moved to that depth (making the
+!! bottom level thinner or thicker), and the values are averaged over the overlaps of the levels and the layers.
+function fitted_average(d1, vals, dz) result(t_new)
+  real, intent(in) :: d1      !< The thickness of the upper source level [m]
+  real, intent(in) :: vals(2) !< The values of the source levels [A]
+  real, intent(in) :: dz(:)   !< The thicknesses of the layers [m]
+  real :: t_new(size(dz)) !< The values in the layers [A]
+  real :: tot ! The total depth [m]
+  integer :: k
+
+  tot = 0.0 ; do k=1,size(dz) ; tot = tot + dz(k) ; enddo
+  t_new = overlap_average([d1, tot - d1], vals, dz)
+end function fitted_average
+
 !> The data of the segments are read from a file with two records, at 0 and 10 days, and interpolated linearly to the
 !! time of the model, so that a fraction f of the way between them the value is the value of the first record plus
-!! 0.5 f (the second record is higher by 0.5).  The source columns are remapped onto five layers of 200 m with
-!! piecewise constant reconstructions, whose result is the average over the overlap of the layers, as computed by
-!! overlap_average.  Source columns that are 100 m too shallow or 200 m too deep are first dilated in the bottom layer
-!! or truncated at the bottom, to the total depth of 1000 m, so that the thicknesses are 400 and 600, and 500
-!! and 500 m.  The data are on faces for the normal velocity, SSH and tracers, and at the nodes (the corners) for the
-!! tangential velocity and gradient, with entry m of the file at face m or node m-1 along the segment.
-!! The transport is the velocity times the thickness and width of the face.
+!! 0.5 f (the second record is higher by 0.5).  The layer thicknesses of the model differ from cell to cell, both in
+!! the total depth, which changes from row to row, and in the distribution among the layers, which changes from
+!! column to column (file_test_h).  The source columns of two levels are fitted to the total depth of the model's
+!! column at each face or node by moving their bottom (dilating or truncating the bottom level), and then remapped
+!! with piecewise constant reconstructions onto the layers of the cell inside a face, or the average of the two cells
+!! on the sides of a node (fitted_average and file_test_column).  The total depth at the first and last nodes of the
+!! eastern and western segments, which end at the walls, is that of the cell at that end of the segment.  The data
+!! are on faces for the normal velocity, SSH and tracers, and at the nodes (the corners) for the tangential velocity
+!! and gradient, with entry m of the file at face m or node m-1 along the segment.  The barotropic transport through a
+!! face is the sum over the layers of the velocity times the thickness and the length of the face (dy on the eastern
+!! and western segments and dx on the others), and the barotropic velocity is that over the total depth.  The other
+!! spacings of the faces (dx at u faces and dy at v faces) are set to 170 km for this test so that using them in
+!! place of the length of a face would be seen.
 subroutine test_file_data(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(obc_state), target :: st
   type(ocean_OBC_type), pointer :: OBC ! The open boundaries
   real :: frac(4) ! The fraction of the way from the first record to the second at each time tried [nondim]
-  real :: dz_dst(5), vals(2), f ! The new thicknesses [m], source values [various] and the time fraction [nondim]
+  real :: vals(2), f ! Source values [various] and the time fraction [nondim]
+  real :: dz(5), un(5) ! The layer thicknesses at a face [m] and the expected normal velocity [m s-1]
   real :: flux_mks ! Conversion from the segment transports to m3 s-1 [m3 s-1 H-1 L-2 T ~> 1]
-  real, parameter :: dzA(2) = [400.0, 600.0], dzC(2) = [500.0, 500.0], dzD(2) = [600.0, 400.0], &
-                     dzE(2) = [700.0, 300.0] ! The thicknesses of the source columns, after any adjustment [m]
-  integer :: tt, m, kz, io, jo
+  real, allocatable :: dxCu_save(:,:), dyCv_save(:,:) ! The spacings that are changed [L ~> m]
+  integer :: tt, m, kz, io, jo, i, j, k, n
   type(time_type) :: Time
 
   call set_calendar_type(GREGORIAN)
   call write_obc_file("obc_data.nc")
   frac = [0.0, 0.25, 0.5, 1.0]
-  dz_dst(:) = 200.0
   call setup_obc_state(fx, st, "obc_file_data", file_segments)
   OBC => st%cs%OBC
   io = fx%G%isc - 1 ; jo = fx%G%jsc - 1
   flux_mks = fx%GV%H_to_m * fx%US%L_to_m**2 * fx%US%s_to_T
+  do k=1,fx%GV%ke ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    st%h(i,j,k) = file_test_h(i-io, j-jo, k) * fx%GV%m_to_H
+  enddo ; enddo ; enddo
+  allocate(dxCu_save, source=fx%G%dxCu) ; allocate(dyCv_save, source=fx%G%dyCv)
+  fx%G%dxCu(:,:) = 1.7e5*fx%US%m_to_L ; fx%G%dyCv(:,:) = 1.7e5*fx%US%m_to_L
   call check(error, OBC%any_needs_IO_for_data, .true., more="data from files need the input routines")
   call check(error, OBC%segment(1)%field(1)%use_IO .and. .not.OBC%segment(1)%field(13)%use_IO, .true., &
              more="U is read from a file and the salinity of the west segment is given by value")
@@ -1333,63 +1950,82 @@ subroutine test_file_data(error)
       call update_OBC_tracer_data(OBC)
       ! West: the normal velocity (on faces) and the temperature from the file, and SSH on one level
       do m=1,6
+        dz = file_test_column(1, m, .false.)
         vals = [(file_value(1.0, m, kz, 0) + 0.5*f, kz=1,2)]
         call check_real_array(error, OBC%segment(1)%normal_vel(io,m+jo,:)*US%L_T_to_m_s, &
-                              overlap_average(dzA, vals, dz_dst), thr=1.0e-12, &
+                              fitted_average(400.0, vals, dz), thr=1.0e-12, &
                               more="normal velocity from the file on the west segment")
         vals = [(file_value(10.0, m, kz, 0) + 0.5*f, kz=1,2)]
         call check_real_array(error, OBC%segment(1)%tr_Reg%Tr(1)%t(io,m+jo,:)*US%C_to_degC, &
-                              overlap_average(dzA, vals, dz_dst), thr=1.0e-12, &
+                              fitted_average(400.0, vals, dz), thr=1.0e-12, &
                               more="temperature from the file on the west segment")
         call check_real(error, OBC%segment(1)%SSH(io,m+jo)*US%Z_to_m, file_value(0.2, m, 1, 0) + 0.5*f, &
                         thr=1.0e-12, more="SSH from the file on the west segment")
       enddo
-      vals = [(file_value(1.0, 3, kz, 0) + 0.5*f, kz=1,2)]
-      call check_real(error, OBC%segment(1)%normal_trans_bt(io,3+jo)*flux_mks, &
-                      sum(overlap_average(dzA, vals, dz_dst)) * 200.0 * 1.0e5, rel=.true., thr=1.0e-12, &
-                      more="barotropic transport is the sum of u h dy over the layers")
       ! East: the normal velocity from a source column that is too shallow, and the tangential velocity at the nodes
       ! from a column that is too deep
       do m=1,6
         vals = [(file_value(-0.5, m, kz, 0) + 0.5*f, kz=1,2)]
         call check_real_array(error, OBC%segment(2)%normal_vel(8+io,m+jo,:)*US%L_T_to_m_s, &
-                              overlap_average(dzA, vals, dz_dst), thr=1.0e-12, &
+                              fitted_average(400.0, vals, file_test_column(2, m, .false.)), thr=1.0e-12, &
                               more="normal velocity from the file on the east segment, dilated column")
       enddo
       do m=1,7
         vals = [(file_value(0.3, m, kz, 0) + 0.5*f, kz=1,2)]
         call check_real_array(error, OBC%segment(2)%tangential_vel(8+io,m-1+jo,:)*US%L_T_to_m_s, &
-                              overlap_average(dzC, vals, dz_dst), thr=1.0e-12, &
+                              fitted_average(500.0, vals, file_test_column(2, m-1, .true.)), thr=1.0e-12, &
                               more="tangential velocity at the nodes of the east segment, truncated column")
       enddo
       call check_real_array(error, OBC%segment(2)%tr_Reg%Tr(1)%t(8+io,3+jo,:)*US%C_to_degC, [(12.0, kz=1,5)], &
                             thr=1.0e-12, more="temperature given by value on the east is not touched by the data")
       ! South: the normal velocity, the gradient at the nodes and the salinity from the file
       do m=1,8
+        dz = file_test_column(3, m, .false.)
         vals = [(file_value(0.7, m, kz, 0) + 0.5*f, kz=1,2)]
         call check_real_array(error, OBC%segment(3)%normal_vel(m+io,2+jo,:)*US%L_T_to_m_s, &
-                              overlap_average(dzA, vals, dz_dst), thr=1.0e-12, &
+                              fitted_average(400.0, vals, dz), thr=1.0e-12, &
                               more="normal velocity from the file on the south segment")
         vals = [(file_value(34.0, m, kz, 0) + 0.5*f, kz=1,2)]
         call check_real_array(error, OBC%segment(3)%tr_Reg%Tr(2)%t(m+io,2+jo,:)*US%S_to_ppt, &
-                              overlap_average(dzA, vals, dz_dst), thr=1.0e-12, &
+                              fitted_average(400.0, vals, dz), thr=1.0e-12, &
                               more="salinity from the file on the south segment")
       enddo
       do m=1,9
         vals = [(file_value(1.0e-5, m, kz, 0) + 0.5*f, kz=1,2)]
         call check_real_array(error, OBC%segment(3)%tangential_grad(m-1+io,2+jo,:)*US%s_to_T, &
-                              overlap_average(dzD, vals, dz_dst), thr=1.0e-12, &
+                              fitted_average(600.0, vals, file_test_column(3, m-1, .true.)), thr=1.0e-12, &
                               more="tangential gradient at the nodes of the south segment")
       enddo
       ! North: the normal velocity from a column with a thick upper layer
       do m=1,8
         vals = [(file_value(-0.2, m, kz, 0) + 0.5*f, kz=1,2)]
         call check_real_array(error, OBC%segment(4)%normal_vel(m+io,4+jo,:)*US%L_T_to_m_s, &
-                              overlap_average(dzE, vals, dz_dst), thr=1.0e-12, &
+                              fitted_average(700.0, vals, file_test_column(4, m, .false.)), thr=1.0e-12, &
                               more="normal velocity from the file on the north segment")
       enddo
+      ! The barotropic transport and velocity of the faces of each segment, from the layers that were just checked
+      do n=1,4 ; do m=2,5
+        associate (seg => OBC%segment(n))
+          dz = file_test_column(n, m, .false.)
+          if (seg%is_E_or_W) then
+            un(:) = seg%normal_vel(seg%HI%IsdB,m+jo,:)*US%L_T_to_m_s
+            call check_real(error, seg%normal_trans_bt(seg%HI%IsdB,m+jo)*flux_mks, sum(un*dz) * 1.0e5, rel=.true., &
+                            thr=1.0e-12, more="barotropic transport is the sum of u h dy over the layers")
+            call check_real(error, seg%normal_vel_bt(seg%HI%IsdB,m+jo)*US%L_T_to_m_s, sum(un*dz) / sum(dz), &
+                            rel=.true., thr=1.0e-12, more="barotropic velocity is the transport over h dy")
+          else
+            un(:) = seg%normal_vel(m+io,seg%HI%JsdB,:)*US%L_T_to_m_s
+            call check_real(error, seg%normal_trans_bt(m+io,seg%HI%JsdB)*flux_mks, sum(un*dz) * 1.0e5, rel=.true., &
+                            thr=1.0e-12, more="barotropic transport is the sum of v h dx over the layers")
+            call check_real(error, seg%normal_vel_bt(m+io,seg%HI%JsdB)*US%L_T_to_m_s, sum(un*dz) / sum(dz), &
+                            rel=.true., thr=1.0e-12, more="barotropic velocity is the transport over h dx")
+          endif
+        end associate
+      enddo ; enddo
     enddo
   end associate
+  fx%G%dxCu(:,:) = dxCu_save(:,:) ; fx%G%dyCv(:,:) = dyCv_save(:,:)
+  deallocate(dxCu_save, dyCv_save)
   call end_obc_state(fx, st)
 end subroutine test_file_data
 

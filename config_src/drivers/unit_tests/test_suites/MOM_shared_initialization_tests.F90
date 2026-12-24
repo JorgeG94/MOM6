@@ -11,10 +11,14 @@
 !! parameter, and from simple properties such as symmetry and linearity, and are compared in MKS units so that the
 !! tests also show that the results do not depend on the internal unit scaling.  Input files are written by the tests
 !! in the working directory.
+!!
+!! The tests in collect_lon360_tests fail on purpose until #308 is fixed, and are run by their own
+!! driver, test_MOM_shared_initialization_lon360.
 module MOM_shared_initialization_tests
 
 use MOM_dyn_horgrid, only : dyn_horgrid_type
 use MOM_init_test_utils, only : build_dyn_grid, release_dyn_grid, nc_check, write_h_file
+use MOM_open_boundary, only : ocean_OBC_type
 use MOM_shared_initialization, only : MOM_initialize_rotation, MOM_calculate_grad_Coriolis
 use MOM_shared_initialization, only : initialize_topography_from_file
 use MOM_shared_initialization, only : initialize_topography_named, limit_topography, diagnoseMaximumDepth
@@ -22,7 +26,7 @@ use MOM_shared_initialization, only : set_rotation_planetary, set_rotation_beta_
 use MOM_shared_initialization, only : reset_face_lengths_list
 use MOM_shared_initialization, only : read_face_length_list, set_velocity_depth_max, set_velocity_depth_min
 use MOM_shared_initialization, only : compute_global_grid_integrals, write_ocean_geometry_file
-use MOM_io, only : MOM_read_data, file_exists, CORNER, EAST_FACE
+use MOM_io, only : MOM_read_data, file_exists, CENTER, CORNER, EAST_FACE, NORTH_FACE
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
 use netcdf, only : nf90_create, nf90_def_dim, nf90_def_var, nf90_put_att, nf90_put_var, nf90_enddef, nf90_close
 use netcdf, only : NF90_CLOBBER, NF90_DOUBLE, NF90_INT
@@ -31,7 +35,7 @@ use MOM_testdrive_utils, only : check, check_real, check_real_array, remove_file
 
 implicit none ; private
 
-public :: collect_tests
+public :: collect_tests, collect_lon360_tests
 
 real, parameter :: pi = 4.0*atan(1.0) !< The ratio of the circumference of a circle to its diameter [nondim]
 real, parameter :: deg = pi / 180.0 !< The conversion from degrees to radians [radian degree-1]
@@ -50,8 +54,11 @@ subroutine collect_tests(testsuite)
       new_unittest("topography from a file with edits", test_topography_file), &
       new_unittest("Coriolis parameter on a sphere", test_rotation_planetary), &
       new_unittest("beta-plane and f-plane Coriolis parameter", test_rotation_beta), &
+      new_unittest("gradient of a Coriolis parameter that varies in x and y", test_grad_coriolis), &
       new_unittest("grid rotation angle", test_grid_rotation), &
       new_unittest("face lengths from a list", test_face_lengths_list), &
+      new_unittest("face lengths from a list with shifted longitudes", test_face_lengths_shifted), &
+      new_unittest("face lengths from a list at an open boundary", test_face_lengths_obc), &
       new_unittest("face lengths for named straits", test_face_lengths_named), &
       new_unittest("face lengths that are not well formed", test_face_lengths_warnings), &
       new_unittest("face lengths for each named strait", test_face_lengths_straits), &
@@ -60,6 +67,13 @@ subroutine collect_tests(testsuite)
       new_unittest("global grid integrals", test_global_integrals) &
       ]
 end subroutine collect_tests
+
+!> Collect the tests of channel lists on a regional spherical grid, which fail until #308 is fixed
+subroutine collect_lon360_tests(testsuite)
+  type(unittest_type), allocatable, intent(out) :: testsuite(:) !< The tests
+
+  testsuite = [ new_unittest("face lengths from a list on a regional spherical grid", test_face_lengths_regional) ]
+end subroutine collect_lon360_tests
 
 !> Write a list of topography edits for a grid with 4 x 3 cells
 subroutine write_edits_file(filename, i_edit, j_edit, z_edit)
@@ -100,6 +114,7 @@ subroutine test_topography_named(error)
   real :: lon, lat, expected ! The coordinates of a cell [degrees], and its expected depth [m]
   real :: ydist ! The fractional distance across the domain from the south [nondim]
   character(len=10) :: names(4) ! The names of the topographies
+  integer :: n_capped ! The number of cells where the analytic depth exceeds the maximum depth
   integer :: n, i, j, i0, j0 ! Indices
 
   names = [character(len=10) :: "flat", "spoon", "bowl", "halfpipe"]
@@ -181,6 +196,33 @@ subroutine test_topography_named(error)
   deallocate(D)
   call release_dyn_grid(dG)
   call test_fixture_end(fx)
+
+  ! With a decay scale of 4000 km, ten times the default, D0 is about 3 times (Dmax - Dedge), so the analytic spoon
+  ! is deeper than the maximum depth in the two southern rows of the two middle columns, where it is capped, and
+  ! shallower elsewhere.  The edge depth is also not the default.
+  Dmax = 4000.0 ; Dedge = 300.0 ; expdecay = 4.0e6
+  call test_fixture_init(fx, "topo_named_spoon", [character(len=60) :: 'GRID_CONFIG = "spherical"', &
+                         'AXIS_UNITS = "degrees"', 'SOUTHLAT = -30.0', 'LENLAT = 60.0', 'WESTLON = 10.0', &
+                         'LENLON = 40.0', 'MAXIMUM_DEPTH = 4000.0', 'ROTATION = "2omegasinlat"', &
+                         'RAD_EARTH = 6.378e6', 'TOPOG_SLOPE_SCALE = 4.0e6', 'EDGE_DEPTH = 300.0'])
+  call build_dyn_grid(fx, dG)
+  allocate(D(dG%isd:dG%ied, dG%jsd:dG%jed), source=-1.0)
+  call initialize_topography_named(D, dG, fx%PF, "spoon", Dmax*fx%US%m_to_Z, fx%US)
+  D0 = (Dmax - Dedge) / (1.0 - exp(-0.5*60.0*6.378e6*pi/(180.0*expdecay)))**2
+  ex = 6.378e6*pi / (180.0*expdecay)
+  i0 = dG%isc - 1 ; j0 = dG%jsc - 1
+  n_capped = 0
+  do j=1,3 ; do i=1,4
+    lon = 10.0 + 10.0*(real(i) - 0.5) ; lat = -30.0 + 20.0*(real(j) - 0.5)
+    expected = Dedge + D0 * sin(pi*(lon - 10.0)/40.0) * (1.0 - exp((lat - 30.0)*ex))
+    if (expected > Dmax) n_capped = n_capped + 1
+    call check_real(error, D(i0+i,j0+j)*fx%US%Z_to_m, min(expected, Dmax), more="spoon with a long decay scale", &
+                    thr=1.0e-9, rel=.true.)
+  enddo ; enddo
+  call check(error, n_capped, 4, more="number of cells where the analytic spoon is deeper than the maximum depth")
+  deallocate(D)
+  call release_dyn_grid(dG)
+  call test_fixture_end(fx)
 end subroutine test_topography_named
 
 !> The limits keep ocean depths between the minimum and maximum depths.  When MASKING_DEPTH is not set the depth
@@ -192,26 +234,34 @@ subroutine test_limit_topography(error)
   type(test_fixture_type) :: fx ! The model setup
   type(dyn_horgrid_type), pointer :: dG ! The grid that is being tested
   real, allocatable :: D(:,:) ! The bottom depth [Z ~> m]
-  real :: given(5)    ! The depths given to the limiting routine [m]
-  real :: expected(5) ! The depths that are expected after limiting [m]
+  real :: given(6)    ! The depths given to the limiting routine [m]
+  real :: expected(6) ! The depths that are expected after limiting [m]
   character(len=40) :: label ! A description of the case
   integer :: n, k ! Loop indices
 
-  given = [-20.0, 3.0, 7.0, 50.0, 9000.0]
-  do n=1,2
+  ! The last depth is equal to the masking depth of the second and third cases.
+  given = [-20.0, 3.0, 7.0, 50.0, 9000.0, 5.0]
+  do n=1,3
     if (n == 1) then
       call test_fixture_init(fx, "limit_old", [character(len=60) :: 'MINIMUM_DEPTH = 10.0'])
       ! Without MASKING_DEPTH, the depths are limited to between 0.5*MINIMUM_DEPTH and the maximum depth.
-      expected = [5.0, 5.0, 7.0, 50.0, 4000.0]
-    else
+      expected = [5.0, 5.0, 7.0, 50.0, 4000.0, 5.0]
+    elseif (n == 2) then
       call test_fixture_init(fx, "limit_new", [character(len=60) :: 'MINIMUM_DEPTH = 10.0', 'MASKING_DEPTH = 5.0'])
       ! With MASKING_DEPTH of 5 m, depths of 5 m or less are land and are set to 5 m, and the deeper depths
       ! between 5 m and the minimum depth of 10 m are raised to 10 m.
-      expected = [5.0, 5.0, 10.0, 50.0, 4000.0]
+      expected = [5.0, 5.0, 10.0, 50.0, 4000.0, 5.0]
+    else
+      call test_fixture_init(fx, "limit_mask_deeper", [character(len=60) :: 'MINIMUM_DEPTH = 0.0', &
+                             'MASKING_DEPTH = 5.0'])
+      ! With MASKING_DEPTH deeper than MINIMUM_DEPTH, the shallower of the two, 0 m, is used: depths that are not
+      ! deeper than 0 m are set to 0 m, and the others are only limited by the maximum depth.  The depths of 3 and
+      ! 5 m are kept here, and are masked as land later because they are not deeper than MASKING_DEPTH.
+      expected = [0.0, 3.0, 7.0, 50.0, 4000.0, 5.0]
     endif
     call build_dyn_grid(fx, dG)
     allocate(D(dG%isd:dG%ied, dG%jsd:dG%jed))
-    do k=1,5
+    do k=1,6
       D(:,:) = given(k)*fx%US%m_to_Z
       call limit_topography(D, dG, fx%PF, 4000.0*fx%US%m_to_Z, fx%US)
       write(label, '("case ",i0,", given depth ",f0.1)') n, given(k)
@@ -249,6 +299,10 @@ end subroutine test_diagnose_max_depth
 !> Depths read from a file are placed at the cells of the global grid, and a list of edits then replaces some of
 !! them, with negative values (heights) converted to depths.  An edit to the masking depth is an error unless the
 !! land mask is allowed to change.  The depths are limited by MAXIMUM_DEPTH when the grid is set up by the model.
+!!
+!! An edit to any other depth is applied even when it makes an ocean cell land or a land cell ocean, which may not
+!! be intended (#309).  So that these tests do not depend on the answer, every edit here that
+!! changes the land mask is made with ALLOW_LANDMASK_CHANGES = True.
 subroutine test_topography_file(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -256,14 +310,17 @@ subroutine test_topography_file(error)
   real, allocatable :: D(:,:) ! The bottom depth [Z ~> m]
   real :: depth(4,3) ! The depths in the file [m]
   real :: expected(4,3) ! The depths that are expected after the edits [m]
+  real :: expected_mask(3) ! The expected land mask of the first three cells of the first row [nondim]
   integer :: n, i, j, i0, j0 ! Indices
 
   do j=1,3 ; do i=1,4 ; depth(i,j) = 100.0*real(i) + 10.0*real(j) ; enddo ; enddo
   call write_h_file("test_topog.nc", "depth", depth)
   call write_edits_file("test_edits.nc", [1, 3], [1, 2], [555.0, -777.0])
   call write_edits_file("test_edits_zero.nc", [0], [1], [0.0])
+  ! Edits to the masking depth of the fourth case, to a height of 3 m and to a depth of 7 m in the first row.
+  call write_edits_file("test_edits_mask.nc", [0, 1, 2], [0, 0, 0], [5.0, -3.0, 7.0])
 
-  do n=1,3
+  do n=1,5
     select case (n)
       case (1)
         call test_fixture_init(fx, "topo_file", [character(len=60) :: 'TOPO_CONFIG = "file"', &
@@ -272,10 +329,20 @@ subroutine test_topography_file(error)
         call test_fixture_init(fx, "topo_file_edit", [character(len=60) :: 'TOPO_CONFIG = "file"', &
                                'TOPO_FILE = "test_topog.nc"', 'TOPO_EDITS_FILE = "test_edits.nc"', &
                                'MAXIMUM_DEPTH = 1000.0'])
-      case default
+      case (3)
         call test_fixture_init(fx, "topo_file_zero", [character(len=60) :: 'TOPO_CONFIG = "file"', &
                                'TOPO_FILE = "test_topog.nc"', 'TOPO_EDITS_FILE = "test_edits_zero.nc"', &
                                'ALLOW_LANDMASK_CHANGES = True', 'MAXIMUM_DEPTH = 1000.0'])
+      case (4)
+        call test_fixture_init(fx, "topo_file_masking", [character(len=60) :: 'TOPO_CONFIG = "file"', &
+                               'TOPO_FILE = "test_topog.nc"', 'TOPO_EDITS_FILE = "test_edits_mask.nc"', &
+                               'ALLOW_LANDMASK_CHANGES = True', 'MAXIMUM_DEPTH = 1000.0', &
+                               'MINIMUM_DEPTH = 10.0', 'MASKING_DEPTH = 5.0'])
+      case default
+        call test_fixture_init(fx, "topo_file_no_masking", [character(len=60) :: 'TOPO_CONFIG = "file"', &
+                               'TOPO_FILE = "test_topog.nc"', 'TOPO_EDITS_FILE = "test_edits_mask.nc"', &
+                               'ALLOW_LANDMASK_CHANGES = True', 'MAXIMUM_DEPTH = 1000.0', &
+                               'MINIMUM_DEPTH = 10.0'])
     end select
     call build_dyn_grid(fx, dG)
     i0 = dG%isc - 1 ; j0 = dG%jsc - 1
@@ -283,6 +350,15 @@ subroutine test_topography_file(error)
     if (n == 1) expected = min(expected, 350.0)
     if (n == 2) then ; expected(2,2) = 555.0 ; expected(4,3) = 777.0 ; endif
     if (n == 3) expected(1,2) = 0.0
+    if (n == 4) then
+      ! With MASKING_DEPTH = 5 m, the edits to 5 m and to a height of 3 m are land, at the masking depth, and the
+      ! edit to 7 m is ocean and raised to MINIMUM_DEPTH.
+      expected(1:3,1) = [5.0, 5.0, 10.0] ; expected_mask(:) = [0.0, 0.0, 1.0]
+    elseif (n == 5) then
+      ! Without MASKING_DEPTH, all three edits are shallower than MINIMUM_DEPTH, so they are land, and they are
+      ! limited to at least half of MINIMUM_DEPTH.
+      expected(1:3,1) = [5.0, 5.0, 7.0] ; expected_mask(:) = [0.0, 0.0, 0.0]
+    endif
     do j=1,3 ; do i=1,4
       call check_real(error, dG%bathyT(i0+i,j0+j)*fx%US%Z_to_m, expected(i,j), thr=1.0e-12, rel=.true., &
                       more="depth after reading the file")
@@ -290,6 +366,13 @@ subroutine test_topography_file(error)
     if (n == 3) then
       call check_real(error, dG%mask2dT(i0+1,j0+2), 0.0, more="an edit to zero depth changes the land mask", thr=0.0)
       call check_real(error, dG%mask2dT(i0+2,j0+2), 1.0, more="other cells stay ocean", thr=0.0)
+    endif
+    if (n >= 4) then
+      do i=1,3
+        call check_real(error, dG%mask2dT(i0+i,j0+1), expected_mask(i), thr=0.0, &
+                        more="land mask after edits that depend on MASKING_DEPTH")
+      enddo
+      call check_real(error, dG%mask2dT(i0+4,j0+1), 1.0, more="a cell that is not edited stays ocean", thr=0.0)
     endif
     if (n == 1) then
       call check_real(error, dG%max_depth*fx%US%Z_to_m, 350.0, more="maximum depth", thr=1.0e-12, rel=.true.)
@@ -431,6 +514,36 @@ subroutine test_rotation_beta(error)
   call test_fixture_end(fx)
 end subroutine test_rotation_beta
 
+!> With a Coriolis parameter at the corners of a * I + b * J, where I and J are the corner indices, the gradient of
+!! f is a / dx in x and b / dy in y.  The cells are 50 km wide and 100 km long, so that using the wrong grid
+!! spacing changes the answer.  The domain is reentrant in x, so the halo update fills the halo columns.
+subroutine test_grad_coriolis(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(dyn_horgrid_type), pointer :: dG ! The grid that is being tested
+  real :: a, b ! The changes of f from one corner to the next in x and in y [s-1]
+  integer :: i, j ! Indices
+
+  a = 3.0e-6 ; b = -2.0e-6
+  call test_fixture_init(fx, "grad_coriolis", [character(len=60) :: 'LENLON = 200.0', 'LENLAT = 300.0', &
+                         'ROTATION = "beta"', 'AXIS_UNITS = "k"'])
+  call build_dyn_grid(fx, dG)
+  call check_real(error, dG%dxT(dG%isc,dG%jsc)*fx%US%L_to_m, 5.0e4, thr=1.0e-12, rel=.true., more="cell width")
+  call check_real(error, dG%dyT(dG%isc,dG%jsc)*fx%US%L_to_m, 1.0e5, thr=1.0e-12, rel=.true., more="cell length")
+  do j=dG%JsdB,dG%JedB ; do i=dG%IsdB,dG%IedB
+    dG%CoriolisBu(i,j) = (a*real(i) + b*real(j)) * fx%US%T_to_s
+  enddo ; enddo
+  call MOM_calculate_grad_Coriolis(dG%dF_dx, dG%dF_dy, dG, fx%US)
+  do j=dG%jsc,dG%jec ; do i=dG%isc-1,dG%iec+1
+    call check_real(error, dG%dF_dx(i,j)*fx%US%s_to_T*fx%US%m_to_L, a / 5.0e4, thr=1.0e-12, rel=.true., &
+                    more="df/dx is a / dx")
+    call check_real(error, dG%dF_dy(i,j)*fx%US%s_to_T*fx%US%m_to_L, b / 1.0e5, thr=1.0e-12, rel=.true., &
+                    more="df/dy is b / dy")
+  enddo ; enddo
+  call release_dyn_grid(dG)
+  call test_fixture_end(fx)
+end subroutine test_grad_coriolis
+
 !> On a grid that follows lines of latitude and longitude the rotation angle is zero, so the sine is 0 and the
 !! cosine 1.  On a grid that is rotated by an angle theta clockwise from north, they are sin(theta) and cos(theta).
 !! The default method is not affected by an offset of 360 degrees in the longitudes, but the older method is.
@@ -480,6 +593,27 @@ subroutine test_grid_rotation(error)
       endif
     enddo ; enddo
   enddo
+
+  ! The same rotated grid centered on 60N, with its longitudes divided by cos(60 degrees) = 1/2 so that the cells
+  ! have the same shape, gives the same angle with both methods, which scale the differences of longitude by the
+  ! cosine of the latitude.  The latitudes vary by less than 1e-3 degrees, which changes the cosine by less than
+  ! 3e-5 of its value.
+  h = 1.0e-4
+  do n=1,2
+    do j=dG%jsd,dG%jed ; do i=dG%isd,dG%ied
+      dG%geoLonT(i,j) = 2.0*h*(cos(theta)*(real(i) - 0.5) + sin(theta)*(real(j) - 0.5))
+    enddo ; enddo
+    do j=dG%JsdB,dG%JedB ; do i=dG%IsdB,dG%IedB
+      dG%geoLonBu(i,j) = 2.0*h*(cos(theta)*real(i) + sin(theta)*real(j))
+      dG%geoLatBu(i,j) = 60.0 + h*(-sin(theta)*real(i) + cos(theta)*real(j))
+    enddo ; enddo
+    if (n == 1) call initialize_grid_rotation_angle(dG, fx%PF)
+    if (n == 2) call initialize_grid_rotation_angle(dG, fxb%PF)
+    do j=dG%jsc,dG%jec ; do i=dG%isc,dG%iec
+      call check_real(error, dG%sin_rot(i,j), sin(theta), more="rotated grid at 60N sin_rot", thr=1.0e-4)
+      call check_real(error, dG%cos_rot(i,j), cos(theta), more="rotated grid at 60N cos_rot", thr=1.0e-4)
+    enddo ; enddo
+  enddo
   call release_dyn_grid(dG)
   call test_fixture_end(fx) ; call test_fixture_end(fxb)
 end subroutine test_grid_rotation
@@ -498,6 +632,7 @@ subroutine write_channel_list(filename)
   write(unit, '(a)') "U_WIDTH_POR  199.0 201.0 40.0 60.0  25000.0  -100.0 -10.0 -50.0"
   write(unit, '(a)') "V_WIDTH_POR  249.0 251.0 199.0 201.0  15000.0  -300.0 -30.0 -150.0"
   write(unit, '(a)') "U_WIDTH    299.0  301.0  240.0  260.0  5.0e5   ! wider than the cell, so no change"
+  write(unit, '(a)') "V_WIDTH    349.0  351.0  199.0  201.0  5.0e5   ! wider than the cell, so no change"
   write(unit, '(a)') "u_width    2.0e4  3.0e4  240.0  260.0  1000.0   ! outside the domain, so it is not used"
   close(unit)
 end subroutine write_channel_list
@@ -505,12 +640,14 @@ end subroutine write_channel_list
 !> Face lengths in a list are read from lines of a text file, with comments removed, and open widths are limited
 !! to the width of the cell face.  The faces in the ranges of latitude and longitude are narrowed to the given
 !! width, but not beyond the width of the face itself, and the porous barrier depths are set for the "POR" lines.
+!! The areas of the faces are the open lengths times the face widths, and their inverses are 0 at closed faces.
 subroutine test_face_lengths_list(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx, fx0 ! The model setups, with and without the channel list
   type(dyn_horgrid_type), pointer :: dG, dG0 ! The grids with and without the channel list
   integer :: i, j, i0, j0 ! Indices
   real :: dy_expected, dx_expected ! The expected face lengths [m]
+  real :: area ! The expected area of a face [m2]
   character(len=120), pointer :: lines(:) => NULL() ! The lines read from the file
   integer :: unit, num_lines ! A file unit and the number of lines
   logical :: in_use ! True if a file unit is in use
@@ -529,19 +666,32 @@ subroutine test_face_lengths_list(error)
     if ((i == i0+1) .and. (j == j0+2)) dy_expected = 3.0e4
     if ((i == i0+2) .and. (j == j0+1)) dy_expected = 2.5e4
     call check_real(error, dG%dy_Cu(i,j)*fx%US%L_to_m, dy_expected, thr=1.0e-12*dy_expected, more="open u-face length")
-    call check_real(error, dG%areaCu(i,j), dG%dxCu(i,j)*dG%dy_Cu(i,j), thr=1.0e-12*dG%areaCu(i,j), &
-                    more="u-face area")
-    call check_real(error, dG%IareaCu(i,j), dG%mask2dCu(i,j)/dG%areaCu(i,j), thr=1.0e-12*dG%IareaCu(i,j), &
-                    more="inverse u-face area")
+    area = dG0%dxCu(i,j)*fx%US%L_to_m * dy_expected
+    call check_real(error, dG%areaCu(i,j)*fx%US%L_to_m**2, area, thr=1.0e-12*area, more="u-face area")
+    call check_real(error, dG%IareaCu(i,j)*fx%US%m_to_L**2, 1.0/area, thr=1.0e-12/area, more="inverse u-face area")
   enddo ; enddo
   do j=dG%jsc-1,dG%jec ; do i=dG%isc,dG%iec
-    ! The v-face at column 2, J = 1 is narrowed to 20 km and at column 3, J = 2 to 15 km.
+    ! The v-face at column 2, J = 1 is narrowed to 20 km and at column 3, J = 2 to 15 km.  The v-faces at the
+    ! southern and northern walls are closed.
     dx_expected = dG0%dx_Cv(i,j)*fx%US%L_to_m
     if ((i == i0+2) .and. (j == j0+1)) dx_expected = 2.0e4
     if ((i == i0+3) .and. (j == j0+2)) dx_expected = 1.5e4
     call check_real(error, dG%dx_Cv(i,j)*fx%US%L_to_m, dx_expected, thr=1.0e-12*max(dx_expected, 1.0), &
                     more="open v-face length")
+    area = dG0%dyCv(i,j)*fx%US%L_to_m * dx_expected
+    call check_real(error, dG%areaCv(i,j)*fx%US%L_to_m**2, area, thr=1.0e-12*area, more="v-face area")
+    if (area > 0.0) then
+      call check_real(error, dG%IareaCv(i,j)*fx%US%m_to_L**2, 1.0/area, thr=1.0e-12/area, &
+                      more="inverse v-face area")
+    else
+      call check_real(error, dG%IareaCv(i,j), 0.0, thr=0.0, more="inverse area of a closed v-face")
+    endif
   enddo ; enddo
+  ! The face that is wider than the line's width is not widened.
+  call check_real(error, dG%dx_Cv(i0+4,j0+2)*fx%US%L_to_m, 1.0e5, thr=1.0e-12*1.0e5, &
+                  more="a v-face is not widened by the list")
+  call check_real(error, dG%dy_Cu(i0+3,j0+3)*fx%US%L_to_m, 1.0e5, thr=1.0e-12*1.0e5, &
+                  more="a u-face is not widened by the list")
   ! The porous barrier parameters are set for the faces on the "POR" lines, in m, with Dmin <= Davg <= Dmax.
   call check_real(error, dG%porous_DminU(i0+2,j0+1)*fx%US%Z_to_m, -100.0, more="porous Dmin at the u-face", &
                   thr=1.0e-12*100.0)
@@ -551,6 +701,8 @@ subroutine test_face_lengths_list(error)
                   thr=1.0e-12*50.0)
   call check_real(error, dG%porous_DminV(i0+3,j0+2)*fx%US%Z_to_m, -300.0, more="porous Dmin at the v-face", &
                   thr=1.0e-12*300.0)
+  call check_real(error, dG%porous_DmaxV(i0+3,j0+2)*fx%US%Z_to_m, -30.0, more="porous Dmax at the v-face", &
+                  thr=1.0e-12*30.0)
   call check_real(error, dG%porous_DavgV(i0+3,j0+2)*fx%US%Z_to_m, -150.0, more="porous Davg at the v-face", &
                   thr=1.0e-12*150.0)
   call check_real(error, dG%porous_DminU(i0+1,j0+2), 0.0, more="porous Dmin at a face on a line without POR", &
@@ -558,10 +710,16 @@ subroutine test_face_lengths_list(error)
 
   ! A face that is closed by the land mask is not modified, so its open length stays 0.
   call check_real(error, dG%mask2dCu(i0+1,j0+2), 1.0, more="the narrowed u-face is open to begin with", thr=0.0)
-  dG%mask2dCu(i0+1,j0+2) = 0.0
+  call check_real(error, dG%mask2dCv(i0+2,j0+1), 1.0, more="the narrowed v-face is open to begin with", thr=0.0)
+  dG%mask2dCu(i0+1,j0+2) = 0.0 ; dG%mask2dCv(i0+2,j0+1) = 0.0
   call reset_face_lengths_list(dG, fx%PF, fx%US)
-  call check_real(error, dG%dy_Cu(i0+1,j0+2), 0.0, more="a land face is not opened by the list", thr=0.0)
-  call check_real(error, dG%IareaCu(i0+1,j0+2), 0.0, more="the inverse area of a land face", thr=0.0)
+  call check_real(error, dG%dy_Cu(i0+1,j0+2), 0.0, more="a land u-face is not opened by the list", thr=0.0)
+  call check_real(error, dG%IareaCu(i0+1,j0+2), 0.0, more="the inverse area of a land u-face", thr=0.0)
+  call check_real(error, dG%dx_Cv(i0+2,j0+1), 0.0, more="a land v-face is not opened by the list", thr=0.0)
+  call check_real(error, dG%areaCv(i0+2,j0+1), 0.0, more="the area of a land v-face", thr=0.0)
+  call check_real(error, dG%IareaCv(i0+2,j0+1), 0.0, more="the inverse area of a land v-face", thr=0.0)
+  call check_real(error, dG%dx_Cv(i0+3,j0+2)*fx%US%L_to_m, 1.5e4, thr=1.0e-12*1.5e4, &
+                  more="an open v-face is narrowed again")
 
   ! Reading the list directly gives the lines with their comments removed.
   ! The routine requires a positive unit number, which newunit does not give.
@@ -570,7 +728,7 @@ subroutine test_face_lengths_list(error)
   enddo
   open(unit, file="test_channel_list", status='old', action='read')
   call read_face_length_list(unit, "test_channel_list", num_lines, lines)
-  call check(error, num_lines, 6, more="number of width lines in the list")
+  call check(error, num_lines, 7, more="number of width lines in the list")
   allocate(lines(num_lines))
   call read_face_length_list(unit, "test_channel_list", num_lines, lines)
   close(unit)
@@ -582,49 +740,216 @@ subroutine test_face_lengths_list(error)
   call test_fixture_end(fx) ; call test_fixture_end(fx0)
 end subroutine test_face_lengths_list
 
+!> Write a channel list with lines whose longitudes are shifted by the length of the domain, 400 km, for a grid with
+!! cells that are 100 km wide and 200 km long
+subroutine write_shifted_channel_list(filename)
+  character(len=*), intent(in) :: filename !< The name of the file to write
+  ! Local variables
+  integer :: unit ! The file unit
+
+  open(newunit=unit, file=filename, status='replace', action='write')
+  write(unit, '(a)') "U_WIDTH    499.0  501.0   90.0  110.0   30000.0   ! the u-face at x = 100 km, y = 100 km"
+  write(unit, '(a)') "V_WIDTH   -251.0 -249.0  190.0  210.0   20000.0   ! the v-face at x = 150 km, y = 200 km"
+  close(unit)
+end subroutine write_shifted_channel_list
+
+!> With CHANNEL_LIST_360_LON_CHECK, the default, a line of the channel list also matches faces whose longitudes
+!! differ from its range by the length of the domain, which is 400 km here, so a line at 500 km narrows the u-face at
+!! 100 km and one at -250 km the v-face at 150 km.  Without it, neither face is narrowed.  The cells are 100 km wide
+!! and 200 km long, so that the areas of the faces show which grid spacing they use.
+subroutine test_face_lengths_shifted(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx, fx0 ! The model setups, with and without the channel list
+  type(dyn_horgrid_type), pointer :: dG, dG0 ! The grids with and without the channel list
+  real :: expected ! The expected open face length [m]
+  real :: area ! The expected area of a face [m2]
+  character(len=20) :: label ! A description of the case
+  integer :: n, i, j, i0, j0 ! Indices
+
+  call write_shifted_channel_list("test_shifted_channel_list")
+  call test_fixture_init(fx0, "chan_shift_none", [character(len=60) :: 'LENLAT = 600.0'])
+  call build_dyn_grid(fx0, dG0)
+  call check_real(error, dG0%dyCv(dG0%isc+1,dG0%jsc)*fx0%US%L_to_m, 2.0e5, thr=1.0e-12*2.0e5, &
+                  more="the cells are 200 km long")
+  do n=1,2
+    if (n == 1) then
+      call test_fixture_init(fx, "chan_shift", [character(len=60) :: 'CHANNEL_CONFIG = "list"', &
+                             'CHANNEL_LIST_FILE = "test_shifted_channel_list"', 'LENLAT = 600.0'])
+      label = "with the shift"
+    else
+      call test_fixture_init(fx, "chan_shift_off", [character(len=60) :: 'CHANNEL_CONFIG = "list"', &
+                             'CHANNEL_LIST_FILE = "test_shifted_channel_list"', 'CHANNEL_LIST_360_LON_CHECK = False', &
+                             'LENLAT = 600.0'])
+      label = "without the shift"
+    endif
+    call build_dyn_grid(fx, dG)
+    i0 = dG%isc - 1 ; j0 = dG%jsc - 1
+    do j=dG%jsc,dG%jec ; do i=dG%isc-1,dG%iec
+      expected = dG0%dy_Cu(i,j)*fx%US%L_to_m
+      if ((n == 1) .and. (i == i0+1) .and. (j == j0+1)) expected = 3.0e4
+      call check_real(error, dG%dy_Cu(i,j)*fx%US%L_to_m, expected, thr=1.0e-12*expected, &
+                      more="open u-face length "//trim(label))
+      area = dG0%dxCu(i,j)*fx%US%L_to_m * expected
+      call check_real(error, dG%areaCu(i,j)*fx%US%L_to_m**2, area, thr=1.0e-12*area, more="u-face area "//trim(label))
+    enddo ; enddo
+    do j=dG%jsc-1,dG%jec ; do i=dG%isc,dG%iec
+      expected = dG0%dx_Cv(i,j)*fx%US%L_to_m
+      if ((n == 1) .and. (i == i0+2) .and. (j == j0+1)) expected = 2.0e4
+      call check_real(error, dG%dx_Cv(i,j)*fx%US%L_to_m, expected, thr=1.0e-12*max(expected, 1.0), &
+                      more="open v-face length "//trim(label))
+      area = dG0%dyCv(i,j)*fx%US%L_to_m * expected
+      call check_real(error, dG%areaCv(i,j)*fx%US%L_to_m**2, area, thr=1.0e-12*area, more="v-face area "//trim(label))
+    enddo ; enddo
+    call release_dyn_grid(dG)
+    call test_fixture_end(fx)
+  enddo
+  call release_dyn_grid(dG0)
+  call test_fixture_end(fx0)
+end subroutine test_face_lengths_shifted
+
+!> A line of the channel list narrows a v-face of an open boundary on the southern edge of the domain, which is
+!! open although it is on the edge of the domain.  The line is used, but it is reported as unused, as the count
+!! of the faces that each line changes starts from the first face of the computational domain
+!! (#310), so FATAL_UNUSED_CHANNEL_WIDTHS = True would stop the model here.  This test keeps the
+!! default of False and checks only the face lengths.
+subroutine test_face_lengths_obc(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(dyn_horgrid_type), pointer :: dG ! The grid that is being tested
+  type(ocean_OBC_type), pointer :: OBC => NULL() ! The open boundaries
+  real :: expected ! The expected open face length [m]
+  integer :: unit, i, i0, j0 ! A file unit and indices
+
+  open(newunit=unit, file="test_obc_channel_list", status='replace', action='write')
+  write(unit, '(a)') "V_WIDTH    149.0  151.0   -1.0    1.0   20000.0   ! the v-face at x = 150 km, y = 0"
+  close(unit)
+  call test_fixture_init(fx, "chan_obc", [character(len=60) :: 'CHANNEL_CONFIG = "list"', &
+                         'CHANNEL_LIST_FILE = "test_obc_channel_list"', 'OBC_NUMBER_OF_SEGMENTS = 1', &
+                         'OBC_SEGMENT_001 = "J=0,I=0:N,FLATHER"'])
+  call build_dyn_grid(fx, dG, OBC=OBC)
+  i0 = dG%isc - 1 ; j0 = dG%jsc - 1
+  do i=1,4
+    call check_real(error, dG%mask2dCv(i0+i,j0), 1.0, thr=0.0, more="the southern open boundary faces are open")
+    expected = 1.0e5 ; if (i == 2) expected = 2.0e4
+    call check_real(error, dG%dx_Cv(i0+i,j0)*fx%US%L_to_m, expected, thr=1.0e-12*expected, &
+                    more="open v-face length at the southern open boundary")
+    call check_real(error, dG%areaCv(i0+i,j0)*fx%US%L_to_m**2, 1.0e5*expected, thr=1.0e-12*1.0e5*expected, &
+                    more="v-face area at the southern open boundary")
+  enddo
+  call release_dyn_grid(dG, OBC)
+  call test_fixture_end(fx)
+end subroutine test_face_lengths_obc
+
+!> On a regional spherical grid from 10E to 50E, a line of the channel list at 60E, outside the domain, should not
+!! narrow any face, and a line at -330E, which is 30E and the parameter description of CHANNEL_LIST_360_LON_CHECK
+!! says is allowed, should narrow the face at 30E.  The longitudes of the lines are instead shifted by the length
+!! of the domain, LENLON = 40 degrees, rather than by 360 degrees, so the line at 60E narrows the face at 20E and the
+!! line at -330E is not used.  The checks of this test fail until #308 is fixed.
+subroutine test_face_lengths_regional(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(dyn_horgrid_type), pointer :: dG ! The grid that is being tested
+  real :: expected ! The expected open face length [m]
+  integer :: unit, i, j, i0, j0 ! A file unit and indices
+
+  open(newunit=unit, file="test_regional_channel_list", status='replace', action='write')
+  write(unit, '(a)') "U_WIDTH     59.0   61.0   -1.0    1.0    1000.0   ! 60E, which is outside the domain"
+  write(unit, '(a)') "U_WIDTH   -331.0 -329.0   19.0   21.0    2000.0   ! 30E, 20N"
+  close(unit)
+  call test_fixture_init(fx, "chan_regional", [character(len=60) :: 'GRID_CONFIG = "spherical"', &
+                         'AXIS_UNITS = "degrees"', 'SOUTHLAT = -30.0', 'LENLAT = 60.0', 'WESTLON = 10.0', &
+                         'LENLON = 40.0', 'REENTRANT_X = False', 'ROTATION = "2omegasinlat"', &
+                         'CHANNEL_CONFIG = "list"', 'CHANNEL_LIST_FILE = "test_regional_channel_list"'])
+  call build_dyn_grid(fx, dG)
+  i0 = dG%isc - 1 ; j0 = dG%jsc - 1
+  ! The u-faces I = 1 and 2 are at 20E and 30E, and the rows j = 2 and 3 are centered at 0 and 20N.
+  call check_real(error, dG%geoLonCu(i0+1,j0+2), 20.0, thr=1.0e-12, more="longitude of the u-face I = 1")
+  call check_real(error, dG%geoLonCu(i0+2,j0+3), 30.0, thr=1.0e-12, more="longitude of the u-face I = 2")
+  call check_real(error, dG%geoLatCu(i0+2,j0+3), 20.0, thr=1.0e-12, more="latitude of the row j = 3")
+  do j=dG%jsc,dG%jec ; do i=dG%isc,dG%iec-1
+    expected = dG%dyCu(i,j)*fx%US%L_to_m
+    if ((i == i0+2) .and. (j == j0+3)) expected = 2000.0
+    call check_real(error, dG%dy_Cu(i,j)*fx%US%L_to_m, expected, thr=1.0e-12*expected, &
+                    more="open u-face length on a regional grid (#308)")
+  enddo ; enddo
+  call release_dyn_grid(dG)
+  call test_fixture_end(fx)
+end subroutine test_face_lengths_regional
+
 !> The named channel configuration narrows the Strait of Gibraltar (12 km, at 35.5N, 5W for the zonal faces) and the
-!! Bosporus (2.5 km, at 41N, 28.5E, for the meridional faces).  Only faces within the strait are changed.
+!! Bosporus (2.5 km, at 41N, 28.5E, for the meridional faces).  Only faces within the strait are changed, and the faces
+!! of the strait that are closed by the land mask stay closed.  The areas of the faces are the open lengths times the
+!! face widths, and their inverses are 0 at closed faces.
 subroutine test_face_lengths_named(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx, fx0 ! The model setups, with and without the named channels
   type(dyn_horgrid_type), pointer :: dG, dG0 ! The grids with and without the narrowed straits
   integer :: n, i, j, i0, j0 ! Indices
   real :: expected ! The expected face length [m]
+  real :: area ! The expected area of a face [m2]
+  real :: depth(4,3) ! The depths in the topography files [m]
+  character(len=60) :: grid_lines(5) ! The parameters of the grid of a case
+  character(len=60) :: topo_lines(3) ! The parameters for the topography of a case
 
-  do n=1,2
-    if (n == 1) then
+  ! In the third case the cell east of the face at 5W in the middle row is land, and in the fourth case the cell
+  ! north of the face at 28.5E, 41N is land.
+  depth(:,:) = 1000.0 ; depth(4,2) = 0.0
+  call write_h_file("test_named_topog_gib.nc", "depth", depth)
+  depth(:,:) = 1000.0 ; depth(2,3) = 0.0
+  call write_h_file("test_named_topog_bos.nc", "depth", depth)
+  do n=1,4
+    if ((n == 1) .or. (n == 3)) then
       ! Cells are 1 degree wide, with u-faces at 8, 7, 6, 5 and 4 degrees west and rows of cells centered at
       ! 34.5, 35.5 and 36.5 degrees north, so the faces at 6W and 5W in the middle row are inside the strait.
-      call test_fixture_init(fx0, "named_none", [character(len=60) :: 'GRID_CONFIG = "spherical"', &
-                             'AXIS_UNITS = "degrees"', 'SOUTHLAT = 34.0', 'LENLAT = 3.0', 'WESTLON = -8.0', &
-                             'LENLON = 4.0', 'ROTATION = "2omegasinlat"'])
-      call test_fixture_init(fx, "named_gib", [character(len=60) :: 'GRID_CONFIG = "spherical"', &
-                             'AXIS_UNITS = "degrees"', 'SOUTHLAT = 34.0', 'LENLAT = 3.0', 'WESTLON = -8.0', &
-                             'LENLON = 4.0', 'ROTATION = "2omegasinlat"', 'CHANNEL_CONFIG = "global_1deg"'])
+      grid_lines = [character(len=60) :: 'GRID_CONFIG = "spherical"', 'AXIS_UNITS = "degrees"', &
+                    'SOUTHLAT = 34.0', 'LENLAT = 3.0', 'WESTLON = -8.0']
     else
       ! The v-faces at 41N are in the middle of the cell columns at 27.5, 28.5, 29.5 and 30.5 degrees east.
-      call test_fixture_init(fx0, "named_none2", [character(len=60) :: 'GRID_CONFIG = "spherical"', &
-                             'AXIS_UNITS = "degrees"', 'SOUTHLAT = 39.0', 'LENLAT = 3.0', 'WESTLON = 27.0', &
-                             'LENLON = 4.0', 'ROTATION = "2omegasinlat"'])
-      call test_fixture_init(fx, "named_bos", [character(len=60) :: 'GRID_CONFIG = "spherical"', &
-                             'AXIS_UNITS = "degrees"', 'SOUTHLAT = 39.0', 'LENLAT = 3.0', 'WESTLON = 27.0', &
-                             'LENLON = 4.0', 'ROTATION = "2omegasinlat"', 'CHANNEL_CONFIG = "global_1deg"'])
+      grid_lines = [character(len=60) :: 'GRID_CONFIG = "spherical"', 'AXIS_UNITS = "degrees"', &
+                    'SOUTHLAT = 39.0', 'LENLAT = 3.0', 'WESTLON = 27.0']
     endif
+    topo_lines = [character(len=60) :: 'TOPO_CONFIG = "flat"', 'MAXIMUM_DEPTH = 1000.0', 'MINIMUM_DEPTH = 0.0']
+    if (n == 3) topo_lines = [character(len=60) :: 'TOPO_CONFIG = "file"', 'MAXIMUM_DEPTH = 1000.0', &
+                              'TOPO_FILE = "test_named_topog_gib.nc"']
+    if (n == 4) topo_lines = [character(len=60) :: 'TOPO_CONFIG = "file"', 'MAXIMUM_DEPTH = 1000.0', &
+                              'TOPO_FILE = "test_named_topog_bos.nc"']
+    call test_fixture_init(fx0, "named_none", [character(len=60) :: grid_lines, topo_lines, 'LENLON = 4.0', &
+                           'ROTATION = "2omegasinlat"'])
+    call test_fixture_init(fx, "named_strait", [character(len=60) :: grid_lines, topo_lines, 'LENLON = 4.0', &
+                           'ROTATION = "2omegasinlat"', 'CHANNEL_CONFIG = "global_1deg"'])
     call build_dyn_grid(fx0, dG0)
     call build_dyn_grid(fx, dG)
     i0 = dG%isc - 1 ; j0 = dG%jsc - 1
+    if (n == 3) call check_real(error, dG%mask2dCu(i0+3,j0+2), 0.0, thr=0.0, more="the face at 5W is closed")
+    if (n == 4) call check_real(error, dG%mask2dCv(i0+2,j0+2), 0.0, thr=0.0, more="the face at 28.5E is closed")
     do j=dG%jsc,dG%jec ; do i=dG%isc-1,dG%iec
       expected = dG0%dy_Cu(i,j)*fx%US%L_to_m
-      if ((n == 1) .and. (j == j0+2) .and. ((i == i0+2) .or. (i == i0+3))) expected = 12000.0
+      if (((n == 1) .or. (n == 3)) .and. (j == j0+2) .and. ((i == i0+2) .or. (i == i0+3))) expected = 12000.0
+      if ((n == 3) .and. (j == j0+2) .and. (i == i0+3)) expected = 0.0
       call check_real(error, dG%dy_Cu(i,j)*fx%US%L_to_m, expected, thr=1.0e-12*expected, more="open u-face length")
-      call check_real(error, dG%areaCu(i,j), dG%dxCu(i,j)*dG%dy_Cu(i,j), thr=1.0e-12*dG%areaCu(i,j), &
-                      more="u-face area")
+      area = dG0%dxCu(i,j)*fx%US%L_to_m * expected
+      call check_real(error, dG%areaCu(i,j)*fx%US%L_to_m**2, area, thr=1.0e-12*area, more="u-face area")
+      if (area > 0.0) then
+        call check_real(error, dG%IareaCu(i,j)*fx%US%m_to_L**2, 1.0/area, thr=1.0e-12/area, &
+                        more="inverse u-face area")
+      else
+        call check_real(error, dG%IareaCu(i,j), 0.0, thr=0.0, more="inverse area of a closed u-face")
+      endif
     enddo ; enddo
     do j=dG%jsc-1,dG%jec ; do i=dG%isc,dG%iec
       expected = dG0%dx_Cv(i,j)*fx%US%L_to_m
-      if ((n == 2) .and. (j == j0+2) .and. (i == i0+2)) expected = 2500.0
+      if (((n == 2) .or. (n == 4)) .and. (j == j0+2) .and. (i == i0+2)) expected = 2500.0
+      if ((n == 4) .and. (j == j0+2) .and. (i == i0+2)) expected = 0.0
       call check_real(error, dG%dx_Cv(i,j)*fx%US%L_to_m, expected, thr=1.0e-12*max(expected, 1.0), &
                       more="open v-face length")
+      area = dG0%dyCv(i,j)*fx%US%L_to_m * expected
+      call check_real(error, dG%areaCv(i,j)*fx%US%L_to_m**2, area, thr=1.0e-12*area, more="v-face area")
+      if (area > 0.0) then
+        call check_real(error, dG%IareaCv(i,j)*fx%US%m_to_L**2, 1.0/area, thr=1.0e-12/area, &
+                        more="inverse v-face area")
+      else
+        call check_real(error, dG%IareaCv(i,j), 0.0, thr=0.0, more="inverse area of a closed v-face")
+      endif
     enddo ; enddo
     call release_dyn_grid(dG) ; call release_dyn_grid(dG0)
     call test_fixture_end(fx) ; call test_fixture_end(fx0)
@@ -723,9 +1048,9 @@ subroutine test_face_lengths_straits(error)
     write(lat_line, '("SOUTHLAT = ",f0.4)') south(n)
     write(lon_line, '("WESTLON = ",f0.4)') west(n)
     write(label, '("strait case ",i0)') n
-    call test_fixture_init(fx, "strait", [character(len=60) :: 'GRID_CONFIG = "spherical"', 'AXIS_UNITS = "degrees"', &
+    call test_fixture_init(fx, "strait", ([character(len=60) :: 'GRID_CONFIG = "spherical"', 'AXIS_UNITS = "degrees"', &
                            lat_line, lon_line, 'LENLAT = 3.0', 'LENLON = 4.0', 'ROTATION = "2omegasinlat"', &
-                           'CHANNEL_CONFIG = "global_1deg"'])
+                           'CHANNEL_CONFIG = "global_1deg"']))
     call build_dyn_grid(fx, dG)
     i0 = dG%isc - 1 ; j0 = dG%jsc - 1
     do j=dG%jsc,dG%jec ; do i=dG%isc-1,dG%iec
@@ -745,71 +1070,188 @@ subroutine test_face_lengths_straits(error)
   enddo
 end subroutine test_face_lengths_straits
 
-!> The geometry file written by write_ocean_geometry_file can be read back, and its open face lengths can be used
-!! to set the faces of another grid, its depths used as the topography and its h-point fields as the mean sea level,
-!! and its depths at velocity points used for the porous barriers.
+!> Check that a field at tracer points in a geometry file is the given field of the grid, converted to MKS units
+subroutine check_geom_h(error, dG, filename, varname, field, scale)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  type(dyn_horgrid_type), intent(in) :: dG       !< The grid whose geometry file is checked
+  character(len=*),       intent(in) :: filename !< The name of the geometry file
+  character(len=*),       intent(in) :: varname  !< The name of the field in the file
+  real, intent(in) :: field(dG%isd:dG%ied,dG%jsd:dG%jed) !< The field of the grid [A ~> a]
+  real,                   intent(in) :: scale    !< The conversion of the field to MKS units [a A-1 ~> 1]
+  ! Local variables
+  real :: a(dG%isd:dG%ied,dG%jsd:dG%jed) ! The field read from the file [a]
+  integer :: i, j ! Indices
+
+  a(:,:) = -1.0e30
+  call MOM_read_data(filename, varname, a, dG%Domain, position=CENTER)
+  do j=dG%jsc,dG%jec ; do i=dG%isc,dG%iec
+    call check_real(error, a(i,j), field(i,j)*scale, thr=1.0e-12*abs(field(i,j)*scale), &
+                    more=trim(varname)//" at tracer points in the geometry file")
+  enddo ; enddo
+end subroutine check_geom_h
+
+!> Check that a field at u-points in a geometry file is the given field of the grid, converted to MKS units
+subroutine check_geom_u(error, dG, filename, varname, field, scale)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  type(dyn_horgrid_type), intent(in) :: dG       !< The grid whose geometry file is checked
+  character(len=*),       intent(in) :: filename !< The name of the geometry file
+  character(len=*),       intent(in) :: varname  !< The name of the field in the file
+  real, intent(in) :: field(dG%IsdB:dG%IedB,dG%jsd:dG%jed) !< The field of the grid [A ~> a]
+  real,                   intent(in) :: scale    !< The conversion of the field to MKS units [a A-1 ~> 1]
+  ! Local variables
+  real :: a(dG%IsdB:dG%IedB,dG%jsd:dG%jed) ! The field read from the file [a]
+  integer :: i, j ! Indices
+
+  a(:,:) = -1.0e30
+  call MOM_read_data(filename, varname, a, dG%Domain, position=EAST_FACE)
+  do j=dG%jsc,dG%jec ; do i=dG%isc-1,dG%iec
+    call check_real(error, a(i,j), field(i,j)*scale, thr=1.0e-12*abs(field(i,j)*scale), &
+                    more=trim(varname)//" at u-points in the geometry file")
+  enddo ; enddo
+end subroutine check_geom_u
+
+!> Check that a field at v-points in a geometry file is the given field of the grid, converted to MKS units
+subroutine check_geom_v(error, dG, filename, varname, field, scale)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  type(dyn_horgrid_type), intent(in) :: dG       !< The grid whose geometry file is checked
+  character(len=*),       intent(in) :: filename !< The name of the geometry file
+  character(len=*),       intent(in) :: varname  !< The name of the field in the file
+  real, intent(in) :: field(dG%isd:dG%ied,dG%JsdB:dG%JedB) !< The field of the grid [A ~> a]
+  real,                   intent(in) :: scale    !< The conversion of the field to MKS units [a A-1 ~> 1]
+  ! Local variables
+  real :: a(dG%isd:dG%ied,dG%JsdB:dG%JedB) ! The field read from the file [a]
+  integer :: i, j ! Indices
+
+  a(:,:) = -1.0e30
+  call MOM_read_data(filename, varname, a, dG%Domain, position=NORTH_FACE)
+  do j=dG%jsc-1,dG%jec ; do i=dG%isc,dG%iec
+    call check_real(error, a(i,j), field(i,j)*scale, thr=1.0e-12*abs(field(i,j)*scale), &
+                    more=trim(varname)//" at v-points in the geometry file")
+  enddo ; enddo
+end subroutine check_geom_v
+
+!> Check that a field at corner points in a geometry file is the given field of the grid, converted to MKS units
+subroutine check_geom_q(error, dG, filename, varname, field, scale)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  type(dyn_horgrid_type), intent(in) :: dG       !< The grid whose geometry file is checked
+  character(len=*),       intent(in) :: filename !< The name of the geometry file
+  character(len=*),       intent(in) :: varname  !< The name of the field in the file
+  real, intent(in) :: field(dG%IsdB:dG%IedB,dG%JsdB:dG%JedB) !< The field of the grid [A ~> a]
+  real,                   intent(in) :: scale    !< The conversion of the field to MKS units [a A-1 ~> 1]
+  ! Local variables
+  real :: a(dG%IsdB:dG%IedB,dG%JsdB:dG%JedB) ! The field read from the file [a]
+  integer :: i, j ! Indices
+
+  a(:,:) = -1.0e30
+  call MOM_read_data(filename, varname, a, dG%Domain, position=CORNER)
+  do j=dG%jsc-1,dG%jec ; do i=dG%isc-1,dG%iec
+    call check_real(error, a(i,j), field(i,j)*scale, thr=1.0e-12*abs(field(i,j)*scale), &
+                    more=trim(varname)//" at corner points in the geometry file")
+  enddo ; enddo
+end subroutine check_geom_q
+
+!> The geometry file written by write_ocean_geometry_file holds the 27 fields of the grid, in MKS units, and can be
+!! read back.  Its open face lengths can be used to set the faces of another grid, its depths used as the topography
+!! and its h-point fields as the mean sea level, and its depths at velocity points used for the porous barriers.
+!! The grid is spherical, so the zonal and meridional grid spacings, latitudes and longitudes differ everywhere, and
+!! its depths vary in x and y, with one land cell, so that writing one field in the place of another changes the
+!! file.
 subroutine test_geometry_file(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx, fx2 ! The model setups
   type(dyn_horgrid_type), pointer :: dG, dG2 ! The grids that are written and that are set up from the file
   real, allocatable :: a(:,:) ! A field read from the file [various]
+  real :: depth(4,3) ! The depths in the topography file [m]
   real :: max_depth ! The expected diagnosed maximum depth [m]
+  real :: expected ! An expected face length [L ~> m]
+  real :: area ! An expected face area [L2 ~> m2]
+  real :: L_to_m, Z_to_m ! Unit conversions [m L-1 ~> 1] and [m Z-1 ~> 1]
+  character(len=*), parameter :: geom = "./test_geometry.nc" ! The geometry file
   integer :: i, j, i0, j0 ! Indices
 
+  depth(:,1) = [1000.0, 2500.0, 1500.0, 0.0]
+  depth(:,2) = [3000.0, 2000.0, 3500.0, 1200.0]
+  depth(:,3) = [800.0, 2200.0, 1700.0, 2600.0]
+  call write_h_file("test_geom_topog.nc", "depth", depth)
   call test_fixture_init(fx, "geom_write", [character(len=60) :: 'GRID_CONFIG = "spherical"', &
                          'AXIS_UNITS = "degrees"', 'SOUTHLAT = -30.0', 'LENLAT = 60.0', 'WESTLON = 10.0', &
-                         'LENLON = 40.0', 'TOPO_CONFIG = "halfpipe"', 'MAXIMUM_DEPTH = 4000.0', &
-                         'ROTATION = "2omegasinlat"'])
+                         'LENLON = 40.0', 'TOPO_CONFIG = "file"', 'TOPO_FILE = "test_geom_topog.nc"', &
+                         'MAXIMUM_DEPTH = 4000.0', 'ROTATION = "2omegasinlat"'])
   call build_dyn_grid(fx, dG, bathymetry_at_vel=.true.)
+  L_to_m = fx%US%L_to_m ; Z_to_m = fx%US%Z_to_m
   i0 = dG%isc - 1 ; j0 = dG%jsc - 1
-  ! Narrow one u-face and one v-face, so that the open face lengths differ from the grid spacings.
+  ! The setup makes the fields that could be confused with each other different.
+  call check(error, abs(dG%dxT(i0+1,j0+2) - dG%dyT(i0+1,j0+2)) > 0.1*dG%dyT(i0+1,j0+2), .true., &
+             more="the cells are not square")
+  call check(error, abs(dG%bathyT(i0+1,j0+2) - dG%bathyT(i0+2,j0+2)) > 0.0, .true., more="the depth varies in x")
+  call check_real(error, dG%mask2dT(i0+4,j0+1), 0.0, thr=0.0, more="the cell of zero depth is land")
+  ! Narrow one u-face and one v-face, so that the open face lengths differ from the grid spacings, and make the
+  ! open depths at velocity points differ from the blocked depths.
   dG%dy_Cu(i0+2,j0+2) = 0.4*dG%dyCu(i0+2,j0+2)
   dG%dx_Cv(i0+3,j0+1) = 0.25*dG%dxCv(i0+3,j0+1)
+  do j=dG%jsd,dG%jed ; do i=dG%IsdB,dG%IedB ; dG%Dopen_u(i,j) = 0.5*dG%Dblock_u(i,j) ; enddo ; enddo
+  do j=dG%JsdB,dG%JedB ; do i=dG%isd,dG%ied ; dG%Dopen_v(i,j) = 0.25*dG%Dblock_v(i,j) ; enddo ; enddo
   call write_ocean_geometry_file(dG, fx%PF, "./", fx%US, geom_file="test_geometry")
-  call check(error, file_exists("./test_geometry.nc"), .true., more="the geometry file was written")
+  call check(error, file_exists(geom), .true., more="the geometry file was written")
   ! Without a name for the file, it is called ocean_geometry
   call remove_file("./ocean_geometry.nc")
   call write_ocean_geometry_file(dG, fx%PF, "./", fx%US)
   call check(error, file_exists("./ocean_geometry.nc"), .true., more="the geometry file has the default name")
   allocate(a(dG%isd:dG%ied, dG%jsd:dG%jed), source=0.0)
   call MOM_read_data("./ocean_geometry.nc", "D", a, dG%Domain)
-  call check_real(error, a(dG%isc+1,dG%jsc+1), dG%bathyT(dG%isc+1,dG%jsc+1)*fx%US%Z_to_m, &
+  call check_real(error, a(dG%isc+1,dG%jsc+1), dG%bathyT(dG%isc+1,dG%jsc+1)*Z_to_m, &
                   thr=1.0e-12*a(dG%isc+1,dG%jsc+1), more="depth in the file of the default name")
   deallocate(a)
   call remove_file("./ocean_geometry.nc")
 
+  ! All 27 fields of the file
+  call check_geom_q(error, dG, geom, "geolatb", dG%geoLatBu, 1.0)
+  call check_geom_q(error, dG, geom, "geolonb", dG%geoLonBu, 1.0)
+  call check_geom_h(error, dG, geom, "geolat", dG%geoLatT, 1.0)
+  call check_geom_h(error, dG, geom, "geolon", dG%geoLonT, 1.0)
+  call check_geom_u(error, dG, geom, "geolatu", dG%geoLatCu, 1.0)
+  call check_geom_u(error, dG, geom, "geolonu", dG%geoLonCu, 1.0)
+  call check_geom_v(error, dG, geom, "geolatv", dG%geoLatCv, 1.0)
+  call check_geom_v(error, dG, geom, "geolonv", dG%geoLonCv, 1.0)
+  call check_geom_h(error, dG, geom, "D", dG%bathyT, Z_to_m)
+  call check_geom_q(error, dG, geom, "f", dG%CoriolisBu, fx%US%s_to_T)
+  call check_geom_v(error, dG, geom, "dxCv", dG%dxCv, L_to_m)
+  call check_geom_u(error, dG, geom, "dyCu", dG%dyCu, L_to_m)
+  call check_geom_u(error, dG, geom, "dxCu", dG%dxCu, L_to_m)
+  call check_geom_v(error, dG, geom, "dyCv", dG%dyCv, L_to_m)
+  call check_geom_h(error, dG, geom, "dxT", dG%dxT, L_to_m)
+  call check_geom_h(error, dG, geom, "dyT", dG%dyT, L_to_m)
+  call check_geom_q(error, dG, geom, "dxBu", dG%dxBu, L_to_m)
+  call check_geom_q(error, dG, geom, "dyBu", dG%dyBu, L_to_m)
+  call check_geom_h(error, dG, geom, "Ah", dG%areaT, L_to_m**2)
+  call check_geom_q(error, dG, geom, "Aq", dG%areaBu, L_to_m**2)
+  call check_geom_v(error, dG, geom, "dxCvo", dG%dx_Cv, L_to_m)
+  call check_geom_u(error, dG, geom, "dyCuo", dG%dy_Cu, L_to_m)
+  call check_geom_h(error, dG, geom, "wet", dG%mask2dT, 1.0)
+  call check_geom_u(error, dG, geom, "Dblock_u", dG%Dblock_u, Z_to_m)
+  call check_geom_u(error, dG, geom, "Dopen_u", dG%Dopen_u, Z_to_m)
+  call check_geom_v(error, dG, geom, "Dblock_v", dG%Dblock_v, Z_to_m)
+  call check_geom_v(error, dG, geom, "Dopen_v", dG%Dopen_v, Z_to_m)
+  ! Some values that do not depend on the fields of the grid
   allocate(a(dG%isd:dG%ied, dG%jsd:dG%jed), source=0.0)
-  call MOM_read_data("./test_geometry.nc", "D", a, dG%Domain)
-  do j=dG%jsc,dG%jec ; do i=dG%isc,dG%iec
-    call check_real(error, a(i,j), dG%bathyT(i,j)*fx%US%Z_to_m, thr=1.0e-12*a(i,j), more="depth in the file")
+  call MOM_read_data(geom, "D", a, dG%Domain)
+  do j=1,3 ; do i=1,4
+    call check_real(error, a(i0+i,j0+j), depth(i,j), thr=1.0e-12*depth(i,j), more="depth in the file")
   enddo ; enddo
-  call MOM_read_data("./test_geometry.nc", "geolat", a, dG%Domain)
-  do j=dG%jsc,dG%jec ; do i=dG%isc,dG%iec
-    call check_real(error, a(i,j), dG%geoLatT(i,j), thr=1.0e-12*(1.0 + abs(a(i,j))), more="latitude in the file")
-  enddo ; enddo
-  call MOM_read_data("./test_geometry.nc", "Ah", a, dG%Domain)
-  do j=dG%jsc,dG%jec ; do i=dG%isc,dG%iec
-    call check_real(error, a(i,j), dG%areaT(i,j)*fx%US%L_to_m**2, thr=1.0e-12*a(i,j), more="cell area in the file")
-  enddo ; enddo
-  call MOM_read_data("./test_geometry.nc", "wet", a, dG%Domain)
-  call check_real(error, sum(a(dG%isc:dG%iec,dG%jsc:dG%jec)), 12.0, more="all 12 cells are wet in the file", thr=0.0)
-  deallocate(a)
-  allocate(a(dG%IsdB:dG%IedB, dG%JsdB:dG%JedB), source=0.0)
-  call MOM_read_data("./test_geometry.nc", "f", a, dG%Domain, position=CORNER)
-  do j=dG%jsc,dG%jec ; do i=dG%isc,dG%iec
-    call check_real(error, a(i,j), dG%CoriolisBu(i,j)*fx%US%s_to_T, thr=1.0e-12*abs(a(i,j)), &
-                    more="Coriolis parameter in the file")
-  enddo ; enddo
+  call MOM_read_data(geom, "wet", a, dG%Domain)
+  call check_real(error, sum(a(dG%isc:dG%iec,dG%jsc:dG%jec)), 11.0, more="11 of the 12 cells are wet", thr=0.0)
   deallocate(a)
   allocate(a(dG%IsdB:dG%IedB, dG%jsd:dG%jed), source=0.0)
-  call MOM_read_data("./test_geometry.nc", "dyCuo", a, dG%Domain, position=EAST_FACE)
-  call check_real(error, a(i0+2,j0+2), 0.4*dG%dyCu(i0+2,j0+2)*fx%US%L_to_m, thr=1.0e-12*a(i0+2,j0+2), &
+  call MOM_read_data(geom, "dyCuo", a, dG%Domain, position=EAST_FACE)
+  call check_real(error, a(i0+2,j0+2), 0.4*dG%dyCu(i0+2,j0+2)*L_to_m, thr=1.0e-12*a(i0+2,j0+2), &
                   more="narrowed u-face in the file")
+  call check_real(error, a(i0+3,j0+1), 0.0, thr=0.0, more="u-face next to the land cell in the file")
   deallocate(a)
 
   ! A second grid takes its open face lengths, depths and mean sea level from the file, and the velocity-point
   ! depths from the file's depths at velocity points.  The file's depths in m become the topography, and its
-  ! latitude (an arbitrary h-point field) becomes the mean sea level.
+  ! latitude (an arbitrary h-point field) becomes the mean sea level.  The average porous depths are read from
+  ! the grid spacings at the faces, which are also arbitrary fields at these points.
   call test_fixture_init(fx2, "geom_read", [character(len=60) :: 'GRID_CONFIG = "spherical"', &
                          'AXIS_UNITS = "degrees"', 'SOUTHLAT = -30.0', 'LENLAT = 60.0', 'WESTLON = 10.0', &
                          'LENLON = 40.0', 'TOPO_CONFIG = "file"', 'TOPO_FILE = "test_geometry.nc"', &
@@ -832,23 +1274,66 @@ subroutine test_geometry_file(error)
   call check_real(error, dG2%max_depth*fx2%US%Z_to_m, max_depth, thr=1.0e-12*max_depth, &
                   more="maximum depth diagnosed from depth plus mean sea level")
   do j=dG2%jsc,dG2%jec ; do i=dG2%isc-1,dG2%iec
-    call check_real(error, dG2%dy_Cu(i,j), dG%dy_Cu(i,j), thr=1.0e-12*dG%dy_Cu(i,j), more="u-face length from the file")
+    ! The open face lengths are those of the first grid, which are the grid spacings except at the narrowed face and
+    ! the closed faces of the land cell, including its copy in the western halo, as the domain is reentrant in x.
+    expected = dG2%dyCu(i,j)
+    if ((i == i0+2) .and. (j == j0+2)) expected = 0.4*dG2%dyCu(i,j)
+    if ((j == j0+1) .and. ((i == i0) .or. (i == i0+3) .or. (i == i0+4))) expected = 0.0
+    call check_real(error, dG2%dy_Cu(i,j)*L_to_m, expected*L_to_m, thr=1.0e-12*expected*L_to_m, &
+                    more="u-face length from the file")
+    area = dG2%dxCu(i,j) * expected
+    call check_real(error, dG2%areaCu(i,j)*L_to_m**2, area*L_to_m**2, thr=1.0e-12*area*L_to_m**2, &
+                    more="u-face area with the open length from the file")
+    if (area > 0.0) then
+      call check_real(error, dG2%IareaCu(i,j)/L_to_m**2, 1.0/(area*L_to_m**2), thr=1.0e-12/(area*L_to_m**2), &
+                      more="inverse u-face area with the open length from the file")
+    else
+      call check_real(error, dG2%IareaCu(i,j), 0.0, thr=0.0, more="inverse area of a closed u-face from the file")
+    endif
     ! The signs of the porous barrier depths are reversed from the file's, which are positive down.
     call check_real(error, dG2%porous_DmaxU(i,j), -dG%Dblock_u(i,j), thr=1.0e-12*abs(dG%Dblock_u(i,j)), &
                     more="porous Dmax from the file")
     call check_real(error, dG2%porous_DminU(i,j), -dG%Dopen_u(i,j), thr=1.0e-12*abs(dG%Dopen_u(i,j)), &
                     more="porous Dmin from the file")
-    call check_real(error, dG2%porous_DavgU(i,j), -dG%dyCu(i,j)*fx2%US%m_to_Z*fx2%US%L_to_m, &
-                    thr=1.0e-12*abs(dG%dyCu(i,j)*fx2%US%m_to_Z*fx2%US%L_to_m), more="porous Davg from the file")
+    call check_real(error, dG2%porous_DavgU(i,j)*Z_to_m, -dG%dyCu(i,j)*L_to_m, &
+                    thr=1.0e-12*abs(dG%dyCu(i,j)*L_to_m), more="porous Davg from the file")
   enddo ; enddo
   do j=dG2%jsc-1,dG2%jec ; do i=dG2%isc,dG2%iec
-    call check_real(error, dG2%dx_Cv(i,j), dG%dx_Cv(i,j), thr=1.0e-12*dG%dx_Cv(i,j), more="v-face length from the file")
+    ! The v-faces of the southern and northern walls and of the land cell are closed.
+    expected = dG2%dxCv(i,j)
+    if ((i == i0+3) .and. (j == j0+1)) expected = 0.25*dG2%dxCv(i,j)
+    if ((j == j0) .or. (j == j0+3) .or. ((i == i0+4) .and. (j == j0+1))) expected = 0.0
+    call check_real(error, dG2%dx_Cv(i,j)*L_to_m, expected*L_to_m, thr=1.0e-12*expected*L_to_m, &
+                    more="v-face length from the file")
+    area = dG2%dyCv(i,j) * expected
+    call check_real(error, dG2%areaCv(i,j)*L_to_m**2, area*L_to_m**2, thr=1.0e-12*area*L_to_m**2, &
+                    more="v-face area with the open length from the file")
+    if (area > 0.0) then
+      call check_real(error, dG2%IareaCv(i,j)/L_to_m**2, 1.0/(area*L_to_m**2), thr=1.0e-12/(area*L_to_m**2), &
+                      more="inverse v-face area with the open length from the file")
+    else
+      call check_real(error, dG2%IareaCv(i,j), 0.0, thr=0.0, more="inverse area of a closed v-face from the file")
+    endif
     call check_real(error, dG2%porous_DmaxV(i,j), -dG%Dblock_v(i,j), thr=1.0e-12*abs(dG%Dblock_v(i,j)), &
                     more="porous Dmax at v-faces from the file")
+    call check_real(error, dG2%porous_DminV(i,j), -dG%Dopen_v(i,j), thr=1.0e-12*abs(dG%Dopen_v(i,j)), &
+                    more="porous Dmin at v-faces from the file")
+    call check_real(error, dG2%porous_DavgV(i,j)*Z_to_m, -dG%dxCv(i,j)*L_to_m, &
+                    thr=1.0e-12*abs(dG%dxCv(i,j)*L_to_m), more="porous Davg at v-faces from the file")
   enddo ; enddo
   call release_dyn_grid(dG2) ; call release_dyn_grid(dG)
   call test_fixture_end(fx2) ; call test_fixture_end(fx)
 end subroutine test_geometry_file
+
+!> A depth that goes up and down from one cell to the next in both directions, for the tests of the depths at
+!! velocity points
+function depth_pattern(i, j) result(depth)
+  integer, intent(in) :: i !< The i-index of a cell
+  integer, intent(in) :: j !< The j-index of a cell
+  real :: depth            !< The depth of the cell [m]
+
+  depth = 500.0 + 100.0*real(modulo(3*i + 5*j, 7))
+end function depth_pattern
 
 !> With bathymetry at velocity points the depth of a face is the maximum or the minimum of the depths of the
 !! two adjacent cells, as VELOCITY_DEPTH_CONFIG selects, and is 0 on closed faces
@@ -858,6 +1343,7 @@ subroutine test_velocity_depth(error)
   type(dyn_horgrid_type), pointer :: dG ! The grid that is being tested
   integer :: n, i, j ! Indices
   real :: expected ! The expected depth [Z ~> m]
+  real :: expected_m ! The expected depth [m]
 
   do n=1,2
     if (n == 1) then
@@ -896,6 +1382,40 @@ subroutine test_velocity_depth(error)
     call release_dyn_grid(dG)
     call test_fixture_end(fx)
   enddo
+
+  ! With depths that go up and down in both directions, all faces open but one u-face and one v-face, the depths at
+  ! the faces are the deeper or shallower of the depths on their two sides, or 0 at the closed faces.
+  call test_fixture_init(fx, "veldepth_direct")
+  call build_dyn_grid(fx, dG, bathymetry_at_vel=.true.)
+  do j=dG%jsd,dG%jed ; do i=dG%isd,dG%ied
+    dG%bathyT(i,j) = depth_pattern(i, j)*fx%US%m_to_Z
+  enddo ; enddo
+  dG%mask2dCu(:,:) = 1.0 ; dG%mask2dCv(:,:) = 1.0
+  dG%mask2dCu(dG%isc+1,dG%jsc+1) = 0.0 ; dG%mask2dCv(dG%isc+2,dG%jsc) = 0.0
+  do n=1,2
+    if (n == 1) call set_velocity_depth_max(dG)
+    if (n == 2) call set_velocity_depth_min(dG)
+    do j=dG%jsc,dG%jec ; do i=dG%isc-1,dG%iec
+      if (n == 1) then ; expected_m = max(depth_pattern(i, j), depth_pattern(i+1, j))
+      else ; expected_m = min(depth_pattern(i, j), depth_pattern(i+1, j)) ; endif
+      if ((i == dG%isc+1) .and. (j == dG%jsc+1)) expected_m = 0.0
+      call check_real(error, dG%Dblock_u(i,j)*fx%US%Z_to_m, expected_m, thr=1.0e-12*expected_m, &
+                      more=merge("deepest depth at a u-face   ", "shallowest depth at a u-face", n == 1))
+      call check_real(error, dG%Dopen_u(i,j)*fx%US%Z_to_m, expected_m, thr=1.0e-12*expected_m, &
+                      more=merge("open depth at a u-face, max", "open depth at a u-face, min", n == 1))
+    enddo ; enddo
+    do j=dG%jsc-1,dG%jec ; do i=dG%isc,dG%iec
+      if (n == 1) then ; expected_m = max(depth_pattern(i, j), depth_pattern(i, j+1))
+      else ; expected_m = min(depth_pattern(i, j), depth_pattern(i, j+1)) ; endif
+      if ((i == dG%isc+2) .and. (j == dG%jsc)) expected_m = 0.0
+      call check_real(error, dG%Dblock_v(i,j)*fx%US%Z_to_m, expected_m, thr=1.0e-12*expected_m, &
+                      more=merge("deepest depth at a v-face   ", "shallowest depth at a v-face", n == 1))
+      call check_real(error, dG%Dopen_v(i,j)*fx%US%Z_to_m, expected_m, thr=1.0e-12*expected_m, &
+                      more=merge("open depth at a v-face, max", "open depth at a v-face, min", n == 1))
+    enddo ; enddo
+  enddo
+  call release_dyn_grid(dG)
+  call test_fixture_end(fx)
 end subroutine test_velocity_depth
 
 !> The global ocean area is the sum of the areas of the wet cells, in the internal units of [L2], and its
@@ -904,6 +1424,8 @@ subroutine test_global_integrals(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
   type(dyn_horgrid_type), pointer :: dG ! The grid that is being tested
+  real :: cell_area ! The area of a cell at the equator [m2]
+  real :: expected ! The expected ocean area [m2]
 
   call test_fixture_init(fx, "global_integrals")
   call build_dyn_grid(fx, dG)
@@ -918,6 +1440,27 @@ subroutine test_global_integrals(error)
                   thr=1.0e-12, rel=.true.)
   call check_real(error, dG%IareaT_global*fx%US%m_to_L**2, 1.0e-11, thr=1.0e-12, rel=.true., &
                   more="reciprocal ocean area with two cells masked")
+  call release_dyn_grid(dG)
+  call test_fixture_end(fx)
+
+  ! On a spherical grid the cells of the rows centered at 20S, 0 and 20N have areas of R^2 dlon dlat cos(lat), with
+  ! dlon = 10 and dlat = 20 degrees, which differ between the rows.
+  call test_fixture_init(fx, "global_integrals_sphere", [character(len=60) :: 'GRID_CONFIG = "spherical"', &
+                         'AXIS_UNITS = "degrees"', 'SOUTHLAT = -30.0', 'LENLAT = 60.0', 'WESTLON = 10.0', &
+                         'LENLON = 40.0', 'RAD_EARTH = 6.378e6', 'ROTATION = "2omegasinlat"'])
+  call build_dyn_grid(fx, dG)
+  cell_area = 6.378e6**2 * (10.0*deg) * (20.0*deg)
+  expected = 4.0 * cell_area * ((cos(-20.0*deg) + cos(0.0)) + cos(20.0*deg))
+  call check_real(error, dG%areaT_global*fx%US%L_to_m**2, expected, thr=1.0e-12, rel=.true., &
+                  more="ocean area of a spherical grid [m2]")
+  ! A cell at 20S and one at the equator are land.
+  dG%mask2dT(dG%isc,dG%jsc) = 0.0 ; dG%mask2dT(dG%isc+1,dG%jsc+1) = 0.0
+  call compute_global_grid_integrals(dG, fx%US)
+  expected = cell_area * ((3.0*cos(-20.0*deg) + 3.0*cos(0.0)) + 4.0*cos(20.0*deg))
+  call check_real(error, dG%areaT_global*fx%US%L_to_m**2, expected, thr=1.0e-12, rel=.true., &
+                  more="ocean area of a spherical grid with two cells masked [m2]")
+  call check_real(error, dG%IareaT_global*fx%US%m_to_L**2, 1.0/expected, thr=1.0e-12, rel=.true., &
+                  more="reciprocal ocean area of a spherical grid with two cells masked")
   call release_dyn_grid(dG)
   call test_fixture_end(fx)
 end subroutine test_global_integrals

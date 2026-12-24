@@ -14,13 +14,20 @@
 !! bottom, as the code documents.  Inputs are set in MKS units and converted with the unit scaling and the vertical grid
 !! of the fixture, and results are compared in MKS units, so that running the suite with dimensional rescaling tests
 !! dimensional consistency.
+!!
+!! The near-bottom density itide%Rho_bot, documented as "the bottom density or the Boussinesq reference density", is
+!! only set in fully non-Boussinesq mode.  In Boussinesq and semi-Boussinesq mode it keeps the value 0 that it is
+!! allocated with, which in semi-Boussinesq mode makes the quadratic bottom drag of the internal tides zero, as
+!! propagate_int_tide uses Rho_bot whenever GV%Boussinesq is false (issue #256).  The tests do not check
+!! its value in Boussinesq mode; collect_rhobot_tests checks it in semi-Boussinesq mode and fails on purpose.
 module MOM_int_tide_input_tests
 
 use MOM_diag_mediator, only : enable_averaging, disable_averaging
-use MOM_EOS, only : EOS_type, EOS_init
+use MOM_EOS, only : EOS_type, EOS_init, calculate_density_derivs
 use MOM_forcing_type, only : forcing
 use MOM_int_tide_input, only : int_tide_input_CS, int_tide_input_type, int_tide_input_init, int_tide_input_end
 use MOM_int_tide_input, only : set_int_tide_input, get_input_TKE, get_barotropic_tidal_vel
+use MOM_isopycnal_slopes, only : vert_fill_TS
 use MOM_io, only : create_MOM_file, MOM_write_field, MOM_field, MOM_infra_file, vardesc, var_desc, SINGLE_FILE
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
 use MOM_test_fixture, only : shared_grid_copy, save_shared_grid, restore_shared_grid
@@ -31,7 +38,8 @@ use testdrive, only : error_type, new_unittest, to_string, unittest_type
 
 implicit none ; private
 
-public :: collect_tests, collect_diag_tests, collect_nonbous_tests, write_fields_file
+public :: collect_tests, collect_diag_tests, collect_nonbous_tests, collect_semibous_tests, collect_rhobot_tests
+public :: write_fields_file
 
 real, parameter :: dz_m = 100.0 !< The thickness of each layer [m]
 real, parameter :: dt_s = 900.0 !< The time step used for the tests [s]
@@ -53,6 +61,8 @@ type :: it_case
   real, allocatable :: T(:,:,:) !< Temperature [C ~> degC]
   real, allocatable :: S(:,:,:) !< Salinity [S ~> ppt]
   real, allocatable :: SpV(:,:,:) !< Specific volume of the layers, in non-Boussinesq mode [R-1 ~> m3 kg-1]
+  type(shared_grid_copy) :: gcopy !< A copy of the shared grids, if the test changes them
+  logical :: grid_changed = .false. !< True if the test changed the shared grids, which finish restores
 end type it_case
 
 contains
@@ -74,7 +84,9 @@ subroutine collect_tests(tests)
     new_unittest("land columns get no energy input", test_land), &
     new_unittest("energy input from an arbitrary point source in x,y and in i,j, for a limited time", test_source), &
     new_unittest("debugging checksums do not change the results", test_debug), &
-    new_unittest("the default smoothing diffusivity changes the temperature by a negligible amount", test_smoothing) ]
+    new_unittest("the default smoothing diffusivity changes the temperature by a negligible amount", test_smoothing), &
+    new_unittest("bottom stratification with a nonlinear equation of state and a filled thin layer", test_n2_wright), &
+    new_unittest("init applies the roughness limit and the depth and land masks column by column", test_init_depths) ]
 end subroutine collect_tests
 
 !> Collect the single test that requests the diagnostics of the internal tide input
@@ -91,6 +103,23 @@ subroutine collect_nonbous_tests(tests)
 
   tests = [ new_unittest("energy input uses the near-bottom density in non-Boussinesq mode", test_nonbous) ]
 end subroutine collect_nonbous_tests
+
+!> Collect the single test of the energy input with the semi-Boussinesq equations, which a driver runs with
+!! BOUSSINESQ = False and SEMI_BOUSSINESQ = True
+subroutine collect_semibous_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("energy input uses the reference density in semi-Boussinesq mode", test_semibous) ]
+end subroutine collect_semibous_tests
+
+!> Collect the test of the near-bottom density in semi-Boussinesq mode, which fails on purpose until issue
+!! #256 is fixed
+subroutine collect_rhobot_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("the near-bottom density is the reference density in semi-Boussinesq mode", &
+                         test_rhobot_semibous) ]
+end subroutine collect_rhobot_tests
 
 !> Write fields that vary linearly from point to point to a netCDF file on the horizontal grid, with values in MKS
 !! units.
@@ -126,7 +155,7 @@ end subroutine write_fields_file
 
 !> Set up the module and the state for a test.  The roughness h2 [m2] is written to a file with the value
 !! h2_base + h2_di * (i - isc), the stratification is the temperature steps T_steps and the salinity is 35 ppt.
-subroutine begin(fx, c, name, params, h2_base, h2_di, use_EOS, amp_base, amp_di, amp_dj)
+subroutine begin(fx, c, name, params, h2_base, h2_di, use_EOS, amp_base, amp_di, amp_dj, eos, depths, land)
   type(test_fixture_type), intent(inout) :: fx     !< The model setup, which gets the parameters of the test
   type(it_case), target,   intent(inout) :: c      !< The state and structures of the test
   character(len=*),        intent(in)    :: name   !< The name of the test
@@ -139,16 +168,32 @@ subroutine begin(fx, c, name, params, h2_base, h2_di, use_EOS, amp_base, amp_di,
                                                    !! the first column, which are written to a file [m s-1]
   real,          optional, intent(in)    :: amp_di(2) !< The change in the tidal speeds for each column in i [m s-1]
   real,          optional, intent(in)    :: amp_dj(2) !< The change in the tidal speeds for each column in j [m s-1]
-  integer :: isd, ied, jsd, jed, nz, k ! The array bounds and a layer index
+  character(len=*), optional, intent(in) :: eos    !< The equation of state, LINEAR by default
+  real,          optional, intent(in)    :: depths(:) !< If present, the depths of the columns i = isc, isc+1, ...,
+                                                   !! which are set in the shared grid before the initialization [m]
+  integer,       optional, intent(in)    :: land(2) !< If present, the offsets from (isc,jsc) of a column that is
+                                                   !! made land in the shared grid before the initialization
+  character(len=60) :: eos_line ! The line that sets the equation of state
+  integer :: isd, ied, jsd, jed, nz, k, i ! The array bounds and layer and column indices
 
+  eos_line = 'EQN_OF_STATE = "LINEAR"'
+  if (present(eos)) eos_line = 'EQN_OF_STATE = "'//trim(eos)//'"'
   ! KD_SMOOTH is zero in the tests, so that the temperatures are not smoothed, unless the test sets it.
   if (any(index(params, 'KD_SMOOTH') == 1)) then
-    call test_fixture_init(fx, name, [character(len=60) :: 'EQN_OF_STATE = "LINEAR"', 'INTERNAL_TIDE_FREQS = 2', &
-                                      'H2_FILE = "'//name//'_h2.nc"', params])
+    call test_fixture_init(fx, name, ([character(len=60) :: eos_line, 'INTERNAL_TIDE_FREQS = 2', &
+                                      'H2_FILE = "'//name//'_h2.nc"', params]))
   else
-    call test_fixture_init(fx, name, [character(len=60) :: 'EQN_OF_STATE = "LINEAR"', 'INTERNAL_TIDE_FREQS = 2', &
-                                      'H2_FILE = "'//name//'_h2.nc"', 'KD_SMOOTH = 0.0', params])
+    call test_fixture_init(fx, name, ([character(len=60) :: eos_line, 'INTERNAL_TIDE_FREQS = 2', &
+                                      'H2_FILE = "'//name//'_h2.nc"', 'KD_SMOOTH = 0.0', params]))
   endif
+  c%grid_changed = (present(depths) .or. present(land))
+  if (c%grid_changed) call save_shared_grid(fx, c%gcopy)
+  if (present(depths)) then
+    do i=1,size(depths)
+      fx%G%bathyT(fx%G%isc+i-1,:) = depths(i) * fx%US%m_to_Z - fx%G%meanSL(fx%G%isc+i-1,:)
+    enddo
+  endif
+  if (present(land)) fx%G%mask2dT(fx%G%isc+land(1),fx%G%jsc+land(2)) = 0.0
   call write_fields_file(fx, name//"_h2.nc", ["h2"], "m2", [h2_base], [h2_di], [0.0])
   if (present(amp_base)) call write_fields_file(fx, name//"_u.nc", ["uA", "uB"], "m s-1", amp_base, amp_di, amp_dj)
   nullify(c%CS) ; nullify(c%itide)
@@ -175,6 +220,8 @@ subroutine finish(fx, c)
   call int_tide_input_end(c%CS)
   deallocate(c%itide)
   deallocate(c%h, c%u, c%v, c%T, c%S)
+  if (c%grid_changed) call restore_shared_grid(fx, c%gcopy)
+  c%grid_changed = .false.
   call test_fixture_end(fx)
 end subroutine finish
 
@@ -372,18 +419,25 @@ subroutine test_init_twice(error)
   type(it_case), target :: c ! The state and structures of the test
   type(int_tide_input_CS), pointer :: first_CS ! The control structure after the first call
   type(int_tide_input_CS), pointer :: other_CS ! A control structure that is not associated
-  type(int_tide_input_type), pointer :: other_itide ! A fields structure that is not associated
+  type(int_tide_input_type), pointer :: other_itide ! A fields structure that is already associated
 
-  call begin(fx, c, "it_init_twice", [character(len=60) :: 'UTIDE = 0.1'], 900.0, 0.0)
+  real, allocatable :: h2(:,:) ! The roughness after the first call [Z2 ~> m2]
+  real, allocatable :: coef(:,:,:) ! The energy coefficient after the first call [R Z4 H-1 T-2 ~> J m-2]
+
+  call begin(fx, c, "it_init_twice", [character(len=60) :: 'UTIDE = 0.1'], 900.0, 100.0)
   first_CS => c%CS
+  allocate(h2, source=c%itide%h2) ; allocate(coef, source=c%CS%TKE_itidal_coef)
   call int_tide_input_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, c%CS, c%itide)
   call check(error, associated(c%CS, first_CS), .true., more="the control structure is not reallocated")
+  call check(error, all(c%itide%h2 == h2), .true., more="the roughness is unchanged by the second call")
+  call check(error, all(c%CS%TKE_itidal_coef == coef), .true., more="the energy coefficient is unchanged")
   nullify(other_CS)
   other_itide => c%itide
   call int_tide_input_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, other_CS, other_itide)
   call check(error, associated(other_CS), .false., more="nothing is allocated when the fields are already associated")
   call finish(fx, c)
   call check(error, associated(c%CS), .false., more="the control structure is deallocated by the end routine")
+  deallocate(h2, coef)
 end subroutine test_init_twice
 
 !> With a uniform stratification the bottom buoyancy frequency is uniform and the energy flux follows the formula
@@ -408,8 +462,7 @@ subroutine test_uniform(error)
                     rel=.true., thr=1.0e-9, more="energy input [W m-2], column "//to_string(i)//","//to_string(j)// &
                     ", frequency "//to_string(fr))
   enddo ; enddo ; enddo
-  call check_real(error, c%itide%Rho_bot(fx%G%isc,fx%G%jsc), 0.0, thr=0.0, &
-                  more="the near-bottom density is not set in Boussinesq mode")
+  ! itide%Rho_bot is not checked here: it is only set in fully non-Boussinesq mode (issue #256).
   deallocate(tke)
   call finish(fx, c)
 end subroutine test_uniform
@@ -440,22 +493,29 @@ subroutine test_n2_bottom(error)
   call finish(fx, c)
 end subroutine test_n2_bottom
 
-!> Without an equation of state the density jumps are the differences of the layer target densities.
+!> Without an equation of state the density jumps are the differences of the layer target densities.  The vertical
+!! grid of the fixture has the same target density in every layer, so the test gives the layers distinct target
+!! densities, which the shared grid gets back at the end.
 subroutine test_n2_no_eos(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
   type(it_case), target :: c ! The state and structures of the test
+  type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
+  real :: Rlay(5) ! The target densities of the layers [kg m-3]
   real :: drho, g, N2 ! The sum of the density jumps in the bottom layers [kg m-3], the gravitational acceleration
                        ! [m s-2] and the expected squared buoyancy frequency [s-2]
-  integer :: k ! A layer index
 
+  Rlay(:) = [1025.0, 1025.5, 1026.25, 1026.5, 1027.5]
   call begin(fx, c, "it_no_eos", [character(len=60) :: 'UTIDE = 0.1'], 400.0, 0.0, use_EOS=.false.)
+  call save_shared_grid(fx, gcopy)
+  fx%GV%Rlay(1:5) = Rlay(:) * fx%US%kg_m3_to_R
   call run_input(fx, c)
+  call restore_shared_grid(fx, gcopy)
   ! The roughness of 20 m is less than the distance from the bottom to the center of the layer above (150 m), so
-  ! the interfaces at the bottom of layers 5 and 4 are included, with a thickness of 200 m.
+  ! the interfaces at the bottom of layers 5 and 4 are included, with a thickness of 200 m, and jumps of 1.0 and
+  ! 0.25 kg m-3.
   g = fx%GV%g_Earth * (fx%US%L_to_m**2 * fx%US%m_to_Z * fx%US%s_to_T**2)
-  drho = 0.0
-  do k=4,5 ; drho = drho + (fx%GV%Rlay(k) - fx%GV%Rlay(k-1)) * fx%US%R_to_kg_m3 ; enddo
+  drho = (Rlay(5) - Rlay(4)) + (Rlay(4) - Rlay(3))
   N2 = (g / (fx%GV%Rho0 * fx%US%R_to_kg_m3)) * drho / 200.0
   call check_real(error, (c%itide%Nb(fx%G%isc,fx%G%jsc) * fx%US%s_to_T)**2, N2, rel=.true., thr=1.0e-9, &
                   more="N2 from the target densities of the layers")
@@ -524,6 +584,16 @@ subroutine test_zero_input(error)
   call run_input(fx, c)
   call check_real(error, maxval(abs(c%itide%Nb(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec))), 0.0, thr=0.0, &
                   more="an unstable layer above the bottom envelope does not count")
+  ! An inversion inside the envelope: the bottom layer is 1 degC warmer than the layer above it, which is 5 degC
+  ! colder than the layer above that, so the jumps at the two interfaces in the envelope are -0.2 and +1.0 kg m-3,
+  ! and only the stable one counts, over the 200 m of the two interfaces.
+  c%T(:,:,1) = 15.0 * fx%US%degC_to_C ; c%T(:,:,2) = 14.0 * fx%US%degC_to_C ; c%T(:,:,3) = 13.0 * fx%US%degC_to_C
+  c%T(:,:,4) = 8.0 * fx%US%degC_to_C ; c%T(:,:,5) = 9.0 * fx%US%degC_to_C
+  call run_input(fx, c)
+  call check_real(error, (c%itide%Nb(fx%G%isc,fx%G%jsc) * fx%US%s_to_T)**2, &
+                  (fx%GV%g_Earth * (fx%US%L_to_m**2 * fx%US%m_to_Z * fx%US%s_to_T**2) / &
+                   (fx%GV%Rho0 * fx%US%R_to_kg_m3)) * (-drho_dT * 5.0) / 200.0, rel=.true., thr=1.0e-9, &
+                  more="an unstable jump inside the bottom envelope is not counted")
   deallocate(tke)
   call finish(fx, c)
 end subroutine test_zero_input
@@ -552,7 +622,10 @@ subroutine test_land(error)
 end subroutine test_land
 
 !> The arbitrary point source of the tests puts 1 W m-2 into the grid cell that contains it, as long as the
-!! end of the averaging period is before the source is turned off.
+!! end of the averaging period is before the source is turned off.  The time that is compared with the end of the
+!! source is the end time of the averaging interval of the diagnostics, which set_int_tide_input gets from
+!! query_averaging_enabled whether or not averaging is enabled, so the tests set it with enable_averaging.  In the
+!! model this is the end time of the last averaging interval that was enabled before the call.
 subroutine test_source(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The model setup
@@ -666,6 +739,7 @@ subroutine test_diagnostics(error)
                         more="energy input is unchanged by the diagnostics")
   call check(error, tke(fx%G%isc,fx%G%jsc,1) > 0.0, .true., more="energy input is positive")
   c%CS%id_TKE_itidal_itide(1) = ids(1) ; c%CS%id_TKE_itidal_itide(2) = ids(2)
+  c%CS%id_Nb = ids(3) ; c%CS%id_N2_bot = ids(4)
   deallocate(tke, tke0)
   call finish(fx, c)
 end subroutine test_diagnostics
@@ -711,5 +785,146 @@ subroutine test_nonbous(error)
   deallocate(tke, c%tv%SpV_avg, c%SpV)
   call finish(fx, c)
 end subroutine test_nonbous
+
+!> With a nonlinear equation of state the density jumps at the interfaces are the derivatives of density with
+!! temperature and salinity at the mean temperature and salinity of the interface and the pressure of the
+!! interface, times the jumps in temperature and salinity, and the thicknesses of the layers are weighted by half at
+!! each interface.  A thin layer with anomalous properties is filled by the vertical smoothing with KD_SMOOTH before
+!! the jumps are found, so its anomaly does not count.  The expected value applies the smoothing with vert_fill_TS
+!! and finds the derivatives with the equation of state at pressures that are found here from the thicknesses.
+subroutine test_n2_wright(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(it_case), target :: c ! The state and structures of the test
+  real, allocatable :: T_f(:,:,:), S_f(:,:,:) ! The smoothed temperature [C ~> degC] and salinity [S ~> ppt]
+  real :: h_m(5), T_in(5), S_in(5) ! The thicknesses [m], temperatures [degC] and salinities [ppt] of the layers
+  real :: p_int ! The pressure at an interface [R L2 T-2 ~> Pa]
+  real :: dR_dT ! The derivative of density with temperature [R C-1 ~> kg m-3 degC-1]
+  real :: dR_dS ! The derivative of density with salinity [R S-1 ~> kg m-3 ppt-1]
+  real :: drho ! The sum of the density jumps at the bottom interfaces [R ~> kg m-3]
+  real :: hb ! The thickness associated with the bottom interfaces [m]
+  real :: N2, g ! The expected squared buoyancy frequency [s-2] and the gravitational acceleration [m s-2]
+  real :: N2_raw ! The squared buoyancy frequency with the unsmoothed properties [s-2]
+  integer :: i, j, k ! Indices
+
+  h_m = [250.0, 250.0, 300.0, 1.0e-3, 200.0]
+  T_in = [20.0, 15.0, 10.0, 30.0, 4.0] ; S_in = [35.0, 35.2, 34.8, 30.0, 34.9]
+  ! The roughness of 300 m reaches the center of layer 3, so the interfaces at the tops of layers 5, 4 and 3 count.
+  call begin(fx, c, "it_n2_wright", [character(len=60) :: 'UTIDE = 0.1', 'FRACTIONAL_ROUGHNESS_MAX = 0.5', &
+             'KD_SMOOTH = 1.0e-2'], 9.0e4, 0.0, eos="WRIGHT")
+  do k=1,5
+    c%h(:,:,k) = h_m(k) * fx%GV%m_to_H
+    c%T(:,:,k) = T_in(k) * fx%US%degC_to_C ; c%S(:,:,k) = S_in(k) * fx%US%ppt_to_S
+  enddo
+  call run_input(fx, c)
+  allocate(T_f, mold=c%T) ; allocate(S_f, mold=c%S)
+  call vert_fill_TS(c%h, c%T, c%S, c%CS%kappa_fill * (dt_s * fx%US%s_to_T), T_f, S_f, fx%G, fx%GV, fx%US, &
+                    larger_h_denom=.true.)
+  i = fx%G%isc ; j = fx%G%jsc
+  call check(error, (T_f(i,j,4) < T_f(i,j,3)) .and. (T_f(i,j,4) > T_f(i,j,5)), .true., &
+             more="the smoothing fills the thin layer with a temperature between those of its neighbors")
+  call check(error, (S_f(i,j,4) > 34.5 * fx%US%ppt_to_S) .and. (S_f(i,j,4) < 35.0 * fx%US%ppt_to_S), .true., &
+             more="the smoothing fills the thin layer with a salinity close to those of its neighbors")
+  g = fx%GV%g_Earth * (fx%US%L_to_m**2 * fx%US%m_to_Z * fx%US%s_to_T**2)
+  drho = 0.0
+  do k=3,5
+    p_int = (g * (fx%GV%Rho0 * fx%US%R_to_kg_m3) * sum(h_m(1:k-1))) * fx%US%Pa_to_RL2_T2
+    call calculate_density_derivs(0.5 * (T_f(i,j,k) + T_f(i,j,k-1)), 0.5 * (S_f(i,j,k) + S_f(i,j,k-1)), p_int, &
+                                  dR_dT, dR_dS, c%EOS)
+    drho = drho + max((dR_dT * (T_f(i,j,k) - T_f(i,j,k-1))) + (dR_dS * (S_f(i,j,k) - S_f(i,j,k-1))), 0.0)
+  enddo
+  hb = (0.5 * (h_m(5) + h_m(4))) + (0.5 * (h_m(4) + h_m(3))) + (0.5 * (h_m(3) + h_m(2)))
+  N2 = (g / (fx%GV%Rho0 * fx%US%R_to_kg_m3)) * (drho * fx%US%R_to_kg_m3) / hb
+  call check(error, N2 > 0.0, .true., more="the expected stratification is stable")
+  call check_real(error, (c%itide%Nb(i,j) * fx%US%s_to_T)**2, N2, rel=.true., thr=1.0e-9, &
+                  more="N2 with the WRIGHT equation of state, a salinity gradient and a filled thin layer")
+  ! Without the smoothing the thin layer would add its anomaly: check that this would be detectably different.
+  drho = 0.0
+  do k=3,5
+    p_int = (g * (fx%GV%Rho0 * fx%US%R_to_kg_m3) * sum(h_m(1:k-1))) * fx%US%Pa_to_RL2_T2
+    call calculate_density_derivs(0.5 * (c%T(i,j,k) + c%T(i,j,k-1)), 0.5 * (c%S(i,j,k) + c%S(i,j,k-1)), p_int, &
+                                  dR_dT, dR_dS, c%EOS)
+    drho = drho + max((dR_dT * (c%T(i,j,k) - c%T(i,j,k-1))) + (dR_dS * (c%S(i,j,k) - c%S(i,j,k-1))), 0.0)
+  enddo
+  N2_raw = (g / (fx%GV%Rho0 * fx%US%R_to_kg_m3)) * (drho * fx%US%R_to_kg_m3) / hb
+  call check(error, abs(N2_raw - N2) > 1.0e-3 * N2, .true., more="the smoothing changes N2 in this test")
+  deallocate(T_f, S_f)
+  call finish(fx, c)
+end subroutine test_n2_wright
+
+!> The initialization limits the roughness by a fraction of the depth of each column, and removes the tidal
+!! amplitude, and so the energy coefficient, in columns shallower than MIN_ZBOT_ITIDES and on land.  The columns
+!! are 1000, 2000 and 600 m deep, and a land column 1000 m deep, with a roughness of 2e4 m2, MIN_ZBOT_ITIDES of
+!! 800 m and the default limit of 0.1 of the depth.
+subroutine test_init_depths(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(it_case), target :: c ! The state and structures of the test
+  real :: h2_exp(4), amp_exp(4) ! The expected roughness [m2] and tidal amplitude [m s-1] of each column
+  real :: coef ! The expected energy coefficient [J m-2]
+  integer :: i, j, n ! Indices
+
+  h2_exp = [1.0e4, 2.0e4, 3.6e3, 1.0e4] ; amp_exp = [0.1, 0.1, 0.0, 0.0]
+  call begin(fx, c, "it_init_depths", [character(len=60) :: 'UTIDE = 0.1', 'MIN_ZBOT_ITIDES = 800.0'], 2.0e4, 0.0, &
+             depths=[1000.0, 2000.0, 600.0, 1000.0], land=[3, 0])
+  j = fx%G%jsc
+  do n=1,4
+    i = fx%G%isc + n - 1
+    call check_real(error, c%itide%h2(i,j) * fx%US%Z_to_m**2, h2_exp(n), rel=.true., thr=1.0e-12, &
+                    more="roughness limited by the depth of column "//to_string(n))
+    call check_real(error, c%CS%tideamp(i,j,1) * fx%US%L_T_to_m_s, amp_exp(n), rel=.true., thr=1.0e-12, &
+                    more="tidal amplitude of column "//to_string(n))
+    coef = 0.5 * kappa_default * h2_exp(n) * amp_exp(n)**2 * (fx%GV%Rho0 * fx%US%R_to_kg_m3)
+    call check_real(error, c%CS%TKE_itidal_coef(i,j,2) * coef_to_mks(fx), coef, rel=.true., thr=1.0e-10, &
+                    more="energy coefficient of column "//to_string(n)//" [J m-2]")
+  enddo
+  ! The other rows of the land column are ocean.
+  call check_real(error, c%CS%tideamp(fx%G%isc+3,j+1,1) * fx%US%L_T_to_m_s, 0.1, rel=.true., thr=1.0e-12, &
+                  more="tidal amplitude next to the land point")
+  call finish(fx, c)
+end subroutine test_init_depths
+
+!> In semi-Boussinesq mode the layer thicknesses are masses, but the energy input uses the reference density.  The
+!! layers are 100 m thick, with a mass of Rho0 times 100 m, and a roughness of 40 m.
+subroutine test_semibous(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(it_case), target :: c ! The state and structures of the test
+  real, allocatable :: tke(:,:,:) ! The energy input returned by the module [H Z2 T-3 ~> m3 s-3 or W m-2]
+  real :: N2 ! The expected squared buoyancy frequency [s-2]
+
+  call begin(fx, c, "it_semibous", [character(len=60) :: 'UTIDE = 0.2', 'BOUSSINESQ = False', &
+             'SEMI_BOUSSINESQ = True'], 1600.0, 0.0)
+  call check(error, fx%GV%Boussinesq, .false., more="the grid of this program is not Boussinesq")
+  call check(error, fx%GV%semi_Boussinesq, .true., more="the grid of this program is semi-Boussinesq")
+  c%h(:,:,:) = (fx%GV%Rho0 * fx%US%R_to_kg_m3) * dz_m * fx%GV%kg_m2_to_H
+  call run_input(fx, c)
+  call get_tke(fx, c, tke)
+  N2 = n2_expected(fx, 40.0)
+  call check_real(error, (c%itide%Nb(fx%G%isc,fx%G%jsc) * fx%US%s_to_T)**2, N2, rel=.true., thr=1.0e-9, &
+                  more="N2 in terms of the mass of the layers")
+  call check_real(error, tke(fx%G%isc,fx%G%jsc,1) * to_W_m2(fx), flux_expected(fx, kappa_default, 1600.0, 0.2, &
+                  sqrt(N2)), rel=.true., thr=1.0e-9, more="energy input with the reference density [W m-2]")
+  deallocate(tke)
+  call finish(fx, c)
+end subroutine test_semibous
+
+!> The near-bottom density that set_int_tide_input passes to the internal tides is documented as the bottom density
+!! or the Boussinesq reference density, and the internal tides use it for their quadratic bottom drag whenever the
+!! equations are not fully Boussinesq.  In semi-Boussinesq mode it should be the reference density, but it is not
+!! set and stays zero (issue #256), so this test fails on purpose.
+subroutine test_rhobot_semibous(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type) :: fx ! The model setup
+  type(it_case), target :: c ! The state and structures of the test
+
+  call begin(fx, c, "it_rhobot", [character(len=60) :: 'UTIDE = 0.2', 'BOUSSINESQ = False', &
+             'SEMI_BOUSSINESQ = True'], 1600.0, 0.0)
+  c%h(:,:,:) = (fx%GV%Rho0 * fx%US%R_to_kg_m3) * dz_m * fx%GV%kg_m2_to_H
+  call run_input(fx, c)
+  call check_real(error, c%itide%Rho_bot(fx%G%isc,fx%G%jsc), fx%GV%Rho0, rel=.true., thr=1.0e-12, &
+                  more="near-bottom density in semi-Boussinesq mode, issue #256")
+  call finish(fx, c)
+end subroutine test_rhobot_semibous
 
 end module MOM_int_tide_input_tests

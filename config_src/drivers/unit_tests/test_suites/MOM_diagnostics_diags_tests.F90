@@ -5,9 +5,11 @@
 !> Tests of the diagnostics of the MOM_diagnostics module: the layer and column diagnostics, the budget of the
 !! kinetic energy, the surface, transport and static diagnostics.
 !!
-!! The driver that runs this test requests every diagnostic that the module can register, so that the code that
+!! The driver that runs the main test requests every diagnostic that the module can register, so that the code that
 !! computes them runs.  FMS stops a program that registers a requested diagnostic twice, so each driver has a single
-!! test, which initializes the module once.  The test puts a state with known fields in the arrays that the module
+!! test, which initializes the module once.  Checks that need a state that the main test cannot have, or that are
+!! expected to fail until a bug in the module is fixed, have drivers of their own, so that they do not mask the
+!! other checks.  The test puts a state with known fields in the arrays that the module
 !! reads, runs the diagnostics once with averaging enabled, shuts down the diagnostic manager (which writes the
 !! output file) and reads each diagnostic back from the file with the netCDF library.  Every diagnostic is compared
 !! with a value that is found here directly from the formulas that define it, in MKS units, so that the diagnostics
@@ -40,7 +42,8 @@ use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
 
-public :: collect_tests, collect_teos_tests, collect_accurate_tests
+public :: collect_tests, collect_teos_tests, collect_accurate_tests, collect_teos_sq_tests, collect_ke_adv_tests
+public :: collect_bsl_tests, collect_bsl_teos_tests
 
 real, parameter :: missing = 1.0e20 !< The missing value in the diagnostic files [a]
 real, parameter :: dt_s = 600.0     !< The time step of the diagnosed tendencies [s]
@@ -72,6 +75,37 @@ subroutine collect_accurate_tests(tests)
   tests = [ new_unittest("diagnostics of the non-Boussinesq state with accurate thicknesses", test_accurate) ]
 end subroutine collect_accurate_tests
 
+!> Collect the test of the squares of the surface temperature and salinity with the TEOS10 equation of state,
+!! which is expected to fail until the bug that it shows is fixed
+subroutine collect_teos_sq_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("squares of the TEOS10 surface temperature and salinity", test_teos_squares) ]
+end subroutine collect_teos_sq_tests
+
+!> Collect the test of the baroclinic sea level of a non-Boussinesq model with a linear equation of state, which is
+!! expected to fail until the bug that it shows is fixed
+subroutine collect_bsl_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("baroclinic sea level of the non-Boussinesq state", test_bsl_linear) ]
+end subroutine collect_bsl_tests
+
+!> Collect the test of the baroclinic sea level of a non-Boussinesq model with the TEOS10 equation of state, which
+!! is expected to fail until the bug that it shows is fixed
+subroutine collect_bsl_teos_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("baroclinic sea level of the non-Boussinesq TEOS10 state", test_bsl_teos) ]
+end subroutine collect_bsl_teos_tests
+
+!> Collect the test of the advection term of the kinetic energy budget with flow through closed faces
+subroutine collect_ke_adv_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("advection of kinetic energy leaves out the closed faces", test_ke_adv_closed_faces) ]
+end subroutine collect_ke_adv_tests
+
 !> Run the diagnostics of the non-Boussinesq state with the TEOS10 equation of state
 subroutine test_teos(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
@@ -88,7 +122,7 @@ end subroutine test_accurate
 
 ! ---- The fields that are diagnosed, as functions of the indices, in MKS units ----
 
-!> The zonal velocity at the u-point to the west of cell i, in layer k [m s-1]
+!> The zonal velocity at the u-point I, on the eastern face of cell i, in layer k [m s-1]
 real function f_u(I, j, k)
   integer, intent(in) :: I !< The zonal index of the u-point
   integer, intent(in) :: j !< The meridional index
@@ -96,7 +130,7 @@ real function f_u(I, j, k)
   f_u = 0.1*real(k) + 0.02*real(I) + 0.01*real(j)
 end function f_u
 
-!> The meridional velocity at the v-point to the south of cell j, in layer k [m s-1]
+!> The meridional velocity at the v-point J, on the northern face of cell j, in layer k [m s-1]
 real function f_v(i, J, k)
   integer, intent(in) :: i !< The zonal index
   integer, intent(in) :: J !< The meridional index of the v-point
@@ -132,7 +166,7 @@ real function f_rho(T, S)
   f_rho = 1000.0 - 0.2*T + 0.8*S
 end function f_rho
 
-!> The zonal thickness transport through the face to the west of cell i [m3 s-1]
+!> The zonal thickness transport through the u-point I, the eastern face of cell i [m3 s-1]
 real function f_uh(I, j, k)
   integer, intent(in) :: I !< The zonal index of the u-point
   integer, intent(in) :: j !< The meridional index
@@ -140,7 +174,7 @@ real function f_uh(I, j, k)
   f_uh = 1.0e4*(real(k) + 0.1*real(I) - 0.2*real(j) + 1.0)
 end function f_uh
 
-!> The meridional thickness transport through the face to the south of cell j [m3 s-1]
+!> The meridional thickness transport through the v-point J, the northern face of cell j [m3 s-1]
 real function f_vh(i, J, k)
   integer, intent(in) :: i !< The zonal index
   integer, intent(in) :: J !< The meridional index of the v-point
@@ -224,6 +258,51 @@ subroutine chk1(error, ncid, name, w)
   call check_var(error, ncid, name, reshape(w, [1, 1, size(w)]))
 end subroutine chk1
 
+!> Check the 2-d or 3-d values of a diagnostic in the output file against expected values that have the missing
+!! value where they are masked, with a given relative tolerance, and with a message that says what is checked.
+subroutine chk_rel(error, ncid, name, e, tol, why)
+  type(error_type), allocatable, intent(inout) :: error !< All failures, if any
+  integer,          intent(in) :: ncid     !< The netCDF file
+  character(len=*), intent(in) :: name     !< The name of the diagnostic
+  real,             intent(in) :: e(:,:,:) !< The expected values over the compute domain, missing where masked [a]
+  real,             intent(in) :: tol      !< The relative tolerance [nondim]
+  character(len=*), intent(in) :: why      !< What the check is of, for the failure message
+  real, allocatable :: values(:), want(:) ! The values from the file and the expected values as flat arrays [a]
+  integer :: n ! The number of values in the file
+
+  call read_var(ncid, name, values, n)
+  if (n < 0) then
+    call fail(error, "Diagnostic "//trim(name)//" is not in the output file or could not be read")
+    return
+  endif
+  want = pack(e, .true.)
+  call check(error, n, size(want), more="number of values of "//trim(name)//" in the file")
+  if (n /= size(want)) return
+  where (want > 0.5*missing) values = missing
+  call check(error, count(abs(values - want) > tol*abs(want)), 0, more=why)
+end subroutine chk_rel
+
+!> Make the 2-d expected values of a diagnostic, with the missing value where the mask of the grid is zero
+function masked2(w, mask) result(e)
+  real, intent(in) :: w(:,:)    !< The expected values over the compute domain [a]
+  real, intent(in) :: mask(:,:) !< The mask of the grid for the diagnostic [nondim]
+  real :: e(size(w,1), size(w,2), 1) !< The expected values with the missing value where masked [a]
+
+  e(:,:,1) = w(:,:)
+  where (mask == 0.0) e(:,:,1) = missing
+end function masked2
+
+!> Make the 3-d expected values of a diagnostic, with the missing value where the mask of the grid is zero
+function masked3(w, mask) result(e)
+  real, intent(in) :: w(:,:,:)  !< The expected values over the compute domain [a]
+  real, intent(in) :: mask(:,:) !< The mask of the grid for the diagnostic [nondim]
+  real :: e(size(w,1), size(w,2), size(w,3)) !< The expected values with the missing value where masked [a]
+  integer :: k
+
+  e(:,:,:) = w(:,:,:)
+  do k=1,size(w,3) ; where (mask == 0.0) e(:,:,k) = missing ; enddo
+end function masked3
+
 !> The kinetic energy budget term for the accelerations au and av, which is half of the sum of the transport times
 !! the acceleration times the width of the face at the four faces of a cell, divided by the area of the cell, in MKS
 !! units.  The width of a face is dxCu for a zonal face and dyCv for a meridional face.
@@ -266,21 +345,62 @@ subroutine ke_conv(G, US, nz, uh, vh, ke, w)
   enddo ; enddo ; enddo
 end subroutine ke_conv
 
+!> Copy the accelerations at the faces, with zeros at the faces that are closed
+subroutine open_face_accels(G, nz, au, av, au_open, av_open)
+  type(ocean_grid_type), intent(in) :: G  !< The grid
+  integer,               intent(in) :: nz !< The number of layers
+  real, intent(in)  :: au(G%IsdB:G%IedB,G%jsd:G%jed,nz) !< Zonal accelerations [m s-2]
+  real, intent(in)  :: av(G%isd:G%ied,G%JsdB:G%JedB,nz) !< Meridional accelerations [m s-2]
+  real, allocatable, intent(inout) :: au_open(:,:,:) !< Zonal accelerations, zero at closed faces [m s-2]
+  real, allocatable, intent(inout) :: av_open(:,:,:) !< Meridional accelerations, zero at closed faces [m s-2]
+  integer :: k
+
+  if (allocated(au_open)) deallocate(au_open)
+  if (allocated(av_open)) deallocate(av_open)
+  allocate(au_open(G%IsdB:G%IedB,G%jsd:G%jed,nz), av_open(G%isd:G%ied,G%JsdB:G%JedB,nz))
+  au_open(:,:,:) = au(:,:,:) ; av_open(:,:,:) = av(:,:,:)
+  do k=1,nz
+    where (G%mask2dCu(:,:) == 0.0) au_open(:,:,k) = 0.0
+    where (G%mask2dCv(:,:) == 0.0) av_open(:,:,k) = 0.0
+  enddo
+end subroutine open_face_accels
+
+!> Set the values of a field at the u-points of the halos to the values at the same faces of the compute domain,
+!! as they are in the model in a domain that is reentrant in x and is on one processor.
+subroutine wrap_u_halo(G, a)
+  type(ocean_grid_type), intent(in)    :: G  !< The grid
+  real,                  intent(inout) :: a(G%IsdB:,G%jsd:,:) !< A field at the u-points [a]
+  integer :: I, ni ! A zonal index of the u-points and the number of cells across the domain
+
+  ni = G%iec - G%isc + 1
+  do I=G%IsdB,G%isc-1 ; a(I,:,:) = a(I+ni,:,:) ; enddo
+  do I=G%iec+1,G%IedB ; a(I,:,:) = a(I-ni,:,:) ; enddo
+end subroutine wrap_u_halo
+
 !> Split an amount that is in a layer with the density r between the two target layers of a list whose target
-!! densities bracket r, using linear weights, and add the parts to the amounts in the target layers.
+!! densities bracket r, using linear weights, and add the parts to the amounts in the target layers.  As in
+!! find_weights in MOM_diagnostics, an amount whose density is not above the first target density all goes to the
+!! first target layer, and one whose density is not below the last target density all goes to the last layer.
 subroutine split_to_rlay(Rl, r, amount, parts)
   real, intent(in)    :: Rl(:)    !< The increasing target densities of the layers [kg m-3]
-  real, intent(in)    :: r        !< The density, which is within the list [kg m-3]
+  real, intent(in)    :: r        !< The density [kg m-3]
   real, intent(in)    :: amount   !< The amount to divide between the layers [a]
   real, intent(inout) :: parts(:) !< The amounts in each target layer [a]
-  integer :: m
-  real :: wt ! The weight of the denser target layer [nondim]
+  integer :: m, nl ! The lighter target layer of the bracket, and the number of target layers
+  real :: wt ! The weight of the lighter target layer [nondim]
 
-  m = 1
-  do while ((m < size(Rl)-1) .and. (r >= Rl(m+1))) ; m = m + 1 ; enddo
-  wt = (Rl(m+1) - r) / (Rl(m+1) - Rl(m))
-  parts(m) = parts(m) + amount*wt
-  parts(m+1) = parts(m+1) + amount*(1.0 - wt)
+  nl = size(Rl)
+  if (r <= Rl(1)) then
+    parts(1) = parts(1) + amount
+  elseif (r >= Rl(nl)) then
+    parts(nl) = parts(nl) + amount
+  else
+    m = 1
+    do while (r >= Rl(m+1)) ; m = m + 1 ; enddo
+    wt = (Rl(m+1) - r) / (Rl(m+1) - Rl(m))
+    parts(m) = parts(m) + amount*wt
+    parts(m+1) = parts(m+1) + amount*(1.0 - wt)
+  endif
 end subroutine split_to_rlay
 
 !> Run the diagnostics of a Boussinesq model with a state whose fields are known, and compare each diagnostic
@@ -327,6 +447,9 @@ subroutine test_diags_bous(error)
   real, allocatable :: uhtr(:,:,:), vhtr(:,:,:) ! Accumulated transports [H L2 ~> m3]
   real, allocatable :: cg_ref(:,:), p_ref(:,:,:), cgE_ref(:,:) ! Wave speeds
   real, allocatable :: ones(:,:) ! A mask of ones for the fields that are not masked [nondim]
+  real, allocatable :: gku(:,:,:), gkv(:,:,:) ! The gradients of the kinetic energy at the open faces [m s-2]
+  real, allocatable :: f2c(:,:) ! The squared Coriolis parameter averaged over the corners of a cell [s-2]
+  real, allocatable :: betc(:,:) ! The magnitude of the gradient of the Coriolis parameter in a cell [m-1 s-1]
   real, allocatable :: bathy0(:,:) ! The bathymetry of the shared grid, restored at the end [Z ~> m]
   real, allocatable :: cosr(:,:), sinr(:,:) ! The rotation of the shared grid, restored at the end [nondim]
   real :: Rlay0(5), gp0(6) ! The layer densities and reduced gravities of the vertical grid, restored at the end
@@ -334,7 +457,11 @@ subroutine test_diags_bous(error)
   real :: Rl(5) ! The target densities of the layers [kg m-3]
   real :: m_to_H, H_to_m, m_s_to_LT, r_acc, s_to_T, T_to_s ! Unit conversion factors
   real :: dt ! The time step [T ~> s]
-  real :: ra, rb, rho_s, ptop, dz, f2h, bet, cgv, area ! Scalars
+  real :: ra, rb, rho_s, ptop, dz, cgv, area ! Scalars [various]
+  real :: dfx1, dfx2, dfy1, dfy2 ! Differences of the Coriolis parameter across the cell over the distances [m-1 s-1]
+  real :: gE   ! The gravitational acceleration [m s-2]
+  real :: gpH  ! The reduced gravity across each interface times the thickness of the layers [m2 s-2]
+  real :: pi   ! The ratio of the circumference of a circle to its diameter [nondim]
   real :: sA ! A sum [various]
   integer :: i, j, k, m, is, ie, js, je, isB, ieB, jsB, jeB, nz, ncid, ierr
 
@@ -354,7 +481,11 @@ subroutine test_diags_bous(error)
   allocate(bathy0, source=fx%G%bathyT) ; allocate(cosr, source=fx%G%cos_rot) ; allocate(sinr, source=fx%G%sin_rot)
   Rlay0(:) = fx%GV%Rlay(:) ; gp0(:) = fx%GV%g_prime(:) ; nkr0 = fx%GV%nk_rho_varies
   fx%G%bathyT(:,:) = 1000.0 * fx%US%m_to_Z
-  Rl = [1021.0, 1022.5, 1024.0, 1025.5, 1027.0]
+  ! The target densities are chosen so that the potential densities of the layers 1 to 4 (1022.40 to 1022.72,
+  ! 1023.16 to 1023.48, 1023.92 to 1024.24 and 1024.68 to 1025.00 kg m-3 in the cells, and up to 0.04 kg m-3 further
+  ! at the faces) reach all four brackets of target densities, and both ends of the list, where the fluid is not
+  ! split.  The densities are all even multiples of 0.01 kg m-3, so none of them is a target density.
+  Rl = [1022.55, 1023.25, 1024.05, 1024.75, 1024.95]
   fx%GV%Rlay(:) = Rl(:) * fx%US%kg_m3_to_R
   fx%GV%nk_rho_varies = 4
 
@@ -368,19 +499,30 @@ subroutine test_diags_bous(error)
   do k=1,nz
     do j=fx%G%jsd,fx%G%jed ; do i=fx%G%IsdB,fx%G%IedB
       uM(i,j,k) = f_u(i,j,k) ; uhM(i,j,k) = f_uh(i,j,k) ; dudtM(i,j,k) = f_au(i,j,k,2)
+      ! As in the model, there is no transport through the faces that are closed, which with the shared grid are
+      ! the faces at the southern and northern edges.  Otherwise the terms of the kinetic energy budget at the
+      ! southern edge would depend on whether the memory is symmetric, as the faces there are in the loops of the
+      ! module only with symmetric memory.  The accelerations, including the gradient of the kinetic energy, are
+      ! not zero at the closed faces.
+      if (fx%G%mask2dCu(i,j) == 0.0) uhM(i,j,k) = 0.0
       do m=1,14 ; auM(i,j,k,m) = f_au(i,j,k,m) ; enddo
-      ! As in the model, the gradient of the kinetic energy is zero at the faces that are closed
-      if (fx%G%mask2dCu(i,j) == 0.0) auM(i,j,k,11) = 0.0
     enddo ; enddo
     do j=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied
       vM(i,j,k) = f_v(i,j,k) ; vhM(i,j,k) = f_vh(i,j,k) ; dvdtM(i,j,k) = f_av(i,j,k,3)
+      if (fx%G%mask2dCv(i,j) == 0.0) vhM(i,j,k) = 0.0
       do m=1,14 ; avM(i,j,k,m) = f_av(i,j,k,m) ; enddo
-      if (fx%G%mask2dCv(i,j) == 0.0) avM(i,j,k,11) = 0.0
     enddo ; enddo
     do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
       hM(i,j,k) = f_h(i,j) ; TM(i,j,k) = f_T(k) ; SM(i,j,k) = f_S(i,j,k) ; dhdtM(i,j,k) = f_dh(i,j,k)
     enddo ; enddo
   enddo
+  ! The shared grid is reentrant in x.  With memory that is not symmetric, the module takes the terms of the
+  ! kinetic energy budget at the western face of the domain from those at the eastern face, which is the same
+  ! face, by a halo update, so the transports and accelerations at the u-points of the halos are given the values
+  ! at the same faces in the domain, as in the model.
+  call check(error, count(fx%G%mask2dCu(isB:ieB,js:je) == 0.0), 0, more="the shared grid is reentrant in x")
+  call wrap_u_halo(fx%G, uhM) ; call wrap_u_halo(fx%G, dudtM)
+  do m=1,14 ; call wrap_u_halo(fx%G, auM(:,:,:,m)) ; enddo
   u(:,:,:) = uM(:,:,:)*m_s_to_LT ; v(:,:,:) = vM(:,:,:)*m_s_to_LT ; h(:,:,:) = hM(:,:,:)*m_to_H
   uh(:,:,:) = uhM(:,:,:) * (m_to_H * fx%US%m_to_L**2 / s_to_T)
   vh(:,:,:) = vhM(:,:,:) * (m_to_H * fx%US%m_to_L**2 / s_to_T)
@@ -437,6 +579,9 @@ subroutine test_diags_bous(error)
   CDp%uhGM(:,:,:) = 0.1*uh(:,:,:) ; CDp%vhGM(:,:,:) = -0.2*vh(:,:,:)
   ADp%diag_hu(:,:,:) = 100.0*m_to_H ; ADp%diag_hv(:,:,:) = 50.0*m_to_H
   ADp%diag_hfrac_u(:,:,:) = 0.2 ; ADp%diag_hfrac_v(:,:,:) = 0.3
+  ! The fixture has no remapped diagnostic coordinates, so the grid storage holds none.  This is set
+  ! here because the component has no default value, and an undefined count can crash the call.
+  pre_sync%num_diag_coords = 0 ; pre_dyn%num_diag_coords = 0
   allocate(pre_sync%h_state(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz)) ; pre_sync%h_state(:,:,:) = 0.9*h(:,:,:)
   allocate(pre_dyn%h_state(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz)) ; pre_dyn%h_state(:,:,:) = 0.8*h(:,:,:)
   call tracer_registry_init(fx%PF, Reg)
@@ -560,10 +705,11 @@ subroutine test_diags_bous(error)
 
   ! ---- Depths of isotherms.  With 3 degC between the layers and the edges of the layers at the means of the layer
   ! values, the 20 degC isotherm is at a sixth of layer 3 and the 17 degC isotherm at a sixth of layer 4.
-  ! The depths of the 17 and 20 degC isotherms are not checked when the temperature is rescaled, because
-  ! calculate_diagnostic_fields in src/diagnostics/MOM_diagnostics.F90 (lines 998-1043, the t17d and t20d block)
-  ! compares the temperature in internal units [C] with the literal values 17. and 20., and so it finds
-  ! no isotherm (it posts 0) if US%degC_to_C /= 1.
+  ! The depths of the 17 and 20 degC isotherms are not checked when the temperature is rescaled (issue #136),
+  ! because calculate_vertical_integrals in src/diagnostics/MOM_diagnostics.F90 (the t17d and t20d block) compares
+  ! the temperature in internal units [C] with the literal values 17. and 20.  With US%degC_to_C < 1, as with the
+  ! standard rescaling of the rescaled drivers (C_RESCALE_POWER = 2, so US%degC_to_C = 0.25), the whole column is
+  ! colder than both and it posts 0, and with US%degC_to_C > 1 it finds no isotherm and posts the depth of the bottom.
   if (fx%US%degC_to_C == 1.0) then
     call chk2(error, ncid, "t20d", (2.0 + 1.0/6.0)*hM(is:ie,js:je,1), fx%G%mask2dT(is:ie,js:je))
     call chk2(error, ncid, "t17d", (3.0 + 1.0/6.0)*hM(is:ie,js:je,1), fx%G%mask2dT(is:ie,js:je))
@@ -572,6 +718,10 @@ subroutine test_diags_bous(error)
   ! ---- Densities.  The linear equation of state does not depend on pressure. ----
   allocate(rcv(is-1:ie+1,js-1:je+1,nz))
   do k=1,nz ; do j=js-1,je+1 ; do i=is-1,ie+1 ; rcv(i,j,k) = f_rho(TM(i,j,k), SM(i,j,k)) ; enddo ; enddo ; enddo
+  call check(error, (count(rcv(is:ie,js:je,1) <= Rl(1)) > 0) .and. (count(rcv(is:ie,js:je,1) > Rl(1)) > 0) .and. &
+             (count(rcv(is:ie,js:je,4) < Rl(4)) > 0) .and. (count(rcv(is:ie,js:je,4) >= Rl(5)) > 0) .and. &
+             (count((rcv(is:ie,js:je,4) > Rl(4)) .and. (rcv(is:ie,js:je,4) < Rl(5))) > 0), .true., &
+             more="the densities of the layers reach both ends of the target densities and the densest bracket")
   call chk3(error, ncid, "Rml", rcv(is:ie,js:je,:), fx%G%mask2dT(is:ie,js:je))
   call chk3(error, ncid, "Rho_cv", rcv(is:ie,js:je,:), fx%G%mask2dT(is:ie,js:je))
   call chk3(error, ncid, "rhopot0", rcv(is:ie,js:je,:), fx%G%mask2dT(is:ie,js:je))
@@ -581,7 +731,8 @@ subroutine test_diags_bous(error)
   call chk3(error, ncid, "drho_dS", w*0.0 + 0.8, fx%G%mask2dT(is:ie,js:je))
 
   ! ---- Layers in density coordinates: the fluid of a layer is shared between the two target layers that
-  ! bracket its density.  The deepest layer has a fixed density, so its fluid is not moved. ----
+  ! bracket its density, or put in the first or last target layer if its density is outside of the targets.
+  ! The deepest layer has a fixed density, so its fluid is not moved. ----
   w(:,:,:) = 0.0
   do j=js,je ; do i=is,ie
     w(i,j,nz) = hM(i,j,nz)
@@ -645,15 +796,22 @@ subroutine test_diags_bous(error)
 
   ! ---- Wave speeds ----
   ! The deformation radius of the wave speed c is c / sqrt(f**2 + c * beta), with the squared Coriolis parameter
-  ! averaged over the four corners of the cell, and with the gradient of the Coriolis parameter of the grid
-  ! (the BETA of the driver).
-  bet = 1.0e-11
+  ! averaged over the four corners of the cell, and with beta the magnitude of the gradient of the Coriolis
+  ! parameter, found from the differences of the Coriolis parameter between the corners of the cell.
+  allocate(f2c(is:ie,js:je), betc(is:ie,js:je))
   do j=js,je ; do i=is,ie
-    f2h = 1.0e-34 + 0.25 * (((fx%G%CoriolisBu(i,j)*s_to_T)**2 + (fx%G%CoriolisBu(i-1,j-1)*s_to_T)**2) + &
-                            ((fx%G%CoriolisBu(i-1,j)*s_to_T)**2 + (fx%G%CoriolisBu(i,j-1)*s_to_T)**2))
+    f2c(i,j) = 1.0e-34 + 0.25 * (((fx%G%CoriolisBu(i,j)*s_to_T)**2 + (fx%G%CoriolisBu(i-1,j-1)*s_to_T)**2) + &
+                                 ((fx%G%CoriolisBu(i-1,j)*s_to_T)**2 + (fx%G%CoriolisBu(i,j-1)*s_to_T)**2))
+    dfx1 = ((fx%G%CoriolisBu(i,j) - fx%G%CoriolisBu(i-1,j))*s_to_T) / (fx%G%dxCv(i,j)*fx%US%L_to_m)
+    dfx2 = ((fx%G%CoriolisBu(i,j-1) - fx%G%CoriolisBu(i-1,j-1))*s_to_T) / (fx%G%dxCv(i,j-1)*fx%US%L_to_m)
+    dfy1 = ((fx%G%CoriolisBu(i,j) - fx%G%CoriolisBu(i,j-1))*s_to_T) / (fx%G%dyCu(i,j)*fx%US%L_to_m)
+    dfy2 = ((fx%G%CoriolisBu(i-1,j) - fx%G%CoriolisBu(i-1,j-1))*s_to_T) / (fx%G%dyCu(i-1,j)*fx%US%L_to_m)
+    betc(i,j) = sqrt(0.5 * (((dfx1**2) + (dfx2**2)) + ((dfy1**2) + (dfy2**2))))
+  enddo ; enddo
+  do j=js,je ; do i=is,ie
     cgv = cg_ref(i,j) * fx%US%L_T_to_m_s
     e2(i,j) = cgv
-    e2b(i,j) = cgv / sqrt(f2h + cgv*bet)
+    e2b(i,j) = cgv / sqrt(f2c(i,j) + cgv*betc(i,j))
   enddo ; enddo
   call chk2(error, ncid, "cg1", e2, fx%G%mask2dT(is:ie,js:je))
   call chk2(error, ncid, "Rd1", e2b, fx%G%mask2dT(is:ie,js:je))
@@ -661,15 +819,35 @@ subroutine test_diags_bous(error)
   call chk2(error, ncid, "CFL_cg1_x", e2 * (dt_s / 1.0e5), fx%G%mask2dT(is:ie,js:je))
   call chk2(error, ncid, "CFL_cg1_y", e2 * (dt_s / 1.0e5), fx%G%mask2dT(is:ie,js:je))
   do j=js,je ; do i=is,ie
-    f2h = 1.0e-34 + 0.25 * (((fx%G%CoriolisBu(i,j)*s_to_T)**2 + (fx%G%CoriolisBu(i-1,j-1)*s_to_T)**2) + &
-                            ((fx%G%CoriolisBu(i-1,j)*s_to_T)**2 + (fx%G%CoriolisBu(i,j-1)*s_to_T)**2))
     cgv = cgE_ref(i,j) * fx%US%L_T_to_m_s
     e2(i,j) = cgv
-    e2b(i,j) = cgv / sqrt(f2h + cgv*bet)
+    e2b(i,j) = cgv / sqrt(f2c(i,j) + cgv*betc(i,j))
   enddo ; enddo
   call chk2(error, ncid, "cg_ebt", e2, fx%G%mask2dT(is:ie,js:je))
   call chk2(error, ncid, "Rd_ebt", e2b, fx%G%mask2dT(is:ie,js:je))
   call chk3(error, ncid, "p_ebt", p_ref(is:ie,js:je,:), fx%G%mask2dT(is:ie,js:je))
+  ! Checks of the wave speeds that do not use the solver: every column has nz layers of the same thickness H, with
+  ! the same density difference across each interface, so that the reduced gravity g' is the same at each interface.
+  ! For this layered system with a rigid lid and a flat bottom, the first baroclinic mode has the speed
+  ! sqrt(g' H) / (2 sin(pi / (2 nz))).  The equivalent barotropic mode is found with a Neumann condition at the
+  ! surface and a pressure that is zero half a layer below the bottom, so that its speed is
+  ! sqrt(g' H) / (2 sin(pi / (4 nz))) and its structure, normalized by its value at the surface, is
+  ! cos((k - 1/2) pi / (2 nz)) / cos(pi / (4 nz)).  The solver stops once the change in its estimate of 1 / c**2
+  ! is less than INTERNAL_WAVE_SPEED_TOL (1e-3) times the estimate, so these are checked to within that tolerance.
+  pi = 4.0*atan(1.0)
+  gE = fx%GV%g_Earth*fx%US%L_to_m**2*fx%US%m_to_Z*s_to_T**2
+  do j=js,je ; do i=is,ie
+    gpH = (gE * (f_rho(TM(i,j,2), SM(i,j,2)) - f_rho(TM(i,j,1), SM(i,j,1))) / Rho0_m) * hM(i,j,1)
+    e2(i,j) = sqrt(gpH) / (2.0*sin(pi / (2.0*real(nz))))
+    e2b(i,j) = sqrt(gpH) / (2.0*sin(pi / (4.0*real(nz))))
+    do k=1,nz ; w(i,j,k) = cos((real(k) - 0.5)*pi / (2.0*real(nz))) / cos(pi / (4.0*real(nz))) ; enddo
+  enddo ; enddo
+  call chk_rel(error, ncid, "cg1", masked2(e2, fx%G%mask2dT(is:ie,js:je)), 1.0e-3, &
+               why="cg1 is the analytic first mode speed of the layers")
+  call chk_rel(error, ncid, "cg_ebt", masked2(e2b, fx%G%mask2dT(is:ie,js:je)), 1.0e-3, &
+               why="cg_ebt is the analytic speed of the equivalent barotropic mode of the layers")
+  call chk_rel(error, ncid, "p_ebt", masked3(w, fx%G%mask2dT(is:ie,js:je)), 1.0e-3, &
+               why="p_ebt is the analytic structure of the equivalent barotropic mode of the layers")
 
   ! ---- Time derivatives, which are the changes from the state at the previous time over the time step ----
   call chk3(error, ncid, "dudt", dudtM(isB:ieB,js:je,:), fx%G%mask2dCu(isB:ieB,js:je))
@@ -713,8 +891,11 @@ subroutine test_diags_bous(error)
   call ke_flux(fx%G, fx%US, nz, uhM, vhM, auM(:,:,:,2), avM(:,:,:,2), w)
   call ke_conv(fx%G, fx%US, nz, uhM, vhM, ke, w)
   call chk3(error, ncid, "KE_Coradv", w, fx%G%mask2dT(is:ie,js:je))
-  ! The advection term has the gradient of the kinetic energy in place of the Coriolis and advection terms
-  call ke_flux(fx%G, fx%US, nz, uhM, vhM, auM(:,:,:,11), avM(:,:,:,11), w)
+  ! The advection term has the gradient of the kinetic energy in place of the Coriolis and advection terms, and the
+  ! module leaves out the closed faces.  There is no transport through them here, so that is seen only in
+  ! test_ke_adv_closed_faces.
+  call open_face_accels(fx%G, nz, auM(:,:,:,11), avM(:,:,:,11), gku, gkv)
+  call ke_flux(fx%G, fx%US, nz, uhM, vhM, gku, gkv, w)
   call ke_conv(fx%G, fx%US, nz, uhM, vhM, ke, w)
   call chk3(error, ncid, "KE_adv", w, fx%G%mask2dT(is:ie,js:je))
   call ke_flux(fx%G, fx%US, nz, uhM, vhM, auM(:,:,:,5), avM(:,:,:,5), w)
@@ -827,8 +1008,10 @@ end subroutine test_diags_bous
 !! the cells in height units are found by dividing the mass per area by the in situ density at the middle of
 !! the cell.  Expected values are found with the equation of state routines, the temperature conversion functions
 !! and the sums over the layers that define the diagnostics.  With teos false, the equation of state is linear,
-!! the thicknesses in height units are found from the careful integrals, which for this equation of state are the
-!! mass divided by the density, and the isotherm depths and interface heights are checked.
+!! and the thicknesses in height units are found from the careful integrals, which for this equation of state are
+!! the mass divided by the density.  In both cases the interface heights, the column height and the isotherm depths
+!! are checked against thicknesses found from integrals of the specific volume in pressure, which are found here
+!! with Simpson's rule.
 subroutine test_nonbous(error, teos)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   logical,          intent(in) :: teos !< If true, use the TEOS10 equation of state
@@ -848,7 +1031,15 @@ subroutine test_nonbous(error, teos)
   real, allocatable :: drT_arr(:,:,:), drS_arr(:,:,:) ! The derivatives of the density [kg m-3 degC-1], [kg m-3 ppt-1]
   real, allocatable :: w(:,:,:), w2(:,:,:), wi(:,:,:), e2(:,:), e2b(:,:), bathy0(:,:) ! Expected values and the grid
   real :: prof(5), prof2(5) ! Expected profiles of the layer averages [various]
-  real :: rho0p, rho2p, rhop, dr_dT, dr_dS, pr, pbot, area, g_m, kg_m2_to_H, m_to_Z, sA, sB
+  real :: rho0p, rho2p, rhop ! Densities [R ~> kg m-3]
+  real :: dr_dT, dr_dS ! Derivatives of the density [R C-1 ~> kg m-3 degC-1] and [R S-1 ~> kg m-3 ppt-1]
+  real :: pr, pbot ! Pressures in the units of the model [R L2 T-2 ~> Pa] or in Pa
+  real :: area ! The area of a cell [m2]
+  real :: g_m  ! The gravitational acceleration [m s-2]
+  real :: kg_m2_to_H, m_to_Z ! Unit conversion factors [H m2 kg-1 ~> 1 or m3 kg-1] and [Z m-1 ~> 1]
+  real :: sA, sB ! Sums [various]
+  real :: int_a, int_an, int_wan ! Integrals of the specific volume and its anomaly in pressure [m2 s-2] and
+                                 ! of the anomaly weighted by the pressure above the bottom [Pa m2 s-2]
   integer :: i, j, k, is, ie, js, je, nz, ncid, ierr
 
   if (teos) then
@@ -879,6 +1070,19 @@ subroutine test_nonbous(error, teos)
   if (teos) then
     tv%T_is_conT = .true. ; tv%S_is_absS = .true.
     Tp(:,:,:) = consTemp_to_poTemp(TM(:,:,:), SM(:,:,:)) ; Sp(:,:,:) = SM(:,:,:) * (35.0/35.16504)
+    ! The thickness of each layer in m from the integral of its specific volume in pressure, from zero pressure at
+    ! the surface as in the interface heights of the module, and the mean specific volumes of the layers, which
+    ! are what the model would give the depths of the isotherms.
+    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+      pr = 0.0
+      do k=1,nz
+        call spv_integrals(T3(i,j,k), S3(i,j,k), pr, g_m*hM(i,j,k), 1.0/1025.0, EOS, fx%US, int_a, int_an, int_wan)
+        dz(i,j,k) = int_a / g_m ; SpV(i,j,k) = dz(i,j,k) / hM(i,j,k)
+        pr = pr + g_m*hM(i,j,k)
+      enddo
+    enddo ; enddo
+    allocate(tv%SpV_avg(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz))
+    tv%SpV_avg(:,:,:) = SpV(:,:,:) * fx%US%R_to_kg_m3
   else
     Tp(:,:,:) = TM(:,:,:) ; Sp(:,:,:) = SM(:,:,:)
     ! The specific volume of each layer, which the depths of the isotherms use, and the thicknesses of the layers in m
@@ -903,6 +1107,9 @@ subroutine test_nonbous(error, teos)
   allocate(e2(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
 
   call enable_averaging(fx%US%s_to_T*86400.0, set_time(post_secs), fx%diag)
+  ! The fixture has no remapped diagnostic coordinates, so the grid storage holds none.  This is set
+  ! here because the component has no default value, and an undefined count can crash the call.
+  pre_sync%num_diag_coords = 0
   call calculate_diagnostic_fields(u, v, h, u, v, tv, ADp, CDp, p_surf, 0.0, pre_sync, fx%G, fx%GV, fx%US, CS)
   call post_surface_thermo_diags(sfc_ids, fx%G, fx%GV, fx%US, fx%diag, 1200.0*fx%US%s_to_T, sfc_state, tv, &
                                  e2, e2)
@@ -976,13 +1183,11 @@ subroutine test_nonbous(error, teos)
     call chk3(error, ncid, "pfscint", hM(is:ie,js:je,:)*SM(is:ie,js:je,:), fx%G%mask2dT(is:ie,js:je))
     call chk3(error, ncid, "chcint", Cp_m*hM(is:ie,js:je,:)*TM(is:ie,js:je,:), fx%G%mask2dT(is:ie,js:je))
     call chk3(error, ncid, "phcint", Cp_m*hM(is:ie,js:je,:)*Tp(is:ie,js:je,:), fx%G%mask2dT(is:ie,js:je))
-    ! The surface temperature and salinity in both forms, and their squares, which are of the model variables
+    ! The surface temperature and salinity in both forms.  Their squares are checked by test_teos_squares.
     call chk2(error, ncid, "SST", Tp(is:ie,js:je,1), fx%G%mask2dT(is:ie,js:je))
     call chk2(error, ncid, "conSST", TM(is:ie,js:je,1), fx%G%mask2dT(is:ie,js:je))
     call chk2(error, ncid, "SSS", Sp(is:ie,js:je,1), fx%G%mask2dT(is:ie,js:je))
     call chk2(error, ncid, "absSSS", SM(is:ie,js:je,1), fx%G%mask2dT(is:ie,js:je))
-    call chk2(error, ncid, "SST_sq", TM(is:ie,js:je,1)**2, fx%G%mask2dT(is:ie,js:je))
-    call chk2(error, ncid, "SSS_sq", SM(is:ie,js:je,1)**2, fx%G%mask2dT(is:ie,js:je))
 
     ! ---- Densities and their derivatives, from the equation of state at the pressure in the middle of the layers
     do j=js,je ; do i=is,ie
@@ -994,7 +1199,6 @@ subroutine test_nonbous(error, teos)
         call calculate_density(T3(i,j,k), S3(i,j,k), pr, rhop, EOS)
         call calculate_density_derivs(T3(i,j,k), S3(i,j,k), pr, dr_dT, dr_dS, EOS)
         w(i,j,k) = rho0p*fx%US%R_to_kg_m3 ; w2(i,j,k) = rho2p*fx%US%R_to_kg_m3 ; wi(i,j,k) = rhop*fx%US%R_to_kg_m3
-        dz(i,j,k) = hM(i,j,k) / (rhop*fx%US%R_to_kg_m3)
         drT_arr(i,j,k) = dr_dT*fx%US%R_to_kg_m3*fx%US%degC_to_C
         drS_arr(i,j,k) = dr_dS*fx%US%R_to_kg_m3*fx%US%ppt_to_S
         pbot = pbot + fx%GV%g_Earth*fx%GV%H_to_RZ*h(i,j,k)
@@ -1022,25 +1226,30 @@ subroutine test_nonbous(error, teos)
     ! ---- With the careful integrals, the thickness of a cell is its mass divided by its density ----
     call chk3(error, ncid, "thkcello", dz(is:ie,js:je,:), fx%G%mask2dT(is:ie,js:je))
     call chk3(error, ncid, "volcello", dz(is:ie,js:je,:)*area, fx%G%mask2dT(is:ie,js:je))
-    do j=js,je ; do i=is,ie
-      wi(i,j,nz+1) = -1000.0
-      do k=nz,1,-1 ; wi(i,j,k) = wi(i,j,k+1) + dz(i,j,k) ; enddo
-    enddo ; enddo
-    call chk3(error, ncid, "e", wi, fx%G%mask2dT(is:ie,js:je))
-    call chk3(error, ncid, "e_D", wi + 1000.0, fx%G%mask2dT(is:ie,js:je))
-    call chk2(error, ncid, "col_height", sum(dz(is:ie,js:je,:), dim=3), fx%G%mask2dT(is:ie,js:je))
-    ! The isotherms are at a sixth of a cell below the tops of the cells 3 and 4, as for the Boussinesq state, but
-    ! the thicknesses of the cells in height units are the masses of the cells divided by their densities.
-    ! The depths of the 17 and 20 degC isotherms are not checked when the temperature is rescaled, because
-    ! calculate_diagnostic_fields in src/diagnostics/MOM_diagnostics.F90 (lines 998-1043, the t17d and t20d block)
-    ! compares the temperature in internal units [C] with the literal values 17. and 20., and so it finds
-    ! no isotherm (it posts 0) if US%degC_to_C /= 1.
-    if (fx%US%degC_to_C == 1.0) then
-      call chk2(error, ncid, "t20d", dz(is:ie,js:je,1) + dz(is:ie,js:je,2) + dz(is:ie,js:je,3)/6.0, &
-                fx%G%mask2dT(is:ie,js:je))
-      call chk2(error, ncid, "t17d", dz(is:ie,js:je,1) + dz(is:ie,js:je,2) + dz(is:ie,js:je,3) + &
-                dz(is:ie,js:je,4)/6.0, fx%G%mask2dT(is:ie,js:je))
-    endif
+  endif
+
+  ! ---- Interface heights, column height and isotherm depths, from the thicknesses of the layers in m, which are
+  ! the integrals of the specific volume in pressure.  The baroclinic sea level is checked by test_bsl_nonbous. ----
+  do j=js,je ; do i=is,ie
+    wi(i,j,nz+1) = -1000.0
+    do k=nz,1,-1 ; wi(i,j,k) = wi(i,j,k+1) + dz(i,j,k) ; enddo
+  enddo ; enddo
+  call chk3(error, ncid, "e", wi, fx%G%mask2dT(is:ie,js:je))
+  call chk3(error, ncid, "e_D", wi + 1000.0, fx%G%mask2dT(is:ie,js:je))
+  call chk2(error, ncid, "col_height", sum(dz(is:ie,js:je,:), dim=3), fx%G%mask2dT(is:ie,js:je))
+  ! The isotherms are at a sixth of a cell below the tops of the cells 3 and 4, as for the Boussinesq state, but
+  ! the thicknesses of the cells in height units are the masses of the cells times their mean specific volumes.
+  ! The isotherms are of the temperature of the model, which with TEOS10 is the conservative temperature.
+  ! The depths of the 17 and 20 degC isotherms are not checked when the temperature is rescaled (issue #136),
+  ! because calculate_vertical_integrals in src/diagnostics/MOM_diagnostics.F90 (the t17d and t20d block) compares
+  ! the temperature in internal units [C] with the literal values 17. and 20.  With US%degC_to_C < 1, as with the
+  ! standard rescaling of the rescaled drivers (C_RESCALE_POWER = 2, so US%degC_to_C = 0.25), the whole column is
+  ! colder than both and it posts 0, and with US%degC_to_C > 1 it finds no isotherm and posts the depth of the bottom.
+  if (fx%US%degC_to_C == 1.0) then
+    call chk2(error, ncid, "t20d", dz(is:ie,js:je,1) + dz(is:ie,js:je,2) + dz(is:ie,js:je,3)/6.0, &
+              fx%G%mask2dT(is:ie,js:je))
+    call chk2(error, ncid, "t17d", dz(is:ie,js:je,1) + dz(is:ie,js:je,2) + dz(is:ie,js:je,3) + &
+              dz(is:ie,js:je,4)/6.0, fx%G%mask2dT(is:ie,js:je))
   endif
 
   ierr = nf90_close(ncid)
@@ -1048,6 +1257,342 @@ subroutine test_nonbous(error, teos)
   call MOM_diagnostics_end(CS, ADp, CDp)
   call test_fixture_end(fx)
 end subroutine test_nonbous
+
+!> Run the surface diagnostics of a model with the TEOS10 equation of state, in which the surface temperature and
+!! salinity of the model are the conservative temperature and the absolute salinity, and check that the squares of
+!! the surface temperature and salinity (CMOR tossq and sossq) are the squares of the potential temperature and
+!! practical salinity that are posted as the surface temperature and salinity (tos and sos).  The surface
+!! temperature and salinity in both forms are checked too, so that a failure of the squares is not from them.
+subroutine test_teos_squares(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(thermo_var_ptrs) :: tv
+  type(EOS_type), target :: EOS
+  type(surface_diag_IDs) :: sfc_ids
+  type(surface) :: sfc_state
+  real, allocatable, target :: T3(:,:,:), S3(:,:,:) ! Temperature [C ~> degC] and salinity [S ~> ppt]
+  real, allocatable :: TM(:,:), SM(:,:) ! The surface conservative temperature [degC] and absolute salinity [ppt]
+  real, allocatable :: Tp(:,:), Sp(:,:) ! The surface potential temperature [degC] and practical salinity [ppt]
+  real, allocatable :: ssh(:,:) ! The surface height [Z ~> m]
+  real, allocatable :: mask(:,:) ! The mask of the tracer points of the compute domain [nondim]
+  integer :: i, j, k, is, ie, js, je, ncid, ierr
+
+  call test_fixture_init(fx, "diagnostics_teos_sq", [character(len=60) :: 'EQN_OF_STATE = "TEOS10"'])
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec
+  allocate(TM(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed)) ; allocate(SM, Tp, Sp, mold=TM)
+  allocate(ssh(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
+  do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    TM(i,j) = f_T(1) + 0.2*real(i) - 0.1*real(j) ; SM(i,j) = f_S(i,j,1)
+  enddo ; enddo
+  Tp(:,:) = consTemp_to_poTemp(TM(:,:), SM(:,:)) ; Sp(:,:) = SM(:,:) * (35.0/35.16504)
+  ! The surface diagnostics are registered only if the model has a temperature, although they do not use it.
+  allocate(T3(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,fx%GV%ke)) ; allocate(S3, mold=T3)
+  do k=1,fx%GV%ke
+    T3(:,:,k) = TM(:,:)*fx%US%degC_to_C ; S3(:,:,k) = SM(:,:)*fx%US%ppt_to_S
+  enddo
+  call EOS_init(fx%PF, EOS, fx%US)
+  tv%eqn_of_state => EOS ; tv%T => T3 ; tv%S => S3 ; tv%T_is_conT = .true. ; tv%S_is_absS = .true.
+  tv%C_p = Cp_m * fx%US%J_kg_to_Q * fx%US%C_to_degC
+  call register_cell_measure(fx%G, fx%diag, fx%Time)
+  call register_surface_diags(fx%Time, fx%G, fx%US, sfc_ids, fx%diag, tv)
+  allocate(sfc_state%SST(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0) ; allocate(sfc_state%SSS, mold=sfc_state%SST)
+  sfc_state%SST(:,:) = TM(:,:)*fx%US%degC_to_C ; sfc_state%SSS(:,:) = SM(:,:)*fx%US%ppt_to_S
+
+  call enable_averaging(fx%US%s_to_T*86400.0, set_time(post_secs), fx%diag)
+  call post_surface_thermo_diags(sfc_ids, fx%G, fx%GV, fx%US, fx%diag, 1200.0*fx%US%s_to_T, sfc_state, tv, ssh, ssh)
+  call disable_averaging(fx%diag)
+
+  call diag_mediator_end(set_time(post_secs), fx%diag, end_diag_manager=.true.)
+  ierr = nf90_open("unit_test_diags.nc", nf90_nowrite, ncid)
+  call check(error, ierr == nf90_noerr, more="the diagnostic file can be opened")
+  if (ierr /= nf90_noerr) then
+    call test_fixture_end(fx)
+    return
+  endif
+  allocate(mask(is:ie,js:je)) ; mask(:,:) = fx%G%mask2dT(is:ie,js:je)
+  call chk2(error, ncid, "SST", Tp(is:ie,js:je), mask)
+  call chk2(error, ncid, "conSST", TM(is:ie,js:je), mask)
+  call chk2(error, ncid, "SSS", Sp(is:ie,js:je), mask)
+  call chk2(error, ncid, "absSSS", SM(is:ie,js:je), mask)
+  ! These two fail until #233 is fixed: post_surface_thermo_diags squares sfc_state%SST and sfc_state%SSS,
+  ! which are the conservative temperature and absolute salinity, after it has posted their conversions to
+  ! potential temperature and practical salinity as SST and SSS.
+  call chk_rel(error, ncid, "SST_sq", masked2(Tp(is:ie,js:je)**2, mask), 1.0e-7, &
+               why="SST_sq (tossq) is the square of SST (tos), the potential temperature, but with TEOS10 it is "//&
+                   "the square of the conservative temperature (#233)")
+  call chk_rel(error, ncid, "SSS_sq", masked2(Sp(is:ie,js:je)**2, mask), 1.0e-7, &
+               why="SSS_sq (sossq) is the square of SSS (sos), the practical salinity, but with TEOS10 it is "//&
+                   "the square of the absolute salinity (#233)")
+  ierr = nf90_close(ncid)
+  call test_fixture_end(fx)
+end subroutine test_teos_squares
+
+!> Run the baroclinic sea level of the non-Boussinesq state with a linear equation of state
+subroutine test_bsl_linear(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call test_bsl_nonbous(error, .false.)
+end subroutine test_bsl_linear
+
+!> Run the baroclinic sea level of the non-Boussinesq state with the TEOS10 equation of state
+subroutine test_bsl_teos(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  call test_bsl_nonbous(error, .true.)
+end subroutine test_bsl_teos
+
+!> Run the baroclinic sea level of a non-Boussinesq model, with the layers of test_nonbous, and check it against
+!! its definition, the integral in pressure from the surface (at zero pressure) to the bottom of the integral in
+!! pressure from the surface of the anomaly of the specific volume from that of the reference density
+!! RHO_BSL = 1025 kg m-3, divided by g**2, the reference density and the depth of the ocean.  This is the
+!! non-Boussinesq form of the integral of the pressure anomaly that test_diags_bous checks for a Boussinesq model.
+!! The inner integral is found by parts, as the integral of the anomaly times the pressure above the bottom.
+subroutine test_bsl_nonbous(error, teos)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  logical,          intent(in) :: teos !< If true, use the TEOS10 equation of state
+  type(test_fixture_type), target :: fx
+  type(diagnostics_CS) :: CS
+  type(ocean_internal_state) :: MIS
+  type(accel_diag_ptrs) :: ADp
+  type(cont_diag_ptrs) :: CDp
+  type(thermo_var_ptrs) :: tv
+  type(EOS_type), target :: EOS
+  type(diag_grid_storage) :: pre_sync
+  real, dimension(:,:), pointer :: p_surf => NULL() ! The pressure at the surface of the ocean [R L2 T-2 ~> Pa]
+  real, allocatable, target :: u(:,:,:), v(:,:,:), h(:,:,:) ! Velocities [L T-1 ~> m s-1], thicknesses [H ~> kg m-2]
+  real, allocatable, target :: T3(:,:,:), S3(:,:,:) ! Temperature [C ~> degC] and salinity [S ~> ppt]
+  real, allocatable :: hM(:,:,:) ! The masses per unit area of the layers [kg m-2]
+  real, allocatable :: bslE(:,:) ! The expected baroclinic sea level [m]
+  real, allocatable :: bathy0(:,:) ! The bathymetry of the shared grid, restored at the end [Z ~> m]
+  real :: g_m  ! The gravitational acceleration [m s-2]
+  real :: pr, pbot ! The pressure at the top of a layer and at the bottom [Pa]
+  real :: sA ! The double integral of the specific volume anomaly in pressure [Pa m2 s-2]
+  real :: int_a, int_an, int_wan ! Integrals of the specific volume and its anomaly in pressure [m2 s-2] and
+                                 ! of the anomaly weighted by the pressure above the bottom [Pa m2 s-2]
+  integer :: i, j, k, is, ie, js, je, nz, ncid, ierr
+
+  if (teos) then
+    call test_fixture_init(fx, "diagnostics_bsl_teos", [character(len=60) :: 'EQN_OF_STATE = "TEOS10"'])
+  else
+    call test_fixture_init(fx, "diagnostics_bsl", [character(len=60) :: 'EQN_OF_STATE = "LINEAR"', &
+          'RHO_T0_S0 = 1000.', 'DRHO_DT = -0.2', 'DRHO_DS = 0.8'])
+  endif
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec ; nz = fx%GV%ke
+  call check(error, fx%GV%Boussinesq, .false., more="the grid is not Boussinesq")
+  allocate(bathy0, source=fx%G%bathyT)
+  fx%G%bathyT(:,:) = 1000.0 * fx%US%m_to_Z
+  g_m = fx%GV%g_Earth * fx%US%L_to_m**2 * fx%US%m_to_Z * fx%US%s_to_T**2
+
+  allocate(u(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,nz), source=0.0)
+  allocate(v(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,nz), source=0.0)
+  allocate(h(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz), source=0.0) ; allocate(T3, S3, hM, mold=h)
+  do k=1,nz ; do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    hM(i,j,k) = 1025.0*f_h(i,j)
+    T3(i,j,k) = f_T(k)*fx%US%degC_to_C ; S3(i,j,k) = f_S(i,j,k)*fx%US%ppt_to_S
+  enddo ; enddo ; enddo
+  h(:,:,:) = hM(:,:,:)*fx%GV%kg_m2_to_H
+  call EOS_init(fx%PF, EOS, fx%US)
+  tv%eqn_of_state => EOS ; tv%T => T3 ; tv%S => S3
+  tv%T_is_conT = teos ; tv%S_is_absS = teos
+
+  MIS%u => u ; MIS%v => v ; MIS%h => h
+  call register_cell_measure(fx%G, fx%diag, fx%Time)
+  call MOM_diagnostics_init(MIS, ADp, CDp, fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS, tv)
+  call enable_averaging(fx%US%s_to_T*86400.0, set_time(post_secs), fx%diag)
+  ! The fixture has no remapped diagnostic coordinates, so the grid storage holds none.  This is set
+  ! here because the component has no default value, and an undefined count can crash the call.
+  pre_sync%num_diag_coords = 0
+  call calculate_diagnostic_fields(u, v, h, u, v, tv, ADp, CDp, p_surf, 0.0, pre_sync, fx%G, fx%GV, fx%US, CS)
+  call disable_averaging(fx%diag)
+  call diag_mediator_end(set_time(post_secs), fx%diag, end_diag_manager=.true.)
+
+  allocate(bslE(is:ie,js:je))
+  do j=js,je ; do i=is,ie
+    pbot = 0.0
+    do k=1,nz ; pbot = pbot + g_m*hM(i,j,k) ; enddo
+    pr = 0.0 ; sA = 0.0
+    do k=1,nz
+      call spv_integrals(T3(i,j,k), S3(i,j,k), pr, g_m*hM(i,j,k), 1.0/1025.0, EOS, fx%US, int_a, int_an, int_wan)
+      pr = pr + g_m*hM(i,j,k)
+      sA = sA + ((pbot - pr)*int_an + int_wan)
+    enddo
+    bslE(i,j) = sA / ((g_m*g_m) * (1025.0 * 1000.0))
+  enddo ; enddo
+
+  ierr = nf90_open("unit_test_diags.nc", nf90_nowrite, ncid)
+  call check(error, ierr == nf90_noerr, more="the diagnostic file can be opened")
+  if (ierr == nf90_noerr) then
+    ! This fails until #138 is fixed: baroclinic_sealev_nonBous in src/core/MOM_interface_heights.F90
+    ! adds the integral in the layer of the geopotential anomaly relative to the bottom of the layer (intp_dza) to
+    ! the anomaly at the bottom of the layer times its pressure thickness, where it should subtract it.  This adds
+    ! the sum over the layers of their specific volume anomalies times their squared pressure thicknesses.
+    call chk_rel(error, ncid, "bsl", masked2(bslE, fx%G%mask2dT(is:ie,js:je)), 1.0e-7, &
+                 why="bsl is the double integral in pressure of the specific volume anomaly over g**2, RHO_BSL "//&
+                     "and the depth, but the non-Boussinesq one adds the in-layer integral intp_dza to the "//&
+                     "anomaly at the bottom of each layer instead of subtracting it (#138)")
+    ierr = nf90_close(ncid)
+  endif
+  fx%G%bathyT(:,:) = bathy0(:,:)
+  call MOM_diagnostics_end(CS, ADp, CDp)
+  call test_fixture_end(fx)
+end subroutine test_bsl_nonbous
+
+!> Run the advection term of the kinetic energy budget with transports and gradients of the kinetic energy that
+!! are not zero at the closed faces, and check that the module leaves the closed faces out of the work done by the
+!! gradient of the kinetic energy (with its tests of mask2dCu and mask2dCv) but not out of the divergence of the
+!! transports.  The shared grid is reentrant in x, with closed faces at its southern and northern edges, so one
+!! face between two cells of the domain is closed for this test, as a thin wall would be, to have a closed face at
+!! a u-point.  The expected value does not depend on whether the memory is symmetric: the faces at the southern
+!! edge are in the loops of the module only with symmetric memory, but they are left out either way.
+subroutine test_ke_adv_closed_faces(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(diagnostics_CS) :: CS
+  type(ocean_internal_state) :: MIS
+  type(accel_diag_ptrs) :: ADp
+  type(cont_diag_ptrs) :: CDp
+  type(thermo_var_ptrs) :: tv
+  type(EOS_type), target :: EOS
+  type(diag_grid_storage) :: pre_sync
+  real, dimension(:,:), pointer :: p_surf => NULL() ! The pressure at the surface of the ocean [R L2 T-2 ~> Pa]
+  real, allocatable, target :: u(:,:,:), v(:,:,:), h(:,:,:) ! Velocities [L T-1 ~> m s-1], thicknesses [H ~> m]
+  real, allocatable, target :: u0(:,:,:), v0(:,:,:), h0(:,:,:) ! The state at the previous time [various]
+  real, allocatable, target :: T3(:,:,:), S3(:,:,:) ! Temperature [C ~> degC] and salinity [S ~> ppt]
+  real, allocatable :: uh(:,:,:), vh(:,:,:) ! Transports [H L2 T-1 ~> m3 s-1]
+  real, allocatable :: uM(:,:,:), vM(:,:,:), uhM(:,:,:), vhM(:,:,:) ! MKS velocities [m s-1], transports [m3 s-1]
+  real, allocatable :: gkuM(:,:,:), gkvM(:,:,:) ! The MKS gradients of the kinetic energy [m s-2]
+  real, allocatable :: gku(:,:,:), gkv(:,:,:) ! The gradients of the kinetic energy at the open faces [m s-2]
+  real, allocatable :: ke(:,:,:) ! The kinetic energy of the layers [m2 s-2]
+  real, allocatable :: w(:,:,:), w_all(:,:,:) ! The expected term, and the term with the closed faces [m3 s-3]
+  real, allocatable :: mask_u0(:,:) ! The mask of the u-points of the shared grid, restored at the end [nondim]
+  real :: m_to_H, m_s_to_LT, s_to_T, r_acc ! Unit conversion factors [various]
+  integer :: i, j, k, is, ie, js, je, nz, ncid, ierr
+
+  call test_fixture_init(fx, "diagnostics_ke_adv", [character(len=60) :: 'EQN_OF_STATE = "LINEAR"', &
+        'RHO_T0_S0 = 1000.', 'DRHO_DT = -0.2', 'DRHO_DS = 0.8'])
+  is = fx%G%isc ; ie = fx%G%iec ; js = fx%G%jsc ; je = fx%G%jec ; nz = fx%GV%ke
+  m_to_H = fx%GV%m_to_H ; m_s_to_LT = fx%US%m_s_to_L_T ; s_to_T = fx%US%s_to_T ; r_acc = 1.0 / fx%US%L_T2_to_m_s2
+  call check(error, fx%GV%Boussinesq, .true., more="the grid is Boussinesq")
+
+  allocate(u(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,nz), source=0.0) ; allocate(u0, uh, uM, uhM, gkuM, mold=u)
+  allocate(v(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,nz), source=0.0) ; allocate(v0, vh, vM, vhM, gkvM, mold=v)
+  allocate(h(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz), source=0.0) ; allocate(h0, T3, S3, mold=h)
+  ! The transports and the gradients of the kinetic energy are not zero at any face, including the closed faces.
+  do k=1,nz
+    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%IsdB,fx%G%IedB
+      uM(i,j,k) = f_u(i,j,k) ; uhM(i,j,k) = f_uh(i,j,k) ; gkuM(i,j,k) = f_au(i,j,k,11)
+    enddo ; enddo
+    do j=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied
+      vM(i,j,k) = f_v(i,j,k) ; vhM(i,j,k) = f_vh(i,j,k) ; gkvM(i,j,k) = f_av(i,j,k,11)
+    enddo ; enddo
+    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+      h(i,j,k) = f_h(i,j)*m_to_H
+      T3(i,j,k) = f_T(k)*fx%US%degC_to_C ; S3(i,j,k) = f_S(i,j,k)*fx%US%ppt_to_S
+    enddo ; enddo
+  enddo
+  ! The fields at the u-points of the halos are those at the same faces of the domain, which is reentrant in x.
+  call wrap_u_halo(fx%G, uhM) ; call wrap_u_halo(fx%G, gkuM)
+  u(:,:,:) = uM(:,:,:)*m_s_to_LT ; v(:,:,:) = vM(:,:,:)*m_s_to_LT
+  uh(:,:,:) = uhM(:,:,:) * (m_to_H * fx%US%m_to_L**2 / s_to_T)
+  vh(:,:,:) = vhM(:,:,:) * (m_to_H * fx%US%m_to_L**2 / s_to_T)
+  u0(:,:,:) = u(:,:,:) ; v0(:,:,:) = v(:,:,:) ; h0(:,:,:) = h(:,:,:)
+  ! Close the face between the first two cells of the second row, which is put back at the end.
+  call check(error, count(fx%G%mask2dCu(fx%G%IscB:fx%G%IecB,js:je) == 0.0), 0, more="the shared grid is reentrant in x")
+  allocate(mask_u0, source=fx%G%mask2dCu)
+  fx%G%mask2dCu(is,js+1) = 0.0
+  call EOS_init(fx%PF, EOS, fx%US)
+  tv%eqn_of_state => EOS ; tv%T => T3 ; tv%S => S3
+
+  MIS%u => u0 ; MIS%v => v0 ; MIS%h => h0
+  call register_cell_measure(fx%G, fx%diag, fx%Time)
+  call MOM_diagnostics_init(MIS, ADp, CDp, fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS, tv)
+  call check(error, associated(ADp%gradKEu) .and. associated(ADp%gradKEv), .true., &
+             more="the gradients of the kinetic energy are allocated for KE_adv")
+  if (.not.(associated(ADp%gradKEu) .and. associated(ADp%gradKEv))) then
+    fx%G%mask2dCu(:,:) = mask_u0(:,:)
+    call test_fixture_end(fx)
+    return
+  endif
+  ADp%gradKEu(:,:,:) = gkuM(:,:,:)*r_acc ; ADp%gradKEv(:,:,:) = gkvM(:,:,:)*r_acc
+  ! The fixture has no remapped diagnostic coordinates, so the grid storage holds none.  This is set
+  ! here because the component has no default value, and an undefined count can crash the call.
+  pre_sync%num_diag_coords = 0
+  allocate(pre_sync%h_state(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,nz)) ; pre_sync%h_state(:,:,:) = h(:,:,:)
+
+  call enable_averaging(fx%US%s_to_T*86400.0, set_time(post_secs), fx%diag)
+  call calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, dt_s*s_to_T, pre_sync, &
+                                   fx%G, fx%GV, fx%US, CS)
+  call disable_averaging(fx%diag)
+  call diag_mediator_end(set_time(post_secs), fx%diag, end_diag_manager=.true.)
+  ierr = nf90_open("unit_test_diags.nc", nf90_nowrite, ncid)
+  call check(error, ierr == nf90_noerr, more="the diagnostic file can be opened")
+  if (ierr /= nf90_noerr) then
+    fx%G%mask2dCu(:,:) = mask_u0(:,:)
+    call MOM_diagnostics_end(CS, ADp, CDp)
+    call test_fixture_end(fx)
+    return
+  endif
+
+  allocate(ke(is:ie,js:je,nz), w(is:ie,js:je,nz), w_all(is:ie,js:je,nz))
+  do k=1,nz ; do j=js,je ; do i=is,ie
+    ke(i,j,k) = 0.25*(((uM(i,j,k)**2) + (uM(i-1,j,k)**2)) + ((vM(i,j,k)**2) + (vM(i,j-1,k)**2)))
+  enddo ; enddo ; enddo
+  ! The work of the gradient of the kinetic energy at the open faces, minus the kinetic energy times the
+  ! divergence of all of the transports
+  call open_face_accels(fx%G, nz, gkuM, gkvM, gku, gkv)
+  call ke_flux(fx%G, fx%US, nz, uhM, vhM, gku, gkv, w)
+  call ke_conv(fx%G, fx%US, nz, uhM, vhM, ke, w)
+  ! The same with the work at the closed faces, which has to differ for this test to show that they are left out
+  call ke_flux(fx%G, fx%US, nz, uhM, vhM, gkuM, gkvM, w_all)
+  call ke_conv(fx%G, fx%US, nz, uhM, vhM, ke, w_all)
+  call check(error, abs(w_all(is,js+1,1) - w(is,js+1,1)) > 1.0e-3*abs(w(is,js+1,1)), .true., &
+             more="the work of the gradient of the kinetic energy at the closed u-point changes KE_adv")
+  call check(error, abs(w_all(is,js,1) - w(is,js,1)) > 1.0e-3*abs(w(is,js,1)), .true., &
+             more="the work of the gradient of the kinetic energy at the closed southern v-point changes KE_adv")
+  call check(error, abs(w_all(is,je,1) - w(is,je,1)) > 1.0e-3*abs(w(is,je,1)), .true., &
+             more="the work of the gradient of the kinetic energy at the closed northern v-point changes KE_adv")
+  call chk3(error, ncid, "KE_adv", w, fx%G%mask2dT(is:ie,js:je))
+
+  ierr = nf90_close(ncid)
+  fx%G%mask2dCu(:,:) = mask_u0(:,:)
+  call MOM_diagnostics_end(CS, ADp, CDp)
+  call test_fixture_end(fx)
+end subroutine test_ke_adv_closed_faces
+
+!> Integrate the specific volume of sea water of a given temperature and salinity in pressure, over a range of
+!! pressure, with Simpson's rule on 16 intervals, and also its anomaly from a reference specific volume, without and
+!! with a weight of the pressure above the bottom of the range.  The pressures and integrals are in MKS units.
+subroutine spv_integrals(T, S, p_top, dp, spv_ref, EOS, US, int_spv, int_anom, int_wanom)
+  real,                  intent(in)  :: T         !< The temperature [C ~> degC]
+  real,                  intent(in)  :: S         !< The salinity [S ~> ppt]
+  real,                  intent(in)  :: p_top     !< The pressure at the top of the range [Pa]
+  real,                  intent(in)  :: dp        !< The pressure range [Pa]
+  real,                  intent(in)  :: spv_ref   !< The reference specific volume [m3 kg-1]
+  type(EOS_type),        intent(in)  :: EOS       !< The equation of state
+  type(unit_scale_type), intent(in)  :: US        !< The unit scaling
+  real,                  intent(out) :: int_spv   !< The integral of the specific volume [m2 s-2]
+  real,                  intent(out) :: int_anom  !< The integral of the specific volume anomaly [m2 s-2]
+  real,                  intent(out) :: int_wanom !< The integral of the anomaly times the pressure above the
+                                                  !! bottom of the range [Pa m2 s-2]
+  integer, parameter :: n = 16 ! The number of intervals, which is even
+  real :: p     ! The pressure at a point [Pa]
+  real :: rho   ! The density at a point [R ~> kg m-3]
+  real :: spv   ! The specific volume at a point [m3 kg-1]
+  real :: wt    ! The weight of a point in Simpson's rule [Pa]
+  integer :: m
+
+  int_spv = 0.0 ; int_anom = 0.0 ; int_wanom = 0.0
+  do m=0,n
+    p = p_top + dp*(real(m)/real(n))
+    call calculate_density(T, S, p*US%Pa_to_RL2_T2, rho, EOS)
+    spv = 1.0 / (rho*US%R_to_kg_m3)
+    wt = 2.0*dp / (3.0*real(n)) ; if (mod(m, 2) == 1) wt = 4.0*dp / (3.0*real(n))
+    if ((m == 0) .or. (m == n)) wt = dp / (3.0*real(n))
+    int_spv = int_spv + wt*spv
+    int_anom = int_anom + wt*(spv - spv_ref)
+    int_wanom = int_wanom + wt*((p_top + dp) - p)*(spv - spv_ref)
+  enddo
+end subroutine spv_integrals
 
 !> The density of the linear equation of state used by the tests, for arrays [kg m-3]
 elemental real function f_rho_a(T, S)

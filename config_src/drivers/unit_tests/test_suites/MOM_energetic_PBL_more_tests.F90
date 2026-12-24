@@ -9,9 +9,10 @@
 !!
 !! The control structure is filled directly with the documented defaults of energetic_PBL_init, as in
 !! MOM_energetic_PBL_tests, and all unit scaling factors are 1.  The checks are of the properties that every solution
-!! of the column must have: finite non-negative diffusivities that vanish at the surface and the bottom, a boundary
-!! layer within the column, less energy used for mixing than is supplied, a boundary layer that does not get shallower
-!! with stronger wind, and agreement between the algebraically equivalent forms of the calculation.
+!! of a stably stratified column must have: finite non-negative diffusivities that are positive above the boundary
+!! layer depth and zero below it, a boundary layer that ends within the column, a TKE budget that closes, a boundary
+!! layer that does not get shallower with stronger wind, and agreement between the algebraically equivalent forms of
+!! the calculation.
 module MOM_energetic_PBL_more_tests
 
 use MOM_energetic_PBL, only : energetic_PBL_CS, ePBL_column_diags
@@ -145,18 +146,41 @@ subroutine check_column(error, res, ustar, cooling, label)
   real,             intent(in) :: ustar   !< The friction velocity [m s-1]
   logical,          intent(in) :: cooling !< If true, there is convective forcing
   character(len=*), intent(in) :: label   !< A label for failures
-  integer :: k, nbad
+  real :: z_int      ! The depth of an interface [m]
+  real :: budget     ! The sum of the terms of the TKE budget, which is the TKE left at the bottom [W m-2]
+  real :: budget_mag ! The largest magnitude of the terms of the TKE budget [W m-2]
+  integer :: K, nbad, n_unmixed, n_mixed_below
 
   nbad = 0
-  do k=1,21
-    if (.not.(ieee_is_finite(res%Kd(k)) .and. (res%Kd(k) >= 0.0))) nbad = nbad + 1
+  do K=1,21
+    if (.not.(ieee_is_finite(res%Kd(K)) .and. (res%Kd(K) >= 0.0))) nbad = nbad + 1
   enddo
   call check(error, nbad, 0, more=label//": number of invalid diffusivities")
-  call check_real(error, res%Kd(1), 0.0, more=label//": surface interface Kd", thr=1.0e-30)
-  call check_real(error, res%Kd(21), 0.0, more=label//": bottom interface Kd", thr=1.0e-30)
-  call check(error, (res%MLD >= 5.0) .and. (res%MLD <= 100.0 + 1.0e-9), &
-             more=label//": boundary layer depth within the water column")
+  ! The energy is used up within this stably stratified column, so the boundary layer ends above the bottom.
+  call check(error, res%MLD < 100.0, more=label//": the boundary layer is shallower than the water column")
   call check(error, res%Kd(2) > 0.0, more=label//": the first interior interface is mixed")
+  ! The boundary layer depth adds the part of the layer below each interface that is mixed until the energy is
+  ! used up, so the interfaces above that depth are mixed and those at or below it are not mixed at all.
+  n_unmixed = 0 ; n_mixed_below = 0
+  do K=2,20
+    z_int = 5.0 * real(K-1)
+    if ((z_int < res%MLD) .and. .not.(res%Kd(K) > 0.0)) n_unmixed = n_unmixed + 1
+    if ((z_int >= res%MLD) .and. (res%Kd(K) /= 0.0)) n_mixed_below = n_mixed_below + 1
+  enddo
+  call check(error, n_unmixed, 0, more=label//": number of unmixed interfaces above the boundary layer depth")
+  call check(error, n_mixed_below, 0, more=label//": number of mixed interfaces below the boundary layer depth")
+  ! The TKE budget closes: the wind (dTKE_wind), surface and convective forcing (dTKE_forcing and dTKE_conv) and
+  ! the energy from the mean flow (dTKE_MKE) are used for mixing (dTKE_mixing, negative), decay as the mechanical
+  ! TKE goes down (dTKE_mech_decay, negative), or are lost to the drop in the efficiency of convection
+  ! (dTKE_conv_decay, which is positive for a loss, as in MOM_energetic_PBL_diags_tests).  Their sum is the TKE
+  ! left at the bottom, which is zero when the boundary layer ends within the column.
+  budget = ((res%eCD%dTKE_wind + res%eCD%dTKE_forcing) + (res%eCD%dTKE_MKE + res%eCD%dTKE_conv)) + &
+           ((res%eCD%dTKE_mixing + res%eCD%dTKE_mech_decay) - res%eCD%dTKE_conv_decay)
+  budget_mag = max(abs(res%eCD%dTKE_wind), abs(res%eCD%dTKE_forcing), abs(res%eCD%dTKE_MKE), &
+                   abs(res%eCD%dTKE_conv), abs(res%eCD%dTKE_mixing), abs(res%eCD%dTKE_mech_decay), &
+                   abs(res%eCD%dTKE_conv_decay))
+  call check(error, abs(budget) <= 1.0e-12 * budget_mag, &
+             more=label//": the TKE budget closes, sum "//trim(real_str(budget))//" W m-2")
   call check(error, -res%eCD%dTKE_mixing <= (res%eCD%dTKE_wind + res%eCD%dTKE_forcing) * (1.0 + 1.0e-9), &
              more=label//": energy used does not exceed the energy supplied")
   if (.not.cooling) &
@@ -191,8 +215,10 @@ subroutine check_sweep(error, CS, cooling, label, res_out)
 end subroutine check_sweep
 
 !> The velocity scale of Reichl and Hallberg (2018), which combines the convective and the mechanical velocity scales,
-!! gives valid solutions with and without cooling.  Without convection the velocity scale is the same function of the
-!! mechanical energy and so the mixing of a stably stratified column is nearly the same as that of the standard scale.
+!! gives valid solutions with and without cooling.  Without convection the RH18 velocity scale is
+!! Surface_Scale * vstar_surf_fac * u*, where Surface_Scale decreases with depth through the boundary layer, so it
+!! depends on the friction velocity and the depth rather than on the mechanical TKE as the standard (cube root of
+!! TKE) scale does, and the solutions differ substantially (by about a fifth of the largest diffusivity here).
 subroutine test_wT_RH18(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(energetic_PBL_CS) :: CS ! The control structure
@@ -205,39 +231,53 @@ subroutine test_wT_RH18(error)
   call check_sweep(error, CS, .true., "RH18 velocity scale, wind and cooling")
   call check(error, maxval(abs(rh(4)%Kd - std(4)%Kd)) > 1.0e-12, .true., &
              more="the velocity scale changes the diffusivity")
-  ! The expressions of the answer dates before 20240101
+  ! The expressions of the answer dates before 20240101.  With all unit scaling factors 1 they differ from the
+  ! current ones only by roundoff, so these sweeps only show that those branches give valid solutions.  That the old
+  ! branches are taken is tested with dimensional rescaling by MOM_energetic_PBL_diags_tests (test_opt_scale).
   CS%answer_date = 20230101
   CS%wT_scheme = wT_from_cRoot_TKE
   call check_sweep(error, CS, .false., "old answer date, standard velocity scale")
   CS%wT_scheme = wT_from_RH18
   call check_sweep(error, CS, .true., "old answer date, RH18 velocity scale, cooling")
-  ! A convectively unstable column, with warm water below cold, is mixed through the unstable part
+  ! A convectively unstable column, with warm water below cold throughout, is mixed at every interior interface
   call set_default_CS(CS)
   CS%wT_scheme = wT_from_RH18
   call run_column(CS, 0.006, 0.0, 0.0, -0.05, unst)
-  call check(error, unst%Kd(2) > 0.0, more="RH18: unstable column is mixed at the first interface")
-  call check(error, unst%MLD > 5.0, more="RH18: unstable column has a boundary layer deeper than a layer")
+  call check(error, count(.not.(unst%Kd(2:20) > 0.0)), 0, &
+             more="RH18: number of unmixed interfaces of an unstable column")
+  call check_real(error, unst%MLD, 100.0, thr=1.0e-9, more="RH18: the boundary layer is the whole unstable column")
   CS%answer_date = 20230101
   call run_column(CS, 0.006, 0.0, 0.0, -0.05, unst)
-  call check(error, unst%Kd(2) > 0.0, more="old answer date, RH18: unstable column is mixed at the first interface")
+  call check(error, count(.not.(unst%Kd(2:20) > 0.0)), 0, &
+             more="old answer date, RH18: number of unmixed interfaces of an unstable column")
+  call check_real(error, unst%MLD, 100.0, thr=1.0e-9, &
+                  more="old answer date, RH18: the boundary layer is the whole unstable column")
 end subroutine test_wT_RH18
 
-!> Without the iteration for the depth of the boundary layer the solution is for the depth that is given, which is
-!! used for the mixing length scale, and the solutions have the properties of those that are iterated
+!> Without the iteration for the depth of the boundary layer the mixing length is not reduced by a shape function of
+!! the boundary layer depth, and with a constant mstar and the standard velocity scale the first guess at that depth
+!! is not used at all, so the guesses of 30 m, 60 m and none (half the column) give exactly the same solution, which
+!! has the properties of those that are iterated.
 subroutine test_no_iteration(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(energetic_PBL_CS) :: CS ! The control structure
-  type(column_result_type) :: res
+  type(column_result_type) :: res, res30, res60
 
   call set_default_CS(CS)
   CS%Use_MLD_iteration = .false. ; CS%max_MLD_its = 1
-  call run_column(CS, 0.012, 0.0, 0.0, 0.1, res, MLD_guess=30.0)
+  call run_column(CS, 0.012, 0.0, 0.0, 0.1, res)
   call check_column(error, res, 0.012, .false., "no iteration")
-  call run_column(CS, 0.012, 0.0, 0.0, 0.1, res, MLD_guess=60.0)
-  call check_column(error, res, 0.012, .false., "no iteration, deeper guess")
+  call run_column(CS, 0.012, 0.0, 0.0, 0.1, res30, MLD_guess=30.0)
+  call run_column(CS, 0.012, 0.0, 0.0, 0.1, res60, MLD_guess=60.0)
+  call check_real_array(error, res30%Kd, res%Kd, thr=0.0, more="no iteration: a 30 m guess does not change Kd")
+  call check_real_array(error, res60%Kd, res%Kd, thr=0.0, more="no iteration: a 60 m guess does not change Kd")
+  call check_real(error, res30%MLD, res%MLD, thr=0.0, more="no iteration: a 30 m guess does not change the depth")
+  call check_real(error, res60%MLD, res%MLD, thr=0.0, more="no iteration: a 60 m guess does not change the depth")
 end subroutine test_no_iteration
 
-!> Bisection and the default iteration for the boundary layer depth find the same depth to the tolerance
+!> Bisection and the default iteration for the boundary layer depth find the same depth to within a few times the
+!! tolerance of the iteration, MLD_tol.  Each stops when the depth found differs from the guess by less than
+!! MLD_tol, so they agree to a few MLD_tol unless the depth found changes faster with the guess than the guess does.
 subroutine test_bisection(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(energetic_PBL_CS) :: CS ! The control structure
@@ -252,22 +292,43 @@ subroutine test_bisection(error)
     CS%MLD_bisection = .true.
     call run_column(CS, ustars(n), 0.0, 0.0, 0.1, bis)
     call check_column(error, bis, ustars(n), .false., "bisection, ustar="//trim(real_str(ustars(n))))
-    call check_real(error, bis%MLD, std%MLD, thr=1.0, &
+    call check_real(error, bis%MLD, std%MLD, thr=5.0*CS%MLD_tol, &
                     more="bisection finds the depth of the default iteration, ustar="//trim(real_str(ustars(n))))
   enddo
 end subroutine test_bisection
 
-!> The direct calculation of the mixing and the scale of the transition layer give valid solutions
+!> The direct calculation of the mixing gives the same solution as the iterative calculation, and the scale of the
+!! transition layer gives valid solutions
 subroutine test_direct_trans(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(energetic_PBL_CS) :: CS ! The control structure
+  type(column_result_type) :: iter(4), direct(4) ! The iterative and direct solutions
+  real :: Kd_tol ! The tolerance for the diffusivities [m2 s-1]
+  integer :: n
 
   call set_default_CS(CS)
+  ! The direct calculation is only tested with the incremental PE calculation: with the original PE calculation
+  ! (EPBL_ORIGINAL_PE_CALC = True), find_Kd_from_PE_chg uses Th_a, Sh_a, Th_b and Sh_b, which are only set by
+  ! the incremental calculation, so that its results depend on uninitialized memory (issue #92).
+  CS%orig_PE_calc = .false.
+  call check_sweep(error, CS, .false., "iterative calculation", iter)
   CS%direct_calc = .true.
-  call check_sweep(error, CS, .false., "direct calculation")
+  call check_sweep(error, CS, .false., "direct calculation", direct)
+  ! The direct calculation solves for the diffusivity that uses the energy, while the iteration stops when its
+  ! step is less than 1e-9 of the diffusivity, so they agree to well within 1e-8 of the largest diffusivity (to
+  ! 1e-10 of it and 2e-11 of the depth here).
+  do n=1,4
+    Kd_tol = 1.0e-8 * maxval(abs(iter(n)%Kd))
+    call check_real_array(error, direct(n)%Kd, iter(n)%Kd, thr=Kd_tol, &
+                          more="direct vs iterative calculation of Kd, ustar="//trim(real_str(ustars(n))))
+    call check_real(error, direct(n)%MLD, iter(n)%MLD, thr=1.0e-8, rel=.true., &
+                    more="direct vs iterative calculation of the depth, ustar="//trim(real_str(ustars(n))))
+  enddo
+  ! A transition layer that is a small fraction of the boundary layer.  EPBL_TRANSITION_SCALE must be between 0 and 1
+  ! when USE_MLD_ITERATION is true, or energetic_PBL_init stops with a fatal error.
   call set_default_CS(CS)
-  CS%transLay_scale = 0.0
-  call check_sweep(error, CS, .false., "no transition layer")
+  CS%transLay_scale = 0.01
+  call check_sweep(error, CS, .false., "narrow transition layer")
   CS%transLay_scale = 0.5
   call check_sweep(error, CS, .true., "wide transition layer with cooling")
 end subroutine test_direct_trans
@@ -303,8 +364,11 @@ subroutine test_pe_forms_rh18(error)
   Bflux = -3.0e-8 ; E = Rho0 * abs(Bflux) * 3600.0 * 2.5
   call run_column(CS_orig, 0.008, Bflux, E, 0.1, r_orig)
   call run_column(CS_new, 0.008, Bflux, E, 0.1, r_new)
-  call check_real_array(error, r_new%Kd, r_orig%Kd, more="Kd, new vs original PE calculation", thr=1.0e-6)
-  call check_real(error, r_new%MLD, r_orig%MLD, more="MLD, new vs original PE calculation", thr=1.0e-6)
+  ! The two forms follow the same iterations, so they agree to roundoff (5e-15 of the largest diffusivity and 2e-13 m
+  ! here), far within 1e-10.
+  call check_real_array(error, r_new%Kd, r_orig%Kd, more="Kd, new vs original PE calculation", &
+                        thr=1.0e-10*maxval(abs(r_orig%Kd)))
+  call check_real(error, r_new%MLD, r_orig%MLD, more="MLD, new vs original PE calculation", thr=1.0e-10, rel=.true.)
 end subroutine test_pe_forms_rh18
 
 !> A short text version of a real, for labels

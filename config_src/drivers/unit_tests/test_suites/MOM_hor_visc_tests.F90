@@ -165,7 +165,7 @@ subroutine hv_setup(fx, st, name, lines, ADp, opened)
   logical :: open_here ! True if the fixture is opened here
 
   open_here = .true. ; if (present(opened)) open_here = .not.opened
-  if (open_here) call test_fixture_init(fx, name, [ character(len=100) :: base_lines, lines ])
+  if (open_here) call test_fixture_init(fx, name, ([ character(len=100) :: base_lines, lines ]))
   call hor_visc_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, st%CS, ADp)
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed
   IsdB = fx%G%IsdB ; IedB = fx%G%IedB ; JsdB = fx%G%JsdB ; JedB = fx%G%JedB ; nz = fx%GV%ke
@@ -522,8 +522,8 @@ subroutine test_laplacian_modes(error)
   real :: dxm, dym, lx, ly, kw
   integer :: i, j, n, m
 
-  call hv_setup(fx, st, "hv_lapmodes", [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
-                                        'KH = '//to_string(kh)])
+  call hv_setup(fx, st, "hv_lapmodes", ([character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
+                                        'KH = '//to_string(kh)]))
   call grid_mks(fx, dxm, dym)
   lx = real(n_i(fx)) * dxm ; ly = real(n_j(fx)) * dym
   call alloc_u(fx, expu) ; call alloc_v(fx, expv)
@@ -562,8 +562,8 @@ subroutine test_biharmonic_modes(error)
   real :: dxm, dym, lx, ly, kw
   integer :: i, j, n, m
 
-  call hv_setup(fx, st, "hv_bihmodes", [character(len=60) :: 'LAPLACIAN = False', 'BIHARMONIC = True', &
-                                        'AH = '//to_string(ah)])
+  call hv_setup(fx, st, "hv_bihmodes", ([character(len=60) :: 'LAPLACIAN = False', 'BIHARMONIC = True', &
+                                        'AH = '//to_string(ah)]))
   call grid_mks(fx, dxm, dym)
   lx = real(n_i(fx)) * dxm ; ly = real(n_j(fx)) * dym
   call alloc_u(fx, expu) ; call alloc_v(fx, expv)
@@ -594,17 +594,23 @@ end subroutine test_biharmonic_modes
 !! side D the Laplacian limit is HORVISC_BOUND_COEF * 0.25 * D**2 / (2 dt) and the biharmonic limit, from the
 !! sensitivities of the stress divergence to the velocities, is HORVISC_BOUND_COEF * 0.5 * D**4 / (32 dt).  When
 !! both are used the Laplacian viscosity takes its share of the stability limit and leaves the rest to the
-!! biharmonic viscosity.
+!! biharmonic viscosity.  The limits are multiplied by the ratio of the thinnest of the thicknesses at the
+!! surrounding velocity points to the thickness at the stress point.  With USE_LAND_MASK_FOR_HVISC (the default)
+!! the thickness at a wall face is half of that of the cell next to it, so the limits at the cell centers next to
+!! the walls are halved, while without it they are not.  The u(y) flow only feels the limits at the vertices and
+!! the u(x) flow the limits at the cell centers.
 subroutine test_bounds(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(hv_state), target :: st
   real, allocatable :: expu(:,:)
+  real, allocatable :: khh(:,:), ahh(:,:) ! The expected viscosities at the cell centers [m2 s-1] and [m4 s-1]
   real :: dxm, dym, kh_max, ah_max, lm, kw, coef
-  integer :: icase
+  real :: hrat ! The ratio of the thinnest thickness around a cell center to its thickness [nondim]
+  integer :: icase, j, j1, j2
 
   dxm = cell_m ; dym = cell_m
-  do icase=1,7
+  do icase=1,8
     coef = 0.8 ; if (icase == 2) coef = 0.4
     kh_max = coef * 0.25 * dxm**2 / (2.0 * dt_s)
     ah_max = coef * 0.5 * dxm**4 / (32.0 * dt_s)
@@ -619,10 +625,12 @@ subroutine test_bounds(error)
                                                    'AH = 1.0e18'])
       case (5) ; call hv_setup(fx, st, "hv_bnd5", [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = True', &
                                                    'KH = 1.0e9', 'AH = 1.0e18'])
-      case (6) ; call hv_setup(fx, st, "hv_bnd6", [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = True', &
-                                                   'KH = '//to_string(0.5*kh_max), 'AH = 1.0e18'])
+      case (6) ; call hv_setup(fx, st, "hv_bnd6", ([character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = True', &
+                                                   'KH = '//to_string(0.5*kh_max), 'AH = 1.0e18']))
       case (7) ; call hv_setup(fx, st, "hv_bnd7", [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
                                                    'KH = 0.0', 'KH_BG_MIN = 2.0e3'])
+      case (8) ; call hv_setup(fx, st, "hv_bnd8", [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
+                                                   'KH = 1.0e9', 'USE_LAND_MASK_FOR_HVISC = False'])
     end select
     call alloc_u(fx, expu)
     call set_uy_flow(fx, st, 0.0, 0.5, 1)
@@ -630,15 +638,40 @@ subroutine test_bounds(error)
     kw = pi / (real(n_j(fx)) * dym)
     lm = lam(kw, dym)
     select case (icase)
-      case (1) ; expu(:,:) = -kh_max * lm * st%um(:,:)
-      case (2) ; expu(:,:) = -kh_max * lm * st%um(:,:)
+      case (1, 2, 8) ; expu(:,:) = -kh_max * lm * st%um(:,:)
       case (3) ; expu(:,:) = -1.0e9 * lm * st%um(:,:)
       case (4) ; expu(:,:) = -ah_max * lm**2 * st%um(:,:)
       case (5) ; expu(:,:) = -kh_max * lm * st%um(:,:) ! The Laplacian viscosity uses up the stability limit
       case (6) ; expu(:,:) = -(0.5 * kh_max * lm + 0.5 * ah_max * lm**2) * st%um(:,:)
       case (7) ; expu(:,:) = -2.0e3 * lm * st%um(:,:)
     end select
-    call cmp_u(error, fx, st, expu, 1, n_j(fx), "viscosity limit, case "//to_string(icase), 1.0e-7)
+    call cmp_u(error, fx, st, expu, 1, n_j(fx), "viscosity limit at vertices, case "//to_string(icase), 1.0e-7)
+
+    ! The limits at the cell centers act on the tension of a flow u(x).
+    call set_ux_flow(fx, st, 0.4, 1)
+    call hv_run(fx, st)
+    allocate(khh(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), ahh(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
+    do j=fx%G%jsd,fx%G%jed
+      hrat = 1.0
+      if (((j == fx%G%jsc) .or. (j == fx%G%jec)) .and. (icase /= 8)) hrat = 0.5
+      select case (icase)
+        case (1, 2, 8) ; khh(:,j) = hrat * kh_max
+        case (3) ; khh(:,j) = 1.0e9
+        case (4) ; ahh(:,j) = hrat * ah_max
+        case (5) ; khh(:,j) = hrat * kh_max ! The Laplacian viscosity uses up the stability limit
+        case (6)
+          ! The Laplacian viscosity of 0.5 kh_max uses all of the halved limit next to the walls.
+          khh(:,j) = 0.5 * kh_max ; ahh(:,j) = (1.0 - 0.5 / hrat) * hrat * ah_max
+        case (7) ; khh(:,j) = 2.0e3
+      end select
+    enddo
+    call expect_ux(fx, st, khh, ahh, expu)
+    ! Next to the walls the biharmonic acceleration also depends on the Laplacian of the velocity at the walls and
+    ! beyond them, which expect_ux does not include, so the biharmonic cases are only compared away from the walls.
+    j1 = 1 ; j2 = n_j(fx)
+    if (any(icase == [4, 5, 6])) then ; j1 = 2 ; j2 = n_j(fx) - 1 ; endif
+    call cmp_u(error, fx, st, expu, j1, j2, "viscosity limit at cell centers, case "//to_string(icase), 1.0e-7)
+    deallocate(khh, ahh)
     call hv_finish(fx, st)
   enddo
 end subroutine test_bounds
@@ -699,6 +732,69 @@ subroutine expect_biharmonic_uy(fx, st, ahq, expu)
   enddo
 end subroutine expect_biharmonic_uy
 
+!> Set a flow that only depends on x, u = U cos(2 pi m x / Lx) and v = 0, in MKS units, which has a horizontal tension
+!! du/dx at the cell centers and no shearing strain
+subroutine set_ux_flow(fx, st, amp, m)
+  type(test_fixture_type), intent(in)    :: fx  !< The model setup
+  type(hv_state),          intent(inout) :: st  !< The state
+  real,                    intent(in)    :: amp !< The amplitude U of the cosine mode [m s-1]
+  integer,                 intent(in)    :: m   !< The zonal mode number of the cosine
+  real :: dxm, dym ! The grid spacings [m]
+  integer :: i, j
+
+  call grid_mks(fx, dxm, dym)
+  st%vm(:,:) = 0.0
+  do j=fx%G%jsd,fx%G%jed ; do i=fx%G%IsdB,fx%G%IedB
+    st%um(i,j) = amp * cos(2.0 * pi * real(m) * x_face(fx, i) / (real(n_i(fx)) * dxm))
+  enddo ; enddo
+end subroutine set_ux_flow
+
+!> The tension du/dx at the cell centers of a flow that only depends on x, from the velocities in MKS units [s-1]
+subroutine ux_strain(fx, st, dudx)
+  type(test_fixture_type), intent(in)  :: fx !< The model setup
+  type(hv_state),          intent(in)  :: st !< The state
+  real, allocatable,       intent(out) :: dudx(:) !< The tension at the cell centers, with the i-indices of
+                                             !! the grid [s-1]
+  real :: dxm, dym ! The grid spacings [m]
+  integer :: i
+
+  call grid_mks(fx, dxm, dym)
+  allocate(dudx(fx%G%isd:fx%G%ied), source=0.0)
+  do i=max(fx%G%isd, fx%G%IsdB+1),fx%G%ied
+    dudx(i) = (st%um(i,fx%G%jsc) - st%um(i-1,fx%G%jsc)) / dxm
+  enddo
+end subroutine ux_strain
+
+!> The expected zonal acceleration of a flow that only depends on x, for Laplacian and biharmonic viscosities khh
+!! [m2 s-1] and ahh [m4 s-1] at the cell centers, which may differ from row to row.  The stress at the cell centers
+!! is -khh du/dx + ahh d(Del2u)/dx, with Del2u = d(du/dx)/dx at the u points, and the acceleration is minus its
+!! zonal difference [m s-2].  The rows are compared by the caller only where this form holds.
+subroutine expect_ux(fx, st, khh, ahh, expu)
+  type(test_fixture_type), intent(in)  :: fx   !< The model setup
+  type(hv_state),          intent(in)  :: st   !< The state
+  real,                    intent(in)  :: khh(fx%G%isd:,fx%G%jsd:) !< The Laplacian viscosity at h points [m2 s-1]
+  real,                    intent(in)  :: ahh(fx%G%isd:,fx%G%jsd:) !< The biharmonic viscosity at h points [m4 s-1]
+  real, allocatable,       intent(out) :: expu(:,:) !< The expected acceleration [m s-2]
+  real, allocatable :: dudx(:) ! The tension at the cell centers [s-1]
+  real, allocatable :: del2(:) ! The second derivative of u at the u points [m-1 s-1]
+  real, allocatable :: str(:)  ! The stress at the cell centers in a row, divided by the thickness [m2 s-2]
+  real :: dxm, dym ! The grid spacings [m]
+  integer :: i, j, isd, ied
+
+  isd = fx%G%isd ; ied = fx%G%ied
+  call alloc_u(fx, expu) ; call ux_strain(fx, st, dudx) ; call grid_mks(fx, dxm, dym)
+  allocate(del2(isd:ied), source=0.0) ; allocate(str(isd:ied), source=0.0)
+  do i=isd+1,ied-1 ; del2(i) = (dudx(i+1) - dudx(i)) / dxm ; enddo
+  do j=fx%G%jsc,fx%G%jec
+    do i=isd+2,ied-1
+      str(i) = -khh(i,j) * dudx(i) + ahh(i,j) * (del2(i) - del2(i-1)) / dxm
+    enddo
+    do i=fx%G%IscB,fx%G%IecB
+      expu(i,j) = -(str(i+1) - str(i)) / dxm
+    enddo
+  enddo
+end subroutine expect_ux
+
 !> The Coriolis parameter at the vertex north of row j of the domain, in MKS units [s-1]
 real function f_vertex(fx, j)
   type(test_fixture_type), intent(in) :: fx !< The model setup
@@ -707,15 +803,19 @@ real function f_vertex(fx, j)
   f_vertex = fx%G%CoriolisBu(fx%G%isc, fx%G%jsc+j-1) * fx%US%s_to_T
 end function f_vertex
 
-!> Smagorinsky viscosity is Cs**2 D**2 |S| for the Laplacian and Cs D**4 |S| for the biharmonic form, where
-!! the strain magnitude |S| is the shear du/dy of the flow, and with the optional term that bounds the biharmonic
-!! drag by the Coriolis acceleration.  The expected accelerations are those of the viscosity at the vertices from the
-!! strain, and the frictional work of a uniform shear S is -rho h Cs**2 D**2 S**3.
+!> Smagorinsky viscosity is Cs D**2 |S| for the Laplacian and Cs D**4 |S| for the biharmonic form (SMAG_LAP_CONST
+!! and SMAG_BI_CONST are the coefficients Cs, which are not squared), where the strain magnitude |S| is the shear
+!! du/dy of a flow u(y) at the vertices, or the tension du/dx of a flow u(x) at the cell centers, and with the
+!! optional term that bounds the biharmonic drag by the Coriolis acceleration, D**6 f_max |S|**2 / (5 V**2), with
+!! f_max the largest |f| at the vertices around the stress point.  The expected accelerations are those of the
+!! viscosity from the strain, and the frictional work of a uniform shear S is -rho h Cs D**2 S**3.
 subroutine test_smagorinsky(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(hv_state), target :: st
   real, allocatable :: expu(:,:), sh(:), khq(:), ahq(:)
+  real, allocatable :: dudx(:) ! The tension at the cell centers [s-1]
+  real, allocatable :: khh(:,:), ahh(:,:) ! The expected viscosities at the cell centers [m2 s-1] and [m4 s-1]
   real, parameter :: cs_lap = 0.15, cs_bi = 0.06, shear = 1.0e-5, bc_vel = 3.0
   real :: dxm, dym, work_expected, err
   integer :: j, nj, icase, i
@@ -756,10 +856,35 @@ subroutine test_smagorinsky(error)
     endif
     call cmp_u(error, fx, st, expu, 1, nj, "Smagorinsky case "//to_string(icase), 1.0e-8)
     deallocate(khq, ahq, sh)
+
+    ! The viscosity at the cell centers acts on the tension of a flow u(x), whose magnitude varies along the row,
+    ! from about 1e-6 s-1 to 2e-6 s-1, so that the Smagorinsky viscosity of case 2 is below its background in some
+    ! cells and above it in others.
+    call set_ux_flow(fx, st, 0.2, 1)
+    call hv_run(fx, st)
+    call ux_strain(fx, st, dudx)
+    allocate(khh(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), ahh(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
+    do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isd,fx%G%ied
+      select case (icase)
+        case (1) ; khh(i,j) = cs_lap * dxm**2 * abs(dudx(i))
+        case (2) ; khh(i,j) = max(2.3e3, cs_lap * dxm**2 * abs(dudx(i)))
+        case (3) ; khh(i,j) = 2.3e3 + cs_lap * dxm**2 * abs(dudx(i))
+        case (4) ; ahh(i,j) = cs_bi * dxm**4 * abs(dudx(i))
+        case (5) ; ahh(i,j) = cs_bi * dxm**4 * abs(dudx(i)) + &
+                              (dxm**6 * max(abs(f_vertex(fx, j-fx%G%jsc)), abs(f_vertex(fx, j-fx%G%jsc+1))) / &
+                               (5.0 * bc_vel**2)) * dudx(i)**2
+      end select
+    enddo ; enddo
+    if (icase == 2) call check(error, (minval(khh(fx%G%isc:fx%G%iec,fx%G%jsc)) == 2.3e3) .and. &
+                               (maxval(khh(fx%G%isc:fx%G%iec,fx%G%jsc)) > 2.3e3), .true., &
+                               more="the Smagorinsky viscosity is above the background in some cells but not others")
+    call expect_ux(fx, st, khh, ahh, expu)
+    call cmp_u(error, fx, st, expu, 1, nj, "Smagorinsky tension, case "//to_string(icase), 1.0e-8)
+    deallocate(khh, ahh, dudx)
     call hv_finish(fx, st)
   enddo
 
-  ! A uniform shear has the viscosity Cs**2 D**2 S everywhere away from the walls, and a frictional work in each layer
+  ! A uniform shear has the viscosity Cs D**2 S everywhere away from the walls, and a frictional work in each layer
   ! of rho h Kh S**2 that is easy to compute.  The work is found for the MEKE source by turning on its allocation.
   call hv_setup(fx, st, "hv_smagwork", [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
                                         'SMAGORINSKY_KH = True', 'SMAG_LAP_CONST = 0.15'])
@@ -790,11 +915,11 @@ subroutine test_leith(error)
   integer :: j, nj, icase, i, i0
 
   do icase=1,3
-    call hv_setup(fx, st, "hv_leith"//to_string(icase), [character(len=60) :: 'LAPLACIAN = True', &
+    call hv_setup(fx, st, "hv_leith"//to_string(icase), ([character(len=60) :: 'LAPLACIAN = True', &
                   'BIHARMONIC = False', &
                   'LEITH_KH = True', 'LEITH_LAP_CONST = 1.0', &
                   'USE_BETA_IN_LEITH = '//merge('False', 'True ', icase==2), &
-                  'USE_CIRCULATION_IN_HORVISC = '//merge('True ', 'False', icase==3)])
+                  'USE_CIRCULATION_IN_HORVISC = '//merge('True ', 'False', icase==3)]))
     call grid_mks(fx, dxm, dym) ; nj = n_j(fx)
     call check_real(error, fx%G%dF_dy(fx%G%isc,fx%G%jsc) * fx%US%m_to_L * fx%US%s_to_T, beta, thr=1.0e-18, &
                     more="the grid has the beta that the Leith viscosity uses")
@@ -840,14 +965,19 @@ subroutine test_leith(error)
   call hv_finish(fx, st)
 end subroutine test_leith
 
-!> The background viscosity can be set by a velocity scale times the grid spacing or by a function of latitude
+!> The background viscosity can be set by a velocity scale times the grid spacing or by a function of latitude, at
+!! the vertices (which act on the u(y) flow) and at the cell centers (which act on the tension of the u(x) flow).
+!! On this Cartesian grid the "latitudes" geoLatBu and geoLatT are the distances from the southern edge in km, from
+!! 0 to 800, so KH_SIN_LAT sees angles of up to 800 degrees: the expected values use the same fields, so this tests
+!! the form of the function and where it is evaluated, but not a real dependence on latitude.
 subroutine test_background_forms(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(hv_state), target :: st
   real, allocatable :: expu(:,:), khq(:), ahq(:)
+  real, allocatable :: khh(:,:), ahh(:,:) ! The expected viscosities at the cell centers [m2 s-1] and [m4 s-1]
   real :: dxm, dym, deg2rad
-  integer :: j, nj, icase
+  integer :: i, j, nj, icase
 
   deg2rad = atan(1.0) / 45.0
   do icase=1,4
@@ -880,6 +1010,21 @@ subroutine test_background_forms(error)
     endif
     call cmp_u(error, fx, st, expu, 1, nj, "background viscosity, case "//to_string(icase), 1.0e-8)
     deallocate(khq, ahq)
+
+    call set_ux_flow(fx, st, 0.4, 1)
+    call hv_run(fx, st)
+    allocate(khh(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), ahh(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
+    do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isd,fx%G%ied
+      select case (icase)
+        case (1) ; khh(i,j) = 0.01 * dxm
+        case (2) ; khh(i,j) = max(100.0, 5.0e3 * abs(sin(deg2rad * fx%G%geoLatT(i,j)))**2)
+        case (3) ; ahh(i,j) = 0.01 * dxm**3
+        case (4) ; ahh(i,j) = dxm**4 / 1.0e6
+      end select
+    enddo ; enddo
+    call expect_ux(fx, st, khh, ahh, expu)
+    call cmp_u(error, fx, st, expu, 1, nj, "background viscosity at cell centers, case "//to_string(icase), 1.0e-8)
+    deallocate(khh, ahh)
     call hv_finish(fx, st)
   enddo
 end subroutine test_background_forms
@@ -892,7 +1037,7 @@ subroutine test_anisotropic(error)
   type(test_fixture_type), target :: fx
   type(hv_state), target :: st
   real, allocatable :: expu(:,:)
-  real, parameter :: kh = 1.0e4, ka = 1.0e3 ! The isotropic and anisotropic viscosities [m2 s-2]
+  real, parameter :: kh = 1.0e4, ka = 1.0e3 ! The isotropic and anisotropic viscosities [m2 s-1]
   real :: dxm, dym, lx, ly, kwy, kwx, n1n2
   integer :: icase, i, j
 
@@ -1004,13 +1149,35 @@ subroutine test_meke_varmix(error)
     else
       call cmp_u(error, fx, st, expu, 1, nj, "MEKE and resolution function, case "//to_string(icase), 1.0e-8)
     endif
+
+    ! The same viscosities at the cell centers act on the tension of a flow u(x).
+    call set_ux_flow(fx, st, 0.4, 1)
+    call hv_run(fx, st)
+    kw = 2.0 * pi / (real(n_i(fx)) * dxm) ; lm = lam(kw, dxm)
+    select case (icase)
+      case (1) ; expu(:,:) = -(1.0e4 + 2.0e3) * lm * st%um(:,:)
+      case (2) ; expu(:,:) = -(1.0e4 - 3.0e3) * lm * st%um(:,:)
+      case (3) ; expu(:,:) = -(rfn * 1.0e4 + 2.0e3) * lm * st%um(:,:)
+      case (4) ; expu(:,:) = -rfn * (1.0e4 + 2.0e3) * lm * st%um(:,:)
+      case (6) ; expu(:,:) = -(1.0e13 + 5.0e13) * lm**2 * st%um(:,:)
+    end select
+    if (icase == 5) then
+      do k=1,fx%GV%ke
+        bs = 0.5 + 0.1 * real(k)
+        expu(:,:) = -rfn * (1.0e4 + 2.0e3 * bs) * lm * st%um(:,:)
+        call cmp_u(error, fx, st, expu, 1, nj, "MEKE viscosity with a vertical structure acting on a tension, "//&
+                   "layer "//to_string(k), 1.0e-8, k1=k, k2=k)
+      enddo
+    else
+      call cmp_u(error, fx, st, expu, 1, nj, "MEKE and resolution function acting on a tension, case "// &
+                 to_string(icase), 1.0e-8)
+    endif
     call hv_finish(fx, st)
   enddo
 end subroutine test_meke_varmix
 
 !> With no-slip boundaries a flow along a wall is slowed by the viscosity, at the rate 2 Kh U / dy**2 in the cells at
-!! the
-!! walls from the strain 2 U / dy across the wall, while with free-slip boundaries there is no force.
+!! the walls from the strain 2 U / dy across the wall, while with free-slip boundaries there is no force.
 subroutine test_noslip(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -1021,9 +1188,9 @@ subroutine test_noslip(error)
   integer :: icase, j, nj
 
   do icase=1,2
-    call hv_setup(fx, st, "hv_noslip"//to_string(icase), [character(len=60) :: 'LAPLACIAN = True', &
+    call hv_setup(fx, st, "hv_noslip"//to_string(icase), ([character(len=60) :: 'LAPLACIAN = True', &
                   'BIHARMONIC = False', &
-                  'KH = 1.0e4', 'NOSLIP = '//merge('True ', 'False', icase==1)])
+                  'KH = 1.0e4', 'NOSLIP = '//merge('True ', 'False', icase==1)]))
     call grid_mks(fx, dxm, dym) ; nj = n_j(fx)
     call alloc_u(fx, expu)
     st%vm(:,:) = 0.0 ; st%um(:,:) = 0.0
@@ -1119,26 +1286,34 @@ end subroutine test_superposition
 
 !> The frictional work that is the MEKE source can be reduced by a function of the Rossby number, which is
 !! 1 - 1 / (1 + c Ro**n) for the biharmonic part (Ro = shear / f), in both the old and the newer forms of the
-!! expressions.
+!! expressions.  With both a Laplacian and a biharmonic viscosity, only the biharmonic part of the work is reduced:
+!! the source is W_lap + (1 - RoScl) W_bh and its biharmonic part is (1 - RoScl) W_bh, with the works W_lap and W_bh
+!! of the two viscosities found in separate runs.
 subroutine test_meke_source(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(hv_state), target :: st
-  real, allocatable :: ref(:,:), sh(:)
+  real, allocatable :: ref(:,:), ref_lap(:,:), sh(:) ! The frictional works of the biharmonic and the Laplacian
+                                     ! viscosities [R Z L2 T-3 ~> W m-2] and the shear [s-1]
   real, parameter :: ro_c = 0.5, ro_pow = 2.0 ! The coefficient and power of the Rossby number function [nondim]
-  real :: shear_mag, fath, x, roscl, expected, err, scale
+  real :: shear_mag, fath, x, roscl, expected, expected_bh, err, scale
   integer :: icase, i, j, nj
 
-  do icase=1,3
-    if (icase == 3) then
-      call hv_setup(fx, st, "hv_mekesrc3", [character(len=60) :: 'LAPLACIAN = False', 'BIHARMONIC = True', &
-                    'AH = 1.0e13', 'HOR_VISC_ANSWER_DATE = 20200101'])
-    else
-      call hv_setup(fx, st, "hv_mekesrc"//to_string(icase), [character(len=60) :: 'LAPLACIAN = False', &
-                    'BIHARMONIC = True', 'AH = 1.0e13'])
-    endif
+  do icase=1,5
+    select case (icase)
+      case (3) ; call hv_setup(fx, st, "hv_mekesrc3", [character(len=60) :: 'LAPLACIAN = False', &
+                               'BIHARMONIC = True', 'AH = 1.0e13', 'HOR_VISC_ANSWER_DATE = 20200101'])
+      case (4) ; call hv_setup(fx, st, "hv_mekesrc4", [character(len=60) :: 'LAPLACIAN = True', &
+                               'BIHARMONIC = False', 'KH = 1.0e3'])
+      case (5) ; call hv_setup(fx, st, "hv_mekesrc5", [character(len=60) :: 'LAPLACIAN = True', &
+                               'BIHARMONIC = True', 'KH = 1.0e3', 'AH = 1.0e13'])
+      case default ; call hv_setup(fx, st, "hv_mekesrc"//to_string(icase), [character(len=60) :: &
+                                   'LAPLACIAN = False', 'BIHARMONIC = True', 'AH = 1.0e13'])
+    end select
     nj = n_j(fx)
-    call alloc_meke_source(fx, st, .true.)
+    ! Without a biharmonic viscosity its part of the frictional work is found from stresses that are not set (#85),
+    ! so the Laplacian case does not ask for it.
+    call alloc_meke_source(fx, st, icase /= 4)
     call set_uy_flow(fx, st, 0.0, 0.5, 2)
     st%MEKE%backscatter_Ro_c = 0.0
     call hv_run(fx, st)
@@ -1147,23 +1322,32 @@ subroutine test_meke_source(error)
       call check_real(error, maxval(abs(st%MEKE%mom_src - st%MEKE%mom_src_bh)), 0.0, thr=1.0e-12*maxval(abs(ref)), &
                       more="all of the frictional work is biharmonic without the Rossby number function")
       call check(error, maxval(abs(ref)) > 0.0, .true., more="there is frictional work to scale")
+    elseif (icase == 4) then
+      allocate(ref_lap, mold=st%MEKE%mom_src) ; ref_lap(:,:) = st%MEKE%mom_src(:,:)
+      ! The Laplacian work is of the same size as the biharmonic work, so that both matter in case 5.
+      call check(error, (maxval(abs(ref_lap)) > 0.2*maxval(abs(ref))) .and. &
+                 (maxval(abs(ref_lap)) < 5.0*maxval(abs(ref))), .true., &
+                 more="the Laplacian and biharmonic works are of similar sizes")
     else
       st%MEKE%backscatter_Ro_c = ro_c ; st%MEKE%backscatter_Ro_pow = ro_pow
       call hv_run(fx, st)
       call uy_strain(fx, st, sh)
       err = 0.0 ; scale = maxval(abs(ref))
+      if (icase == 5) scale = maxval(abs(ref + ref_lap))
       do j=1,nj ; do i=fx%G%isc,fx%G%iec
         shear_mag = sqrt(0.5 * (sh(j)**2 + sh(j-1)**2))
         fath = 0.5 * (abs(f_vertex(fx, j-1)) + abs(f_vertex(fx, j)))
-        if (icase == 2) then
+        if (icase == 3) then
+          roscl = (ro_c * (shear_mag**ro_pow + 1.0e-30)) / (fath**ro_pow + ro_c * (shear_mag**ro_pow + 1.0e-30))
+        else
           x = ro_c * (shear_mag / fath)**ro_pow
           roscl = x / (1.0 + x)
-        else
-          roscl = (ro_c * (shear_mag**ro_pow + 1.0e-30)) / (fath**ro_pow + ro_c * (shear_mag**ro_pow + 1.0e-30))
         endif
-        expected = (1.0 - roscl) * ref(i,fx%G%jsc+j-1)
+        expected_bh = (1.0 - roscl) * ref(i,fx%G%jsc+j-1)
+        expected = expected_bh
+        if (icase == 5) expected = ref_lap(i,fx%G%jsc+j-1) + expected_bh
         err = max(err, abs(st%MEKE%mom_src(i,fx%G%jsc+j-1) - expected))
-        err = max(err, abs(st%MEKE%mom_src_bh(i,fx%G%jsc+j-1) - expected))
+        err = max(err, abs(st%MEKE%mom_src_bh(i,fx%G%jsc+j-1) - expected_bh))
       enddo ; enddo
       call check_real(error, err, 0.0, thr=1.0e-8*scale, &
                       more="MEKE source is reduced by the Rossby number function, case "//to_string(icase))
@@ -1174,7 +1358,9 @@ subroutine test_meke_source(error)
 end subroutine test_meke_source
 
 !> Running with the whole column in one k-block or with a different block size, with the land mask off, and with the
-!! other forms of the frictional work do not change the results.
+!! other forms of the frictional work do not change the results.  The land mask only changes the thicknesses at the
+!! wall faces, which in this flow only matter through the stability limits, which do not bind here, so the case with
+!! the land mask off only checks that nothing else changes: test_bounds checks the effect of the land mask.
 subroutine test_variants(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -1191,8 +1377,8 @@ subroutine test_variants(error)
   extra(4) = 'USE_LAND_MASK_FOR_HVISC = False' ; extra(5) = 'BETTER_FRICTWORK = True'
   extra(6) = 'FRICTWORK_BUG = True' ; extra(7) = 'DEBUG = True'
   do icase=1,7
-    call hv_setup(fx, st, "hv_var"//to_string(icase), [character(len=60) :: lines, extra(icase), &
-                  'SMAGORINSKY_AH = True', 'SMAG_BI_CONST = 0.06'])
+    call hv_setup(fx, st, "hv_var"//to_string(icase), ([character(len=60) :: lines, extra(icase), &
+                  'SMAGORINSKY_AH = True', 'SMAG_BI_CONST = 0.06']))
     call alloc_meke_source(fx, st, .true.)
     call set_random_flow(fx, st, .true.)
     ! The flow and the layer thicknesses differ from layer to layer, so that an error in the index of a layer in
@@ -1247,7 +1433,12 @@ subroutine test_leithy(error)
   type(test_fixture_type), target :: fx
   type(hv_state), target :: st
   real :: tend(3), work(3)
-  integer :: icase
+  real, allocatable :: expu(:,:) ! The expected zonal acceleration [m s-2]
+  real, allocatable :: sh(:)     ! The shear strain at the vertices [s-1]
+  real, allocatable :: del2vort(:) ! The Laplacian of the vorticity at the vertices [m-2 s-1]
+  real, allocatable :: ahh(:), ahq(:) ! The biharmonic viscosity at the cell centers and vertices [m4 s-1]
+  real :: dxm, dym ! The grid spacings [m]
+  integer :: icase, j, nj
 
   do icase=1,3
     select case (icase)
@@ -1273,6 +1464,26 @@ subroutine test_leithy(error)
   call check(error, work(2) > work(1), .true., more="backscatter reduces the dissipation of Leith+E")
   call check(error, abs(work(3) - work(2)) > 1.0e-3*abs(work(2)), .true., &
              more="tapering the Leith+E backscatter with depth changes the work by more than 0.1 percent")
+
+  ! With LEITHY_CK = 0 there is no backscatter and, without smoothing, the Leith+E biharmonic viscosity at the cell
+  ! centers is C max(dx,dy)**6 |Del2(vort)| / pi**6, with Del2(vort) averaged from the four vertices, and it is
+  ! averaged back to the vertices.  For the flow u(y) the vorticity at the vertices is -du/dy, except at the walls
+  ! where it is masked to zero, and its Laplacian is its second difference.  The rows that are compared are those
+  ! whose stencil only uses the vorticity at the walls and inside the domain.
+  call hv_setup(fx, st, "hv_leithy4", [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = True', &
+                'USE_LEITHY = True', 'LEITH_BI_CONST = 1.0', 'LEITHY_CK = 0.0', 'SMOOTH_AH = False'])
+  call grid_mks(fx, dxm, dym) ; nj = n_j(fx)
+  call set_uy_flow(fx, st, 0.0, 0.5, 1)
+  call hv_run(fx, st)
+  call uy_strain(fx, st, sh)
+  allocate(del2vort(0:nj), ahh(1:nj), ahq(0:nj), source=0.0)
+  ! The vorticity is -sh, which uy_strain sets to zero at the walls (J = 0 and nj).
+  do J=1,nj-1 ; del2vort(J) = -(sh(J+1) - 2.0*sh(J) + sh(J-1)) / dym**2 ; enddo
+  do j=2,nj-1 ; ahh(j) = dxm**6 * abs(0.5 * (del2vort(j) + del2vort(j-1))) / pi**6 ; enddo
+  do J=2,nj-2 ; ahq(J) = 0.5 * (ahh(J) + ahh(J+1)) ; enddo
+  call expect_biharmonic_uy(fx, st, ahq, expu)
+  call cmp_u(error, fx, st, expu, 3, nj-2, "Leith+E biharmonic viscosity without backscatter", 1.0e-8)
+  call hv_finish(fx, st)
 end subroutine test_leithy
 
 !> With a biharmonic Reynolds number the viscosity is the speed times the cube of the grid spacing divided by Re
@@ -1281,9 +1492,10 @@ subroutine test_re_ah(error)
   type(test_fixture_type), target :: fx
   type(hv_state), target :: st
   real, allocatable :: expu(:,:), ahq(:)
+  real, allocatable :: khh(:,:), ahh(:,:) ! The expected viscosities at the cell centers [m2 s-1] and [m4 s-1]
   real, parameter :: re = 10.0 ! The biharmonic Reynolds number [nondim]
   real :: dxm, dym
-  integer :: j, nj
+  integer :: i, j, nj
 
   call hv_setup(fx, st, "hv_reah", [character(len=60) :: 'LAPLACIAN = False', 'BIHARMONIC = True', 'RE_AH = 10.0'])
   call grid_mks(fx, dxm, dym) ; nj = n_j(fx)
@@ -1295,6 +1507,16 @@ subroutine test_re_ah(error)
   enddo
   call expect_biharmonic_uy(fx, st, ahq, expu)
   call cmp_u(error, fx, st, expu, 1, nj, "biharmonic Reynolds number viscosity", 1.0e-8)
+
+  ! At the cell centers the speed is that of the average of the velocities on the two faces of the cell.
+  call set_ux_flow(fx, st, 0.4, 1)
+  call hv_run(fx, st)
+  allocate(khh(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), ahh(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
+  do j=fx%G%jsc,fx%G%jec ; do i=max(fx%G%isd,fx%G%IsdB+1),fx%G%ied
+    ahh(i,j) = sqrt(0.125) * abs(st%um(i,j) + st%um(i-1,j)) * dxm**3 / re
+  enddo ; enddo
+  call expect_ux(fx, st, khh, ahh, expu)
+  call cmp_u(error, fx, st, expu, 1, nj, "biharmonic Reynolds number viscosity at cell centers", 1.0e-8)
   call hv_finish(fx, st)
 end subroutine test_re_ah
 
@@ -1302,6 +1524,10 @@ end subroutine test_re_ah
 !> MEKE backscatter in the equivalent barotropic mode adds the viscosity of the MEKE (which is negative for backscatter)
 !! to the stresses unless the biharmonic viscosity reaches a fraction of its stability limit, when the backscatter and
 !! the frictional work are shut off.
+!!
+!! In the halo rows beyond the walls the limit is zero, and the fraction of the limit that the viscosity reaches is
+!! found as 0/0 there (#268).  The NaN does not reach the results that are compared here, which are
+!! all in the computational domain, but a build that traps invalid operations stops in this test.
 subroutine test_ebt_backscatter(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -1313,9 +1539,9 @@ subroutine test_ebt_backscatter(error)
 
   do icase=1,4
     ah = 1.0e13 ; if (icase == 3) ah = 1.0e16
-    call hv_setup(fx, st, "hv_ebt"//to_string(icase), [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = True', &
+    call hv_setup(fx, st, "hv_ebt"//to_string(icase), ([character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = True', &
                   'USE_MEKE = True', 'EY24_EBT_BS = True', 'KH = 1.0e3', 'AH = '//to_string(ah), &
-                  'KILL_SWITCH_COEF = 0.5', 'KILL_SWITCH_TIMESCALE = 100.0'])
+                  'KILL_SWITCH_COEF = 0.5', 'KILL_SWITCH_TIMESCALE = 100.0']))
     call grid_mks(fx, dxm, dym)
     lx = real(n_i(fx)) * dxm ; ly = real(n_j(fx)) * dym
     lmy = lam(pi/ly, dym) ; lmx = lam(2.0*pi/lx, dxm)
@@ -1359,33 +1585,65 @@ end subroutine test_ebt_backscatter
 !> Thicknesses at the velocity points from the continuity solver change the viscous acceleration as the stress at h
 !! points is divided by them: with twice the thickness the tension term is halved, while the shearing strain term that
 !! uses the same thickness at the vertices is not changed.  Both forms of the halo update are used.
+!!
+!! The thicknesses from continuity only enter the viscosity in the halo through the stability limits, which use the
+!! ratio of the thinnest of them around a cell center to the thickness there.  In cases 3 and 4 the Laplacian
+!! viscosity is limited, and the thicknesses in the zonal halos are a quarter of those in the domain, as they would
+!! be if they had not been updated.  Without USE_CONT_THICKNESS_BUG the halos are updated first, so the result is that
+!! of uniform thicknesses; with it, the cell centers next to the edges of the computational domain see the thin halo
+!! values and the result differs there.
 subroutine test_cont_thick(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(hv_state), target :: st
   real, allocatable :: expu(:,:), hu(:,:,:), hv(:,:,:)
   real, parameter :: kh = 1.0e4 ! The viscosity [m2 s-1]
-  real :: dxm, dym, lx, ly
+  real :: dxm, dym, lx, ly ! The grid spacings and the size of the domain [m]
+  real :: kh_max ! The stability limit of the Laplacian viscosity [m2 s-1]
+  real :: err, scale ! The largest difference from the expected acceleration and the largest of it [m s-2]
   integer :: icase, i, j
 
-  do icase=1,2
-    call hv_setup(fx, st, "hv_cont"//to_string(icase), [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
-                  'KH = 1.0e4', 'USE_CONT_THICKNESS = True', &
-                  'USE_CONT_THICKNESS_BUG = '//merge('True ', 'False', icase==1)])
+  do icase=1,4
+    call hv_setup(fx, st, "hv_cont"//to_string(icase), &
+        ([character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
+                  merge('KH = 1.0e4', 'KH = 1.0e9', icase <= 2), 'USE_CONT_THICKNESS = True', &
+                  'USE_CONT_THICKNESS_BUG = '//merge('True ', 'False', (icase==1) .or. (icase==4))]))
     call grid_mks(fx, dxm, dym)
     lx = real(n_i(fx)) * dxm ; ly = real(n_j(fx)) * dym
     allocate(hu(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke), source=2.0*h_m*fx%GV%m_to_H)
     allocate(hv(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,fx%GV%ke), source=2.0*h_m*fx%GV%m_to_H)
     call alloc_u(fx, expu)
-    call set_uy_flow(fx, st, 0.0, 0.5, 1)
-    call hv_run(fx, st, hu_cont=hu, hv_cont=hv)
-    expu(:,:) = -kh * lam(pi/ly, dym) * st%um(:,:)
-    call cmp_u(error, fx, st, expu, 1, n_j(fx), "shearing strain with the thicknesses from continuity", 1.0e-8)
-    st%vm(:,:) = 0.0
-    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%IsdB,fx%G%IedB ; st%um(i,j) = 0.4 * cos(2.0*pi*x_face(fx,i)/lx) ; enddo ; enddo
-    call hv_run(fx, st, hu_cont=hu, hv_cont=hv)
-    expu(:,:) = -0.5 * kh * lam(2.0*pi/lx, dxm) * st%um(:,:)
-    call cmp_u(error, fx, st, expu, 2, n_j(fx)-1, "tension with the thicknesses from continuity", 1.0e-8)
+    if (icase <= 2) then
+      call set_uy_flow(fx, st, 0.0, 0.5, 1)
+      call hv_run(fx, st, hu_cont=hu, hv_cont=hv)
+      expu(:,:) = -kh * lam(pi/ly, dym) * st%um(:,:)
+      call cmp_u(error, fx, st, expu, 1, n_j(fx), "shearing strain with the thicknesses from continuity", 1.0e-8)
+      st%vm(:,:) = 0.0
+      do j=fx%G%jsd,fx%G%jed ; do i=fx%G%IsdB,fx%G%IedB ; st%um(i,j) = 0.4 * cos(2.0*pi*x_face(fx,i)/lx) ; enddo ; enddo
+      call hv_run(fx, st, hu_cont=hu, hv_cont=hv)
+      expu(:,:) = -0.5 * kh * lam(2.0*pi/lx, dxm) * st%um(:,:)
+      call cmp_u(error, fx, st, expu, 2, n_j(fx)-1, "tension with the thicknesses from continuity", 1.0e-8)
+    else
+      hu(:fx%G%IscB-1,:,:) = 0.5*h_m*fx%GV%m_to_H ; hu(fx%G%IecB+1:,:,:) = 0.5*h_m*fx%GV%m_to_H
+      hv(:fx%G%isc-1,:,:) = 0.5*h_m*fx%GV%m_to_H ; hv(fx%G%iec+1:,:,:) = 0.5*h_m*fx%GV%m_to_H
+      kh_max = 0.8 * 0.25 * dxm**2 / (2.0 * dt_s)
+      st%vm(:,:) = 0.0
+      do j=fx%G%jsd,fx%G%jed ; do i=fx%G%IsdB,fx%G%IedB ; st%um(i,j) = 0.4 * cos(2.0*pi*x_face(fx,i)/lx) ; enddo ; enddo
+      call hv_run(fx, st, hu_cont=hu, hv_cont=hv)
+      expu(:,:) = -0.5 * kh_max * lam(2.0*pi/lx, dxm) * st%um(:,:)
+      if (icase == 3) then
+        call cmp_u(error, fx, st, expu, 2, n_j(fx)-1, "limited tension with the halos of the thicknesses updated", &
+                   1.0e-8)
+      else
+        err = 0.0 ; scale = 0.0
+        do j=fx%G%jsc+1,fx%G%jec-1 ; do i=fx%G%IscB,fx%G%IecB
+          err = max(err, abs(st%diffu(i,j,1) * fx%US%L_T2_to_m_s2 - expu(i,j)))
+          scale = max(scale, abs(expu(i,j)))
+        enddo ; enddo
+        call check(error, err > 0.01*scale, .true., &
+                   more="USE_CONT_THICKNESS_BUG uses the thicknesses in the halos without updating them")
+      endif
+    endif
     deallocate(hu, hv)
     call hv_finish(fx, st)
   enddo
@@ -1433,8 +1691,8 @@ subroutine test_smooth_gme(error)
 
   do icase=1,3
     nsmooth = 1 ; if (icase == 2) nsmooth = 2
-    call hv_setup(fx, st, "hv_gme"//to_string(icase), [character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
-                  'USE_GME = True', 'GME_NUM_SMOOTHINGS = '//to_string(nsmooth)])
+    call hv_setup(fx, st, "hv_gme"//to_string(icase), ([character(len=60) :: 'LAPLACIAN = True', 'BIHARMONIC = False', &
+                  'USE_GME = True', 'GME_NUM_SMOOTHINGS = '//to_string(nsmooth)]))
     allocate(flux_h(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed), source=0.0)
     allocate(flux_q(fx%G%IsdB:fx%G%IedB,fx%G%JsdB:fx%G%JedB), source=0.0)
     i0 = fx%G%isc + 2

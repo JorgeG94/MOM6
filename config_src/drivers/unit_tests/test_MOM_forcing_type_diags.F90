@@ -3,7 +3,9 @@
 ! SPDX-License-Identifier: Apache-2.0
 
 !> Driver for the unit test of the diagnostics of the forcing types, which requests every diagnostic that
-!! register_forcing_type_diags registers.
+!! register_forcing_type_diags registers with temperature.  buoy, which is registered only without temperature, is
+!! requested by test_MOM_forcing_type_diags_notemp.  The area mean of vprec is requested as 'vrec_ga', the name with
+!! which it is registered (#243); test_MOM_forcing_type_diags_vprec requests and checks it as 'vprec_ga'.
 program test_MOM_forcing_type_diags
 
 use MOM_forcing_type_diags_tests, only : collect_tests
@@ -20,7 +22,7 @@ call set_test_diagnostics([character(len=60) :: 'ocean_model:taux', 'ocean_model
                            'ocean_model:ATM_FINE_DUST_FLUX_CPL', 'ocean_model:ATM_COARSE_DUST_FLUX_CPL', &
                            'ocean_model:ATM_BLACK_CARBON_FLUX_CPL', 'ocean_model:SEAICE_DUST_FLUX_CPL', &
                            'ocean_model:SEAICE_BLACK_CARBON_FLUX_CPL', 'ocean_model:p_surf', &
-                           'ocean_model:TKE_tidal', 'ocean_model:buoy', 'ocean_model:PRCmE', &
+                           'ocean_model:TKE_tidal', 'ocean_model:PRCmE', &
                            'ocean_model:evap', 'ocean_model:seaice_melt', 'ocean_model:precip', &
                            'ocean_model:fprec', 'ocean_model:lprec', 'ocean_model:vprec', &
                            'ocean_model:frunoff', 'ocean_model:lrunoff', 'ocean_model:frunoff_glc', &

@@ -14,6 +14,10 @@
 !! Expected values are limiting cases, inequalities that follow from the energetics, or the result of calling
 !! the column solver (ePBL_column) directly on the same column with the same preparation of its arguments
 !! that the driver does.
+!!
+!! The reference solutions of the equation discovery options (test_eqdisc_reference) are collected separately by
+!! collect_eqdisc_ref_tests and run by test_MOM_energetic_PBL_eqdisc and test_MOM_energetic_PBL_eqdisc_rescaled,
+!! since the rescaled variant fails until #90 is fixed.
 module MOM_energetic_PBL_driver_tests
 
 use MOM_energetic_PBL, only : energetic_PBL_CS, energetic_PBL_init, energetic_PBL, energetic_PBL_end
@@ -32,9 +36,9 @@ use testdrive, only : error_type, new_unittest, unittest_type
 
 implicit none ; private
 
-public :: collect_tests
+public :: collect_tests, collect_eqdisc_ref_tests
 ! These are shared with the tests of the diagnostics in MOM_energetic_PBL_diags_tests.
-public :: driver_result, set_up_state, run_driver, uniform_2d, eos_lines, dt_s, nz
+public :: driver_result, set_up_state, run_driver, uniform_2d, eos_lines, dt_s, nz, column_ref
 
 integer, parameter :: nz = 5 !< The number of layers in the fixture grid
 real, parameter :: dt_s = 3600.0 !< The time step used for the tests [s]
@@ -43,6 +47,12 @@ real, parameter :: Rho0_mks = 1035.0 !< The default Boussinesq reference density
 real, parameter :: f_cor_mks = 1.0e-4 !< The Coriolis parameter of the grid, from F_0 in the drivers [s-1]
 character(len=60), parameter :: eos_lines(1) = [ character(len=60) :: 'EQN_OF_STATE = "LINEAR"' ] !< The
                        !! parameters of the equation of state for tests that use it
+
+!> The added note for the reference checks of the equation discovery options that #90 makes fail with rescaling
+character(len=*), parameter :: issue_eqdisc = " (#90: MOM_energetic_PBL.F90 line 1334 passes h [H ~> m] to " // &
+    "kappa_eqdisc, which sums it into depths that it compares with MLD_guess [Z ~> m], and lines 1574 and 1649 " // &
+    "set the diffusivity [H Z T-1 ~> m2 s-1] to MixLen_shape * v0 * MLD_guess [Z2 T-1 ~> m2 s-1] without a " // &
+    "factor of h_dz_int, so the equation discovery diffusivity and boundary layer depth depend on the units)"
 
 !> The result of a run of the driver, in MKS units, with the control structure's mixed layer depths
 type :: driver_result
@@ -92,6 +102,15 @@ subroutine collect_tests(tests)
     new_unittest("a statically unstable column is mixed by convection", test_unstable), &
     new_unittest("reference solutions in MKS units do not depend on the dimensional scaling", test_reference) ]
 end subroutine collect_tests
+
+!> Collect the test of the reference solutions of the equation discovery options, which fails with dimensional
+!! rescaling until #90 is fixed
+subroutine collect_eqdisc_ref_tests(tests)
+  type(unittest_type), allocatable, intent(out) :: tests(:) !< Named tests
+
+  tests = [ new_unittest("equation discovery reference solutions in MKS units do not depend on the scaling", &
+                         test_eqdisc_reference) ]
+end subroutine collect_eqdisc_ref_tests
 
 !> Check that a value matches the expected value to a relative tolerance of 1e-12, for values that are
 !! only changed by unit conversions.
@@ -241,9 +260,12 @@ subroutine run_driver(fx, CS, tv, ustar, bflux, res, tke1, uvel, BBL_ustar, BBL_
   deallocate(stoch)
 end subroutine run_driver
 
-!> Call the column solver for the column at (i,j) in the way that the driver prepares its arguments, with
-!! the default answer date, and return the diffusivity and boundary layer depth in MKS units.
-subroutine column_ref(fx, CS, tv, i, j, ustar, bflux, tke1, Kd, MLD, uvel, absf_mks, ustar_used, MLD_guess)
+!> Call the column solver for the column at (i,j) in the way that the driver prepares its arguments, and return
+!! the diffusivity and boundary layer depth in MKS units, and optionally the column diagnostics and the velocity
+!! and length scales.  For answer dates before 20240101 the specific volume over the time step is given the unit
+!! conversion factors that the driver gives it in that case.
+subroutine column_ref(fx, CS, tv, i, j, ustar, bflux, tke1, Kd, MLD, uvel, absf_mks, ustar_used, MLD_guess, &
+                      eCD_out, mixvel_mks, mixlen_mks)
   type(test_fixture_type), intent(inout) :: fx !< The model setup
   type(energetic_PBL_CS), intent(in)  :: CS    !< The ePBL control structure
   type(thermo_var_ptrs),  intent(in)  :: tv    !< The thermodynamic state
@@ -259,12 +281,18 @@ subroutine column_ref(fx, CS, tv, i, j, ustar, bflux, tke1, Kd, MLD, uvel, absf_
   real,         optional, intent(in)  :: ustar_used !< The friction velocity used for mixing if it differs from
                                                 !! the one that sets the TKE input [m s-1]
   real,         optional, intent(in)  :: MLD_guess !< The first guess at the boundary layer depth [m]
+  type(ePBL_column_diags), optional, intent(out) :: eCD_out !< The column diagnostics, with the terms of the TKE
+                                                !! budget in [R Z3 T-3 ~> W m-2] if CS%TKE_diagnostics is true
+  real,         optional, intent(out) :: mixvel_mks(nz+1) !< The velocity scale at interfaces [m s-1]
+  real,         optional, intent(out) :: mixlen_mks(nz+1) !< The mixing length at interfaces [m]
   ! Local variables
-  type(ePBL_column_diags) :: eCD ! The column diagnostics, which are not used
+  type(ePBL_column_diags) :: eCD ! The column diagnostics
   type(wave_parameters_CS), pointer :: Waves ! No wave information
   real, dimension(nz) :: h, dz, u, v, T0, S0, dSdT, dSdS, TKEf ! The column state in internal units
   real, dimension(nz+1) :: SpV_dt, Kd_int, mixvel, mixlen ! Internal-unit specific volume over the time step
-                         ! [R-1 T-1 ~> m3 kg-1 s-1], diffusivity, mixing velocity and mixing length
+                         ! [R-1 T-1 ~> m3 kg-1 s-1] (or [m3 Z-3 R-1 T2 s-3 ~> m3 kg-1 s-1] for answer dates before
+                         ! 20240101), diffusivity [H Z T-1 ~> m2 s-1], mixing velocity [Z T-1 ~> m s-1] and mixing
+                         ! length [Z ~> m]
   real :: p(nz) ! The pressure, which the linear equation of state does not use [R L2 T-2 ~> Pa]
   real :: dt, u_star, u_star_used, B_flux, absf, mech_TKE, MLD_io ! The time step [T ~> s], the friction velocities
                          ! [Z T-1 ~> m s-1], buoyancy flux [Z2 T-3 ~> m2 s-3], Coriolis parameter [T-1 ~> s-1],
@@ -284,6 +312,7 @@ subroutine column_ref(fx, CS, tv, i, j, ustar, bflux, tke1, Kd, MLD, uvel, absf_
   enddo
   T0(:) = tv%T(i,j,:) ; S0(:) = tv%S(i,j,:)
   SpV_dt(:) = 1.0 / (dt * fx%GV%Rho0)
+  if (CS%answer_date < 20240101) SpV_dt(:) = (fx%US%Z_to_m**3 * fx%US%s_to_T**3) * SpV_dt(:)
   u_star = ustar * (fx%US%m_to_Z * fx%US%T_to_s) ; u_star_used = u_star
   if (present(ustar_used)) u_star_used = ustar_used * (fx%US%m_to_Z * fx%US%T_to_s)
   u_star_used = max(u_star_used, CS%ustar_min)
@@ -298,6 +327,9 @@ subroutine column_ref(fx, CS, tv, i, j, ustar, bflux, tke1, Kd, MLD, uvel, absf_
                    mech_TKE, dt, MLD_io, Kd_int, mixvel, mixlen, fx%GV, fx%US, CS, eCD, Waves, fx%G, i, j)
   Kd(:) = Kd_int(:) * fx%GV%HZ_T_to_m2_s
   MLD = MLD_io * fx%US%Z_to_m
+  if (present(eCD_out)) eCD_out = eCD
+  if (present(mixvel_mks)) mixvel_mks(:) = mixvel(:) * (fx%US%Z_to_m * fx%US%s_to_T)
+  if (present(mixlen_mks)) mixlen_mks(:) = mixlen(:) * fx%US%Z_to_m
 end subroutine column_ref
 
 !> Return true if the diffusivities of a column are all finite and non-negative.
@@ -329,7 +361,7 @@ subroutine test_no_forcing(error)
   type(driver_result) :: res ! The result
   integer :: i, j
 
-  call test_fixture_init(fx, "epbl_no_forcing", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4'])
+  call test_fixture_init(fx, "epbl_no_forcing", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   call uniform_2d(fx, 0.0, us) ; call uniform_2d(fx, 0.0, bf)
   call run_driver(fx, CS, tv, us, bf, res)
@@ -358,7 +390,7 @@ subroutine test_wind(error)
   real, parameter :: ustars(5) = [0.0, 0.003, 0.006, 0.012, 0.024] ! The friction velocities [m s-1]
   integer :: n, K, i0, j0
 
-  call test_fixture_init(fx, "epbl_wind", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4'])
+  call test_fixture_init(fx, "epbl_wind", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   i0 = fx%G%isc ; j0 = fx%G%jsc
   call uniform_2d(fx, 0.0, bf)
@@ -398,7 +430,7 @@ subroutine test_cooling(error)
   type(driver_result) :: calm, cool, cooler, flux_only ! The results
   integer :: i0, j0
 
-  call test_fixture_init(fx, "epbl_cooling", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4'])
+  call test_fixture_init(fx, "epbl_cooling", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   i0 = fx%G%isc ; j0 = fx%G%jsc
   call uniform_2d(fx, 0.006, us) ; call uniform_2d(fx, -1.0e-7, bf)
@@ -433,13 +465,15 @@ subroutine test_driver_vs_column(error)
   type(driver_result) :: res ! The result
   real, parameter :: uvel(nz) = [0.1, 0.08, 0.05, 0.02, 0.0] ! The zonal velocity [m s-1]
   real :: Kd(nz+1), MLD ! The column result [m2 s-1] and [m]
+  character(len=60) :: mke_line ! The line that sets MKE_TO_TKE_EFFIC
   integer :: i, j, n
 
   do n=1,2
-    ! The second pass uses the conversion of mean kinetic energy to TKE, which makes the solver use its general
-    ! iterative form and the velocity shear.
-    call test_fixture_init(fx, "epbl_vs_column"//trim(merge("_mke", "    ", n==2)), [character(len=60) :: &
-                           eos_lines, 'F_0 = 1.0e-4', merge('MKE_TO_TKE_EFFIC = 0.1', 'MKE_TO_TKE_EFFIC = 0.0', n==2)])
+    ! Both passes use the iterative solver, since DIRECT_EPBL_MIXING_CALC is false by default.  The second pass
+    ! converts mean kinetic energy to TKE, which adds the source of TKE from the velocity shear (MKE_src).
+    mke_line = 'MKE_TO_TKE_EFFIC = 0.0' ; if (n == 2) mke_line = 'MKE_TO_TKE_EFFIC = 0.1'
+    call test_fixture_init(fx, "epbl_vs_column"//trim(merge("_mke", "    ", n==2)), ([character(len=60) :: &
+                           eos_lines, 'F_0 = 1.0e-4', mke_line]))
     call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
     call uniform_2d(fx, 0.0, us) ; call uniform_2d(fx, 0.0, bf) ; call uniform_2d(fx, 0.0, E)
     do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
@@ -475,7 +509,7 @@ subroutine test_uniform_and_get_mld(error)
   type(driver_result) :: res ! The result
   integer :: i, j, i0, j0
 
-  call test_fixture_init(fx, "epbl_uniform", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4'])
+  call test_fixture_init(fx, "epbl_uniform", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   i0 = fx%G%isc ; j0 = fx%G%jsc
   call uniform_2d(fx, 0.012, us) ; call uniform_2d(fx, 0.0, bf)
@@ -509,7 +543,7 @@ subroutine test_land(error)
   type(driver_result) :: ocean, land ! The results without and with a land point
   integer :: i, j, il, jl
 
-  call test_fixture_init(fx, "epbl_land", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4'])
+  call test_fixture_init(fx, "epbl_land", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   call uniform_2d(fx, 0.012, us) ; call uniform_2d(fx, 0.0, bf)
   call run_driver(fx, CS, tv, us, bf, ocean)
@@ -545,7 +579,7 @@ subroutine test_stress_and_shelf(error)
   real :: Kd(nz+1), MLD ! The column result [m2 s-1] and [m]
   integer :: i, j, i0, j0
 
-  call test_fixture_init(fx, "epbl_stress_shelf", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4'])
+  call test_fixture_init(fx, "epbl_stress_shelf", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   i0 = fx%G%isc ; j0 = fx%G%jsc
   call uniform_2d(fx, 0.012, us) ; call uniform_2d(fx, 0.0, bf)
@@ -555,15 +589,16 @@ subroutine test_stress_and_shelf(error)
       more="stress magnitude vs friction velocity")
   call check_rel(error, tau%MLD(i0,j0), base%MLD(i0,j0), "stress magnitude vs friction velocity, boundary layer depth")
 
-  call uniform_2d(fx, 0.03, us_sh) ; call uniform_2d(fx, 0.5, fr)
+  ! A shelf fraction other than 0.5 makes the blend asymmetric, so that swapping its weights changes the answer.
+  call uniform_2d(fx, 0.03, us_sh) ; call uniform_2d(fx, 0.25, fr)
   fr(i0+1,:) = 0.0 ! The columns with i = isc+1 are not under a shelf.
   call run_driver(fx, CS, tv, us, bf, shelf, ustar_shelf=us_sh, frac_shelf=fr)
   do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
     if (i == i0+1) then
       call check_real_array(error, shelf%Kd(i,j,:), base%Kd(i,j,:), thr=0.0, more="no shelf, no change")
     else
-      ! The friction velocity is 0.5*0.012 + 0.5*0.03, while the wind TKE input uses 0.012.
-      call column_ref(fx, CS, tv, i, j, 0.012, 0.0, 0.0, Kd, MLD, ustar_used=0.021)
+      ! The friction velocity is 0.75*0.012 + 0.25*0.03 = 0.0165, while the wind TKE input uses 0.012.
+      call column_ref(fx, CS, tv, i, j, 0.012, 0.0, 0.0, Kd, MLD, ustar_used=0.0165)
       call check_real_array(error, shelf%Kd(i,j,:), Kd, thr=1.0e-12, more="shelf diffusivity from the blended u*")
       call check_rel(error, shelf%MLD(i,j), MLD, "shelf boundary layer depth from the blended u*")
     endif
@@ -589,12 +624,12 @@ subroutine test_omega_frac(error)
   real :: absf ! The Coriolis parameter used for the decay scale [s-1]
   real :: Kd(nz+1), MLD ! The column result [m2 s-1] and [m]
   real :: mld_f ! The boundary layer depth with the grid's Coriolis parameter [m]
-  character(len=40) :: line ! A line of the parameter file
+  character(len=60) :: line ! A line of the parameter file
   integer :: n, i0, j0
 
   do n=1,3
     write(line, '("ML_OMEGA_FRAC = ",f4.2)') fracs(n)
-    call test_fixture_init(fx, "epbl_omega"//char(48+n), [character(len=60) :: eos_lines, 'F_0 = 1.0e-4', line])
+    call test_fixture_init(fx, "epbl_omega"//char(48+n), ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4', line]))
     call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
     i0 = fx%G%isc ; j0 = fx%G%jsc
     call uniform_2d(fx, 0.012, us) ; call uniform_2d(fx, 0.0, bf)
@@ -626,7 +661,7 @@ subroutine test_stochastic(error)
   type(driver_result) :: base, ones, more_gen, less_gen, no_diss ! The results
   integer :: i0, j0
 
-  call test_fixture_init(fx, "epbl_stochastic", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4'])
+  call test_fixture_init(fx, "epbl_stochastic", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   i0 = fx%G%isc ; j0 = fx%G%jsc
   call uniform_2d(fx, 0.008, us) ; call uniform_2d(fx, 0.0, bf)
@@ -691,9 +726,13 @@ subroutine run_with(name, lines, res, ref_diff, ustar, E, BBL_ustar, BBL_loss, d
   real :: Kd(nz+1), MLD ! The column result [m2 s-1] and [m]
   real :: dT ! The temperature decrease per layer [degC]
   real :: B_mks ! The surface buoyancy flux [m2 s-3]
-  integer :: i0, j0
+  character(len=80) :: all_lines(size(lines)+2) ! The lines of parameters, with those of every test
+  integer :: i0, j0, n
 
-  call test_fixture_init(fx, name, [character(len=80) :: eos_lines, 'F_0 = 1.0e-4', lines])
+  ! The lines are copied one by one, since they can have any length.
+  all_lines(1) = eos_lines(1) ; all_lines(2) = 'F_0 = 1.0e-4'
+  do n=1,size(lines) ; all_lines(n+2) = lines(n) ; enddo
+  call test_fixture_init(fx, name, all_lines)
   dT = 0.05 ; if (present(dTdk)) dT = dTdk
   call set_up_state(fx, CS, EOS, tv, T3, S3, dT)
   i0 = fx%G%isc ; j0 = fx%G%jsc
@@ -727,6 +766,7 @@ end subroutine run_with
 subroutine test_options(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(driver_result) :: base, r, om4 ! The default result, a result, and the OM4 mstar result
+  type(driver_result) :: calm ! The result with convection and no wind
   real :: rd ! The difference between the driver and the column solver [m2 s-1]
   real :: rd_base ! The difference between the driver and the column solver for the default [m2 s-1]
 
@@ -740,7 +780,10 @@ subroutine test_options(error)
   call check_real_array(error, r%Kd1, base%Kd1, thr=1.0e-9, more="new PE calculation agrees with the original")
   call check_real(error, r%MLD1, base%MLD1, thr=1.0e-6, more="new PE calculation, boundary layer depth")
 
-  ! Older answer dates only change how cube roots are taken.
+  ! Answer dates before 20240101 change how cube roots are taken, and dates before 20190101 also change the forms
+  ! in find_mstar and, with a constant mstar, recompute mech_TKE from the friction velocity after it is blended with
+  ! that under ice shelves.  There is no ice shelf here, and with a constant mstar and no convective adjustment
+  ! (MSTAR_CONV_ADJ = 0) the forms of find_mstar give the same mstar, so the diffusivity only changes by roundoff.
   call run_with("epbl_opt_date", ['EPBL_ANSWER_DATE = 20181231'], r, rd, 0.012, 0.5)
   call check_real_array(error, r%Kd1, base%Kd1, thr=1.0e-9, more="old answer date agrees to roundoff")
 
@@ -773,6 +816,15 @@ subroutine test_options(error)
                 0.012, 0.5)
   call check_real(error, rd, 0.0, more="RH18 mstar, driver vs column solver", thr=1.0e-12)
   call check(error, r%MLD1 < base%MLD1, .true., more="RH18 mstar is smaller than a constant 1.2")
+  ! With no wind the driver raises the friction velocity to its tiny minimum (ustar_min), without which the RH18
+  ! closure divides zero by zero.  With no wind mstar multiplies no energy, so the result is the convective mixing
+  ! that a constant mstar gives.
+  call run_with("epbl_opt_calm", [character(len=60) :: 'NK = 5'], calm, rd, 0.0, 0.5)
+  call check(error, sum(calm%Kd1) > 0.0, .true., more="convection mixes with no wind")
+  call run_with("epbl_opt_calm_rh18", ['EPBL_MSTAR_SCHEME = REICHL_H18'], r, rd, 0.0, 0.5)
+  call check(error, kd_valid(r%Kd1), .true., more="RH18 mstar with no wind uses the minimum friction velocity")
+  call check_real(error, rd, 0.0, more="RH18 mstar with no wind, driver vs column solver", thr=1.0e-12)
+  call check_real_array(error, r%Kd1, calm%Kd1, thr=1.0e-12, more="RH18 mstar with no wind, convective mixing")
   call run_with("epbl_opt_om4b", [character(len=60) :: 'MSTAR_MODE = 2', 'MSTAR_CAP = 1.25'], r, rd, 0.012, 0.5)
   call check_real_array(error, r%Kd1, om4%Kd1, thr=0.0, more="the archaic MSTAR_MODE = 2 is EPBL_MSTAR_SCHEME = OM4")
   call run_with("epbl_opt_mstar_hi", ['MSTAR = 2.4'], r, rd, 0.012, 0.5)
@@ -819,8 +871,8 @@ subroutine test_mld_guess(error)
   type(driver_result) :: first, second, third ! The results of successive calls
   real :: Kd(nz+1), MLD ! The column result [m2 s-1] and [m]
 
-  call test_fixture_init(fx, "epbl_mld_guess", [character(len=60) :: eos_lines, 'F_0 = 1.0e-4', &
-                         'MLD_ITERATION_GUESS = True'])
+  call test_fixture_init(fx, "epbl_mld_guess", ([character(len=60) :: eos_lines, 'F_0 = 1.0e-4', &
+                         'MLD_ITERATION_GUESS = True']))
   call set_up_state(fx, CS, EOS, tv, T3, S3, 0.05)
   call uniform_2d(fx, 0.012, us) ; call uniform_2d(fx, 0.0, bf) ; call uniform_2d(fx, 0.5, E)
   call run_driver(fx, CS, tv, us, bf, first, tke1=E)
@@ -895,7 +947,7 @@ end subroutine test_bbl_with_wind
 !! the mstar form depends on the bottom friction velocity but not the drag loss.
 subroutine test_bbl_sources(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
-  type(driver_result) :: drag, tidal, split, bug, nobug, ms1, ms2, ms3, ms4, none ! The results
+  type(driver_result) :: drag, tidal, split, bug, nobug, ms1, ms2, ms3, ms4, ms5, none ! The results
   real :: rd ! The difference between the driver and the column solver [m2 s-1]
   real, parameter :: loss = 4.0e-6 ! The mean KE loss to drag [m3 s-3]
 
@@ -928,6 +980,15 @@ subroutine test_bbl_sources(error)
   call check(error, ms3%BBLD1 > ms1%BBLD1, .true., &
       more="a larger bottom friction velocity gives a thicker bottom layer")
   call check(error, ms4%BBLD1 > ms1%BBLD1, .true., more="a larger MSTAR_BBL gives a thicker bottom layer")
+  ! With no bottom friction velocity the mstar form has negligible energy and gives no bottom mixing.  The floor of
+  ! the bottom friction velocity at ustar_min is not seen by this or any other case here: when the floored friction
+  ! velocity is the only source of energy the column solver has next to none to use, and with energy from the drag
+  ! loss a zero friction velocity only makes the TKE decay within the bottom layer, as the tiny floor does.
+  call run_with("epbl_src_ms5", [character(len=60) :: 'EPBL_BBL_USE_MSTAR = True', &
+                'EPBL_BBL_MSTAR_SCHEME = REICHL_H18'], ms5, rd, 0.0, 0.0, BBL_ustar=0.0, BBL_loss=0.0)
+  call check(error, kd_valid(ms5%Kd1), .true., more="RH18 BBL mstar with no bottom friction velocity")
+  call check_real_array(error, ms5%Kd1, spread(0.0, 1, nz+1), thr=1.0e-12, &
+                        more="no bottom friction velocity, negligible bottom mixing")
 end subroutine test_bbl_sources
 
 !> Options of the bottom boundary layer solution each take their path and give a different but valid solution
@@ -937,6 +998,7 @@ subroutine test_bbl_options(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(driver_result) :: base, r ! The default result and the result with an option
   real :: rd ! The difference between the driver and the column solver [m2 s-1]
+  character(len=60) :: two(2) ! Two lines of parameters
   integer :: n
   character(len=60), parameter :: opts(10) = [character(len=60) :: &
     'DECAY_ADJUSTED_BBL_TKE = True', 'USE_BBLD_ITERATION = False', 'EPBL_BBL_VEL_SCALE_SCHEME = REICHL_H18', &
@@ -948,7 +1010,7 @@ subroutine test_bbl_options(error)
 
   call run_with("epbl_bo_base", ['EPBL_BBL_EFFIC = 0.2'], base, rd, 0.0, 0.0, BBL_ustar=0.005, BBL_loss=4.0e-5)
   do n=1,10
-    call run_with("epbl_bo"//char(64+n), [character(len=60) :: 'EPBL_BBL_EFFIC = 0.2', opts(n)], r, rd, 0.0, 0.0, &
+    call run_with("epbl_bo"//char(64+n), ([character(len=60) :: 'EPBL_BBL_EFFIC = 0.2', opts(n)]), r, rd, 0.0, 0.0, &
                   BBL_ustar=0.005, BBL_loss=4.0e-5)
     call check(error, kd_valid(r%Kd1) .and. (r%BBLD1 > 0.0), .true., more="valid result with "//trim(opts(n)))
     call check(error, maxval(abs(r%Kd1 - base%Kd1)) > 1.0e-6, .true., &
@@ -964,9 +1026,12 @@ subroutine test_bbl_options(error)
   call run_with("epbl_bo_debug", [character(len=60) :: 'EPBL_BBL_EFFIC = 0.2', 'DEBUG = True'], r, rd, 0.0, 0.0, &
                 BBL_ustar=0.005, BBL_loss=4.0e-5)
   call check_real_array(error, r%Kd1, base%Kd1, thr=0.0, more="debugging output does not change the result")
+  ! This loop only shows that the sensitivity calls of EPBL_OPTIONS_DIFF leave the solution alone.  No opt_*
+  ! diagnostic is requested here, so the values that those calls produce are not tested here.  Those of options 1
+  ! and 2 are tested in MOM_energetic_PBL_diags_tests, where option 2 fails with rescaling until #240 is fixed.
   do n=1,5
-    call run_with("epbl_bo_diff"//char(48+n), [character(len=60) :: 'EPBL_BBL_EFFIC = 0.2', &
-                  'EPBL_OPTIONS_DIFF = '//char(48+n)], r, rd, 0.012, 0.5, BBL_ustar=0.005, BBL_loss=4.0e-5)
+    two(1) = 'EPBL_BBL_EFFIC = 0.2' ; two(2) = 'EPBL_OPTIONS_DIFF = '//char(48+n)
+    call run_with("epbl_bo_diff"//char(48+n), two, r, rd, 0.012, 0.5, BBL_ustar=0.005, BBL_loss=4.0e-5)
     call run_with("epbl_bo_diffb"//char(48+n), [character(len=60) :: 'EPBL_BBL_EFFIC = 0.2'], base, rd, 0.012, 0.5, &
                   BBL_ustar=0.005, BBL_loss=4.0e-5)
     call check_real_array(error, r%Kd1, base%Kd1, thr=0.0, more="EPBL_OPTIONS_DIFF is a diagnostic only, option " &
@@ -980,8 +1045,13 @@ subroutine init_only(fx, name, lines, CS)
   character(len=*),        intent(in)  :: name     !< A unique name for the test
   character(len=*),        intent(in)  :: lines(:) !< Lines of parameters for the test
   type(energetic_PBL_CS),  intent(inout) :: CS     !< The ePBL control structure
+  character(len=80) :: all_lines(size(lines)+1) ! The lines of parameters, with the Coriolis parameter
+  integer :: n
 
-  call test_fixture_init(fx, name, [character(len=80) :: 'F_0 = 1.0e-4', lines])
+  ! The lines are copied one by one, since they can have any length.
+  all_lines(1) = 'F_0 = 1.0e-4'
+  do n=1,size(lines) ; all_lines(n+1) = lines(n) ; enddo
+  call test_fixture_init(fx, name, all_lines)
   call energetic_PBL_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS)
 end subroutine init_only
 
@@ -1220,12 +1290,12 @@ subroutine test_init_legacy(error)
 
   do n=1,3
     write(line, '("MSTAR_MODE = ",i1)') legacy(n)
-    call init_only(fx, "epbl_init_mstar_mode"//char(48+n), [character(len=80) :: line], CS)
+    call init_only(fx, "epbl_init_mstar_mode"//char(48+n), ([character(len=80) :: line]), CS)
     call check(error, CS%mstar_scheme, schemes(n), more="archaic "//trim(line))
     call energetic_PBL_end(CS)
     call test_fixture_end(fx)
     write(line, '("LT_ENHANCE = ",i1)') legacy(n)
-    call init_only(fx, "epbl_init_lt_mode"//char(48+n), [character(len=80) :: 'EPBL_LT = True', line], CS)
+    call init_only(fx, "epbl_init_lt_mode"//char(48+n), ([character(len=80) :: 'EPBL_LT = True', line]), CS)
     call check(error, CS%LT_enhance_form, lt_forms(n), more="archaic "//trim(line))
     call energetic_PBL_end(CS)
     call test_fixture_end(fx)
@@ -1260,6 +1330,8 @@ subroutine test_init_eqdisc(error)
   call check_rel(error, CS%f_lower * fx%US%s_to_T, 2.5384e-7, "default coriolis lower cap [s-1]")
   call check_rel(error, CS%v0_lower_cap * (fx%US%Z_to_m * fx%US%s_to_T), 1.0e-4, "default v0 lower cap [m s-1]")
   call check_rel(error, CS%v0_upper_cap * (fx%US%Z_to_m * fx%US%s_to_T), 0.1, "default v0 upper cap [m s-1]")
+  ! The buoyancy flux caps are read with a scale of m_to_L**2 where it should be m_to_Z**2 (#91), so these
+  ! conversions (and the one of the upper cap in the second case below) will need Z_to_m**2 when #91 is fixed.
   call check_rel(error, CS%bflux_lower_cap * fx%US%L_to_m**2 * fx%US%s_to_T**3, -7.0e-7, "default bflux lower cap")
   call check_rel(error, CS%bflux_upper_cap * fx%US%L_to_m**2 * fx%US%s_to_T**3, 7.0e-7, "default bflux upper cap")
   call check_real(error, CS%sigma_max_lower_cap, 0.1, more="default sigma_max lower cap", thr=0.0)
@@ -1281,6 +1353,7 @@ subroutine test_init_eqdisc(error)
   call check_rel(error, CS%f_lower * fx%US%s_to_T, 1.0e-6, "coriolis lower cap [s-1]")
   call check_rel(error, CS%v0_lower_cap * (fx%US%Z_to_m * fx%US%s_to_T), 1.0e-3, "v0 lower cap [m s-1]")
   call check_rel(error, CS%v0_upper_cap * (fx%US%Z_to_m * fx%US%s_to_T), 0.05, "v0 upper cap [m s-1]")
+  ! This conversion will need Z_to_m**2 when #91 is fixed.
   call check_rel(error, CS%bflux_upper_cap * fx%US%L_to_m**2 * fx%US%s_to_T**3, 1.0e-6, "bflux upper cap")
   call check_real(error, CS%sigma_max_lower_cap, 0.2, more="sigma_max lower cap")
   call check_real(error, CS%sigma_max_upper_cap, 0.6, more="sigma_max upper cap")
@@ -1420,21 +1493,27 @@ subroutine test_eqdisc_driver(error)
         'EPBL_EQD_DIFFUSIVITY_SHAPE = True|EPBL_EQD_DIFFUSIVITY_VELOCITY = True', &
     'EPBL_EQD_DIFFUSIVITY_SHAPE = True|EPBL_EQD_DIFFUSIVITY_VELOCITY_H = True'] ! Combinations of the options
   integer :: bar ! The position of a separator in an option string
+  character(len=80) :: two(2) ! The two lines of a combination of options
 
   call run_with("epbl_eqd_base", [character(len=60) :: 'NK = 5'], base, rd, 0.012, 0.5, bflux=-2.0e-8)
   do n=1,5
     bar = index(opts(n), '|')
     if (bar > 0) then
-      call run_with("epbl_eqd_drv"//char(48+n), [character(len=80) :: opts(n)(1:bar-1), opts(n)(bar+1:)], r, rd, &
-                    0.012, 0.5, bflux=-2.0e-8)
+      ! The two lines are copied one by one, since a typed array constructor of the substrings is not safe.
+      two(1) = opts(n)(1:bar-1) ; two(2) = opts(n)(bar+1:)
+      call run_with("epbl_eqd_drv"//char(48+n), two, r, rd, 0.012, 0.5, bflux=-2.0e-8)
     else
-      call run_with("epbl_eqd_drv"//char(48+n), [character(len=80) :: opts(n)], r, rd, 0.012, 0.5, bflux=-2.0e-8)
+      call run_with("epbl_eqd_drv"//char(48+n), ([character(len=80) :: opts(n)]), r, rd, 0.012, 0.5, bflux=-2.0e-8)
     endif
     call check_real(error, rd, 0.0, more="equation discovery, driver vs column solver: "//trim(opts(n)), thr=1.0e-12)
     call check(error, kd_valid(r%Kd1), .true., more="valid diffusivities: "//trim(opts(n)))
     call check_real(error, r%Kd1(1), 0.0, thr=0.0, more="no diffusivity at the surface: "//trim(opts(n)))
+    ! The shape function alone has no velocity scale (v0 = 0), so it gives no diffusivity.  The zero diffusivity
+    ! uses none of the TKE, which therefore never runs out, so the boundary layer depth is the whole column (50 m),
+    ! unlike the surface layer that no forcing gives.  This configuration is degenerate; the check documents it.
     if (n == 1) call check_real_array(error, r%Kd1, spread(0.0, 1, nz+1), thr=0.0, &
                                       more="the shape function with no velocity scale does not mix")
+    if (n == 1) call check_rel(error, r%MLD1, nz*dz_m, "the shape function alone gives the whole column")
     if ((n == 2) .or. (n == 3)) call check_real_array(error, r%Kd1, base%Kd1, thr=0.0, &
                                       more="a velocity scale alone is not used: "//trim(opts(n)))
   enddo
@@ -1507,5 +1586,40 @@ subroutine test_reference(error)
     call check_real(error, r%Kd1(K), Kd_rh18(K), more="reference RH18 diffusivity [m2 s-1]", thr=tol*3.4e-2)
   enddo
 end subroutine test_reference
+
+!> Reference solutions for the two combinations of the equation discovery shape function with a velocity scale,
+!! in MKS units from a run without dimensional rescaling, which any run with rescaled units must reproduce.  The
+!! comparisons with the column solver in test_eqdisc_driver cannot see errors that the driver and the solver share.
+!! This test is run by test_MOM_energetic_PBL_eqdisc, and by test_MOM_energetic_PBL_eqdisc_rescaled, which fails
+!! until #90 is fixed.
+subroutine test_eqdisc_reference(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(driver_result) :: r ! The result
+  real :: rd ! The difference between the driver and the column solver [m2 s-1]
+  real, parameter :: tol = 1.0e-9 ! The relative tolerance for roundoff differences in rescaled units [nondim]
+  real, parameter :: MLD_v0 = 25.807016698108512 ! The boundary layer depth with the velocity scale without h [m]
+  real, parameter :: Kd_v0(6) = [0.0, 3.3669281897713961E-02, 4.3924285849509023E-03, 0.0, 0.0, 0.0] ! The
+                    ! diffusivity with the velocity scale without h [m2 s-1]
+  real, parameter :: MLD_v0h = 25.714269753104379 ! The boundary layer depth with the velocity scale with h [m]
+  real, parameter :: Kd_v0h(6) = [0.0, 2.9485462975167267E-02, 4.8107337002606717E-03, 0.0, 0.0, 0.0] ! The
+                    ! diffusivity with the velocity scale with h [m2 s-1]
+  character(len=80) :: two(2) ! The two lines of options
+  integer :: K
+
+  two(1) = 'EPBL_EQD_DIFFUSIVITY_SHAPE = True' ; two(2) = 'EPBL_EQD_DIFFUSIVITY_VELOCITY = True'
+  call run_with("epbl_eqd_ref1", two, r, rd, 0.012, 0.5, bflux=-2.0e-8)
+  call check_rel(error, r%MLD1, MLD_v0, "reference equation discovery boundary layer depth [m]"//issue_eqdisc)
+  do K=1,nz+1
+    call check_real(error, r%Kd1(K), Kd_v0(K), thr=tol*maxval(Kd_v0), &
+                    more="reference equation discovery diffusivity [m2 s-1]"//issue_eqdisc)
+  enddo
+  two(2) = 'EPBL_EQD_DIFFUSIVITY_VELOCITY_H = True'
+  call run_with("epbl_eqd_ref2", two, r, rd, 0.012, 0.5, bflux=-2.0e-8)
+  call check_rel(error, r%MLD1, MLD_v0h, "reference equation discovery boundary layer depth with h [m]"//issue_eqdisc)
+  do K=1,nz+1
+    call check_real(error, r%Kd1(K), Kd_v0h(K), thr=tol*maxval(Kd_v0h), &
+                    more="reference equation discovery diffusivity with h [m2 s-1]"//issue_eqdisc)
+  enddo
+end subroutine test_eqdisc_reference
 
 end module MOM_energetic_PBL_driver_tests

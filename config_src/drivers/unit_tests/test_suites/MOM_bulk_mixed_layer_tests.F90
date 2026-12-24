@@ -24,6 +24,7 @@
 module MOM_bulk_mixed_layer_tests
 
 use, intrinsic :: ieee_arithmetic, only : ieee_is_nan
+use, intrinsic :: iso_fortran_env, only : int64
 use MOM_bulk_mixed_layer, only : bulkmixedlayer, bulkmixedlayer_init, bulkmixedlayer_CS
 use MOM_bulk_mixed_layer, only : convective_adjustment, sort_ML, EF4
 use MOM_entrain_diffusive_tests, only : ed_state, set_up_bulk_state, clean_up_state, set_bulk, restore_bulk
@@ -40,7 +41,7 @@ implicit none ; private
 
 public :: collect_tests
 public :: bml_case, set_up_case, tear_down_case, reset_case, set_ustar, set_heating, base_lines, dt_s, Rho0_mks, mstar
-public :: run_bml, check_result, count_inversions, set_water, g_mks, sal_of_rho, col_rho0
+public :: run_bml, check_result, count_inversions, set_water, g_mks, sal_of_rho, col_rho0, rand_next
 
 real, parameter :: dt_s = 1800.0     !< The time step used for the tests [s]
 real, parameter :: Cp_mks = 3992.0   !< The heat capacity used for the tests [J kg-1 degC-1]
@@ -87,6 +88,7 @@ subroutine collect_tests(tests)
     new_unittest("no forcing leaves a stable column alone", test_no_forcing), &
     new_unittest("wind entrainment follows the TKE budget", test_wind_entrainment), &
     new_unittest("cooling deepens the mixed layer by convection", test_convection), &
+    new_unittest("convection with velocities and the momentum bug", test_convection_momentum), &
     new_unittest("heating with wind gives the Monin-Obukhov depth", test_heating), &
     new_unittest("the minimum mixed layer depth", test_hmix_min), &
     new_unittest("buffer layers get at least their minimum thickness", test_buffer_layers), &
@@ -95,11 +97,13 @@ subroutine collect_tests(tests)
     new_unittest("ice shelf friction velocity", test_shelf_ustar), &
     new_unittest("a Coriolis parameter and the Ekman layer thickness", test_ekman), &
     new_unittest("river mixing adds turbulent kinetic energy", test_rivermix), &
+    new_unittest("the heat content of river runoff and calving", test_runoff_heat), &
     new_unittest("non-Boussinesq energetics", test_nonbous), &
     new_unittest("resorting the layers by density", test_resort), &
     new_unittest("limited buffer layer detrainment", test_limit_det), &
     new_unittest("a sweep of forcing strengths for every layering", test_sweep), &
     new_unittest("random surface regions and forcing conserve mass, heat and salt", test_random), &
+    new_unittest("one buffer layer does not detrain more than it holds (bug #130)", test_detrain_1_negative), &
     new_unittest("convective adjustment removes instabilities", test_convective_adjustment), &
     new_unittest("sorting of the mixed and buffer layers", test_sort_ml), &
     new_unittest("the integral of the TKE decay", test_ef4) ]
@@ -230,14 +234,19 @@ real function col_pe(fx, bc, i, j, before)
   enddo
 end function col_pe
 
-!> Set the friction velocity of column i (counted from 1 at the first computational point) in all rows [m s-1]
-subroutine set_ustar(fx, bc, i, ustar_mks)
+!> Set the friction velocity of column i (counted from 1 at the first computational point) in all rows [m s-1], and
+!! optionally the matching magnitude of the wind stress, Rho0 ustar^2, which a non-Boussinesq grid uses instead
+subroutine set_ustar(fx, bc, i, ustar_mks, tau)
   type(test_fixture_type), intent(in)    :: fx !< The model setup
   type(bml_case),          intent(inout) :: bc !< The case
   integer,                 intent(in)    :: i  !< The column, from 1
   real,                    intent(in)    :: ustar_mks !< The friction velocity [m s-1]
+  logical,       optional, intent(in)    :: tau !< If true, also set the magnitude of the wind stress
 
   bc%st%fluxes%ustar(fx%G%isc+i-1,:) = ustar_mks * fx%US%m_to_Z * fx%US%T_to_s
+  if (present(tau)) then ; if (tau) then
+    bc%st%fluxes%tau_mag(fx%G%isc+i-1,:) = fx%GV%Rho0 * (ustar_mks * fx%US%m_to_Z * fx%US%T_to_s)**2
+  endif ; endif
 end subroutine set_ustar
 
 !> Set the heating of column i so that it gains X [degC m] of heat over a time step, as a net heat flux
@@ -278,8 +287,9 @@ end function new_h
 !> Check the properties of the result that hold for any forcing: the thicknesses follow from the entrainments, they
 !! are not negative, the mass changes by the surface water flux ea(1), the entrainments are not negative apart from
 !! the surface flux, the mixed layers are uniform, and, with expected changes in the column integrals, the budgets
-!! of heat and salt.  The expectations are per column i = 1 to 4 and uniform in j.
-subroutine check_result(error, fx, bc, label, dmass, dheat, dsalt)
+!! of heat and salt.  The expectations are per column i = 1 to 4 and uniform in j.  With allow_negative the checks
+!! that the thicknesses and entrainments are not negative are left out.
+subroutine check_result(error, fx, bc, label, dmass, dheat, dsalt, allow_negative)
   type(error_type), allocatable, intent(inout) :: error !< Accumulated failures
   type(test_fixture_type),       intent(in)    :: fx    !< The model setup
   type(bml_case),                intent(in)    :: bc    !< The case, after the mixed layer step
@@ -289,12 +299,16 @@ subroutine check_result(error, fx, bc, label, dmass, dheat, dsalt)
                                                            !! column [degC m]
   real,    optional,             intent(in)    :: dsalt(:) !< The expected change of the integral of S of each
                                                            !! column [ppt m]
+  logical, optional,             intent(in)    :: allow_negative !< If true, do not check that the thicknesses
+                                                           !! and entrainments are not negative
   ! Local variables
   real :: err_h, err_m, err_T, err_S, err_ea, err_eb ! The largest errors [m], [degC m], [ppt m]
   real :: ea_min, eb_min, h_min, ml_spread ! The smallest values [m] and the difference between mixed layers [m]
   real :: m0, m1, T0s, T1s, S0s, S1s ! Column integrals of thickness, temperature and salinity [m], [degC m], [ppt m]
   integer :: i, j, k, nz, n
+  logical :: check_sign ! If true, check that the thicknesses and entrainments are not negative
 
+  check_sign = .true. ; if (present(allow_negative)) check_sign = .not.allow_negative
   nz = fx%GV%ke
   err_h = 0.0 ; err_m = 0.0 ; err_T = 0.0 ; err_S = 0.0 ; err_ea = 0.0 ; err_eb = 0.0
   ea_min = huge(ea_min) ; eb_min = huge(eb_min) ; h_min = huge(h_min) ; ml_spread = 0.0
@@ -326,9 +340,11 @@ subroutine check_result(error, fx, bc, label, dmass, dheat, dsalt)
   call check_real(error, err_h, 0.0, thr=1.0e-9, more=label//": thicknesses follow from ea and eb [m]")
   call check_real(error, err_m, 0.0, thr=1.0e-9, more=label//": the mass changes by the surface water flux [m]")
   call check_real(error, err_eb, 0.0, thr=1.0e-12, more=label//": nothing enters the bottom layer from below [m]")
-  call check(error, h_min >= 0.0, .true., more=label//": no layer has negative thickness")
-  call check(error, ea_min >= -1.0e-9, .true., more=label//": entrainment from above is not negative")
-  call check(error, eb_min >= -1.0e-9, .true., more=label//": entrainment from below is not negative")
+  if (check_sign) then
+    call check(error, h_min >= 0.0, .true., more=label//": no layer has negative thickness")
+    call check(error, ea_min >= -1.0e-9, .true., more=label//": entrainment from above is not negative")
+    call check(error, eb_min >= -1.0e-9, .true., more=label//": entrainment from below is not negative")
+  endif
   call check_real(error, ml_spread, 0.0, thr=1.0e-12, more=label//": the mixed layers have the same T and S")
   if (present(dmass)) call check_real(error, err_ea, 0.0, thr=1.0e-12, &
                                       more=label//": the surface water flux is the expected one [m]")
@@ -350,7 +366,7 @@ subroutine test_init_defaults(error)
   type(bml_case), target :: bc ! The case
   real :: ustar_min_expect ! The default minimum friction velocity [m s-1]
 
-  call test_fixture_init(fx, "bml_defaults", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_defaults", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 2, 2)
   call check(error, bc%CS%initialized, .true., more="the control structure is marked as initialized")
   call check(error, associated(bc%CS%diag), .true., more="the diagnostic handle is stored")
@@ -400,7 +416,7 @@ subroutine test_init_defaults(error)
   call test_fixture_end(fx)
 
   ! One buffer layer has a different default for the detrainment time and the minimum thickness.
-  call test_fixture_init(fx, "bml_defaults1", [ character(len=60) :: base_lines, 'HMIX_MIN = 8.0' ])
+  call test_fixture_init(fx, "bml_defaults1", ([ character(len=60) :: base_lines, 'HMIX_MIN = 8.0' ]))
   call set_up_case(fx, bc, 1, 1)
   call check_real(error, bc%CS%BL_detrain_time * fx%US%T_to_s, 30.0*86400.0, rel=.true., thr=1.0e-12, &
                   more="default BUFFER_LAY_DETRAIN_TIME with one buffer layer [s]")
@@ -417,7 +433,7 @@ subroutine test_init_params(error)
   type(test_fixture_type), target :: fx ! The model setup
   type(bml_case), target :: bc ! The case
 
-  call test_fixture_init(fx, "bml_params", [ character(len=60) :: base_lines, 'MSTAR = 1.5', 'NSTAR = 0.2', &
+  call test_fixture_init(fx, "bml_params", ([ character(len=60) :: base_lines, 'MSTAR = 1.5', 'NSTAR = 0.2', &
       'NSTAR2 = 0.3', 'TKE_DECAY = 3.0', 'VON_KARMAN_CONST = 0.4', 'HMIX_MIN = 5.0', 'LIMIT_BUFFER_DETRAIN = True', &
       'ALLOWED_DETRAIN_TEMP_CHG = 0.3', 'ALLOWED_DETRAIN_SALT_CHG = 0.05', 'ML_DT_DS_WEIGHT = 4.0', &
       'BUFFER_LAYER_EXTRAP_LIMIT = 0.5', 'BUFFER_LAYER_HMIN_THICK = 3.0', 'BUFFER_LAYER_HMIN_REL = 0.07', &
@@ -427,7 +443,7 @@ subroutine test_init_params(error)
       'CORRECT_ABSORPTION_DEPTH = True', 'DO_RIVERMIX = True', 'RIVERMIX_DEPTH = 10.0', &
       'BULKML_CONV_MOMENTUM_BUG = True', 'ABSORB_ALL_SW = True', 'BULK_RI_CONVECTIVE = 0.2', &
       'LIMIT_BUFFER_DET_DH_SFC = 0.4', 'LIMIT_BUFFER_DET_DH_BATHY = 0.1', 'USE_RIVER_HEAT_CONTENT = True', &
-      'USE_CALVING_HEAT_CONTENT = True' ])
+      'USE_CALVING_HEAT_CONTENT = True' ]))
   call set_up_case(fx, bc, 1, 2)
   call check(error, bc%CS%nkml, 1, more="one mixed layer")
   call check(error, bc%CS%nkbl, 2, more="two buffer layers")
@@ -477,23 +493,34 @@ subroutine test_init_params(error)
   call test_fixture_end(fx)
 end subroutine test_init_params
 
-!> Without mixed layers in the vertical grid the initialization only marks the structure as initialized and the
-!! mixed layer step returns at once, leaving the layers, the entrainments and the diagnosed depths alone.
+!> Without mixed layers in the vertical grid the initialization only marks the structure as initialized and stores
+!! the diagnostic handle and the clock, and returns before it reads any parameters, and the mixed layer step returns
+!! at once, leaving the layers, the entrainments and the diagnosed depths alone.  The parameters of the test turn on
+!! the river mixing, which a fresh control structure initialized without mixed layers must not pick up.
 subroutine test_inactive(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(bml_case), target :: bc ! The case
-  type(bulkmixedlayer_CS) :: CS_off ! The control structure of an inactive mixed layer
+  type(bulkmixedlayer_CS) :: CS_off ! A fresh control structure of an inactive mixed layer
   integer :: is, js
 
-  call test_fixture_init(fx, "bml_inactive", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_inactive", ([ character(len=60) :: base_lines, 'DO_RIVERMIX = True', &
+                                               'RIVERMIX_DEPTH = 10.0' ]))
   call set_up_case(fx, bc, 1, 1)
   is = fx%G%isc ; js = fx%G%jsc
-  call bulkmixedlayer_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS_off)
-  call check(error, CS_off%initialized, .true., more="the control structure is initialized")
+  call check(error, bc%CS%do_rivermix, .true., more="with a mixed layer the initialization reads DO_RIVERMIX")
+  call check_real(error, bc%CS%rivermix_depth * fx%GV%H_to_m, 10.0, rel=.true., thr=1.0e-12, &
+                  more="with a mixed layer the initialization reads RIVERMIX_DEPTH [m]")
   fx%GV%nkml = 0
   call bulkmixedlayer_init(fx%Time, fx%G, fx%GV, fx%US, fx%PF, fx%diag, CS_off)
   call check(error, CS_off%initialized, .true., more="the control structure is initialized without mixed layers")
+  call check(error, associated(CS_off%diag), .true., more="the diagnostic handle is stored without mixed layers")
+  call check(error, associated(CS_off%Time), .true., more="the clock is stored without mixed layers")
+  call check(error, CS_off%do_rivermix, .false., &
+             more="the initialization returns before it reads DO_RIVERMIX without mixed layers")
+  call check_real(error, CS_off%rivermix_depth, 0.0, thr=0.0, &
+                  more="the initialization returns before it reads RIVERMIX_DEPTH without mixed layers")
+  ! The step returns at once because GV%nkml < 1, even with the control structure of an active mixed layer.
   call set_ustar(fx, bc, 1, 0.05)
   call set_heating(fx, bc, 1, -200.0)
   bc%st%ea(:,:,:) = 0.0 ; bc%st%eb(:,:,:) = 0.0
@@ -526,7 +553,7 @@ subroutine test_no_forcing(error)
 
   do nkml=1,2 ; do nkbl=1,2
     write(lab, '("nkml=",i1,", nkbl=",i1)') nkml, nkbl
-    call test_fixture_init(fx, "bml_noforce_"//to_string(nkml)//to_string(nkbl), [ character(len=60) :: base_lines ])
+    call test_fixture_init(fx, "bml_noforce_"//to_string(nkml)//to_string(nkbl), ([ character(len=60) :: base_lines ]))
     call set_up_case(fx, bc, nkml, nkbl)
     is = fx%G%isc ; js = fx%G%jsc
     call run_bml(fx, bc)
@@ -574,7 +601,7 @@ subroutine test_wind_entrainment(error)
                    ! entrainment [m2 s-2], the expected salinity [ppt], the densities and the PE gain [kg m-3], [J m-2]
   integer :: i, is, js
 
-  call test_fixture_init(fx, "bml_wind", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_wind", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 1)
   is = fx%G%isc ; js = fx%G%jsc
   ustar = [0.01, 0.02, 0.03, 0.04]
@@ -589,7 +616,6 @@ subroutine test_wind_entrainment(error)
     tke = mstar * ustar(i)**3 * dt_s
     dRL = 0.5 * g_mks(fx) / Rho0_mks * layer_m * (rho2 - rho1)
     h_ent = tke / dRL
-    S_exp = (layer_m * bc%S0(is,js,1) + h_ent * bc%S0(is,js,2) / fx%GV%H_to_m) / (layer_m + h_ent)
     S_exp = (layer_m * (bc%S0(is,js,1) * fx%US%S_to_ppt) + h_ent * (bc%S0(is,js,2) * fx%US%S_to_ppt)) / &
             (layer_m + h_ent)
     call check_real(error, bc%Hml(is+i-1,js) * fx%GV%H_to_m, layer_m + h_ent, rel=.true., thr=1.0e-9, &
@@ -627,9 +653,8 @@ end subroutine test_wind_entrainment
 !!   X = 40: convection takes layer 1 (releasing 160 K) and stops, since 20 * 1034.0 + 0.2 * 40 < 20 * 1034.5; the
 !!       TKE of 0.15 * 160 K entrains 24 / 2 = 12 m of layer 2 (dRL = 2 K).
 !!   X = 100: convection takes layers 1 and 2 (400 K + 200 K), and the TKE of 90 K entrains 90 / 50 = 1.8 m of layer 3.
-!!   X = 300: convection takes layers 1 to 3 (1200 K + 1000 K + 0 K, since layer 3 is entrained by TKE), the TKE of
-!!       330 K
-!!       entrains layer 3 completely (using 200 K) and 130 / 40 = 3.25 m of layer 4.
+!!   X = 300: convection takes layers 1 to 3 (1200 K + 1000 K + 0 K, since layer 3 is entrained by TKE), the
+!!       TKE of 330 K entrains layer 3 completely (using 200 K) and 130 / 40 = 3.25 m of layer 4.
 subroutine test_convection(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -639,7 +664,7 @@ subroutine test_convection(error)
                    ! salinity integral and mixed layer temperature and salinity [kg m-2], [m], [ppt m], [degC], [ppt]
   integer :: i, k, is, js, nfull
 
-  call test_fixture_init(fx, "bml_convection", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_convection", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 1)
   is = fx%G%isc ; js = fx%G%jsc
   X = [0.0, 40.0, 100.0, 300.0]
@@ -677,11 +702,57 @@ subroutine test_convection(error)
   call test_fixture_end(fx)
 end subroutine test_convection
 
+!> Convection with velocities, without and with BULKML_CONV_MOMENTUM_BUG.  The columns are cooled by 300 degC m,
+!! which makes the mixed layer take the first three layers by convection (see test_convection), with a friction
+!! velocity of 0.02 m s-1 so that some of the kinetic energy of the shear at the base of the mixed layer is turned into
+!! TKE.  Column 1 is at rest, columns 2 and 4 move uniformly at 0.5 and 1 m s-1, and in column 3 only the first
+!! layer moves, at 0.5 m s-1.  The mixed layer only depends on the velocity differences, so without the bug columns 2
+!! and 4 have the mixed layer of the column at rest, while the shear of column 3 deepens its mixed layer.  The bug
+!! replaces the momentum of the mixed layer by that of the last layer it took in, so a uniform flow appears sheared and
+!! its mixed layer is deeper than without the bug, the more so the faster the flow, while the column at rest is not
+!! changed.  The velocities are meridional so that they can differ between the columns.
+subroutine test_convection_momentum(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(bml_case), target :: bc ! The case
+  real :: Hml(4,0:1) ! The mixed layer thickness of each column without and with the bug [m]
+  integer :: i, is, js, bug
+
+  do bug=0,1
+    call test_fixture_init(fx, "bml_convmom"//to_string(bug), ([ character(len=60) :: base_lines, &
+        'BULKML_CONV_MOMENTUM_BUG = '//trim(merge('True ', 'False', bug == 1)) ]))
+    call set_up_case(fx, bc, 1, 1)
+    is = fx%G%isc ; js = fx%G%jsc
+    do i=1,4 ; call set_heating(fx, bc, i, -300.0) ; call set_ustar(fx, bc, i, 0.02) ; enddo
+    bc%v(is+1,:,:) = 0.5 * fx%US%m_s_to_L_T
+    bc%v(is+2,:,1) = 0.5 * fx%US%m_s_to_L_T
+    bc%v(is+3,:,:) = 1.0 * fx%US%m_s_to_L_T
+    call run_bml(fx, bc)
+    call check_result(error, fx, bc, "momentum bug "//to_string(bug), dmass=[0.0, 0.0, 0.0, 0.0], &
+                      dheat=[-300.0, -300.0, -300.0, -300.0], dsalt=[0.0, 0.0, 0.0, 0.0])
+    do i=1,4 ; Hml(i,bug) = bc%Hml(is+i-1,js) * fx%GV%H_to_m ; enddo
+    call tear_down_case(fx, bc)
+    call test_fixture_end(fx)
+  enddo
+  call check(error, Hml(1,0) > 60.0, .true., more="the convection takes the first three layers")
+  call check_real(error, Hml(2,0), Hml(1,0), rel=.true., thr=1.0e-12, &
+                  more="without the bug the uniform flow of column 2 does not change the mixed layer [m]")
+  call check_real(error, Hml(4,0), Hml(1,0), rel=.true., thr=1.0e-12, &
+                  more="without the bug the uniform flow of column 4 does not change the mixed layer [m]")
+  call check(error, Hml(3,0) > Hml(1,0) + 0.01, .true., &
+             more="without the bug the shear of column 3 deepens the mixed layer")
+  call check_real(error, Hml(1,1), Hml(1,0), thr=0.0, more="the bug does not change the column at rest [m]")
+  call check(error, Hml(2,1) > Hml(1,1) + 0.01, .true., &
+             more="with the bug the uniform flow of column 2 deepens the mixed layer")
+  call check(error, Hml(4,1) > Hml(2,1) + 0.01, .true., &
+             more="with the bug the faster uniform flow of column 4 deepens the mixed layer more")
+end subroutine test_convection_momentum
+
 !> Heating of a column with wind.  The warmed mixed layer is lighter than the water below it, so the TKE of the wind
 !! can only entrain until the work against buoyancy uses it up, which gives the Monin-Obukhov depth of the mixed layer
 !! h = 2 Rho0 TKE / (g 0.2 X), with X [degC m] the heat gain, TKE = mstar ustar^3 dt and 0.2 kg m-3 degC-1 the thermal
 !! expansion of the equation of state.  The mixed layer then has the temperature T1 + X / h, and the rest of the first
-!! layer, which is a denser than the mixed layer, merges into the buffer layer below.  The columns here have
+!! layer, which is denser than the mixed layer, merges into the buffer layer below.  The columns here have
 !! (ustar, X) of (0.005, 0.0436), (0.005, 0.0872), (0.005, 0.1744) and (0.0025, 0.0436) for twice the heat gain and
 !! four times the heat gain (heat fluxes of 100, 200 and 400 W m-2).
 subroutine test_heating(error)
@@ -692,7 +763,7 @@ subroutine test_heating(error)
   real :: h_mo, h_bl, S_bl ! The Monin-Obukhov depth [m], the buffer layer thickness [m] and salinity [ppt]
   integer :: i, is, js
 
-  call test_fixture_init(fx, "bml_heating", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_heating", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 1)
   is = fx%G%isc ; js = fx%G%jsc
   ustar = [0.005, 0.005, 0.005, 0.0025]
@@ -736,7 +807,7 @@ subroutine test_hmix_min(error)
   real :: X ! The heat gain [degC m]
   integer :: is, js
 
-  call test_fixture_init(fx, "bml_hmixmin", [ character(len=60) :: base_lines, 'HMIX_MIN = 8.0' ])
+  call test_fixture_init(fx, "bml_hmixmin", ([ character(len=60) :: base_lines, 'HMIX_MIN = 8.0' ]))
   call set_up_case(fx, bc, 1, 1)
   is = fx%G%isc ; js = fx%G%jsc
   X = 100.0 * dt_s / (Rho0_mks * Cp_mks)
@@ -783,7 +854,7 @@ subroutine test_buffer_layers(error)
       hmin_thick = 5.0 ; cap_line(1) = 'BUFFER_LAYER_HMIN_THICK = 5.0'
       if (pass == 2) then ; hmin_thick = 2.0 ; cap_line(1) = 'BUFFER_LAYER_HMIN_THICK = 2.0' ; endif
       call test_fixture_init(fx, "bml_buffer_"//to_string(nkml)//to_string(nkbl)//to_string(pass), &
-                             [ character(len=60) :: base_lines, cap_line ])
+                             ([ character(len=60) :: base_lines, cap_line ]))
       call set_up_case(fx, bc, nkml, nkbl)
       is = fx%G%isc ; js = fx%G%jsc
       call set_heating(fx, bc, 1, -100.0)
@@ -845,7 +916,7 @@ subroutine test_budgets(error)
     do nkml=1,2 ; do nkbl=1,2
       write(lab, '("nkml=",i1,", nkbl=",i1,", aggregate ",i1)') nkml, nkbl, agg
       call test_fixture_init(fx, "bml_budget_"//to_string(nkml)//to_string(nkbl)//to_string(agg), &
-                             [ character(len=60) :: base_lines ])
+                             ([ character(len=60) :: base_lines ]))
       call set_up_case(fx, bc, nkml, nkbl)
       do i=1,4
         call set_heating(fx, bc, i, X(i))
@@ -866,26 +937,44 @@ end subroutine test_budgets
 !! too.  With ABSORB_ALL_SW all of the shortwave radiation is absorbed in the column, so that the column gains the whole
 !! heat flux, while without it what reaches the bottom of the column, exp(-100/30) of the penetrating part, is lost.
 !! Heating by penetrating radiation takes less TKE to mix than surface heating, so the mixed layer is deeper than
-!! with the same flux at the surface.
+!! with the same flux at the surface.  The radiation that gets through the mixed layer is only absorbed after the
+!! mixed layer thickness is found, so ABSORB_ALL_SW and CORRECT_ABSORPTION_DEPTH do not change the mixed layer
+!! thickness.  CORRECT_ABSORPTION_DEPTH moves the fraction
+!!   SWa = (tau + (tau + 2) exp(-tau) - 2) / ((tau + h_heat / 30) (1 - exp(-tau)))
+!! (but at most h_heat / (h_heat + h)) of the heat that each layer below the mixed layer absorbs into the h_heat of
+!! water above it, which starts as the mixed layer and grows by each layer, where tau = h / 30 is the optical depth of
+!! the layer of thickness h [m].  The mixed layer gets the part Hml / h_heat of what is moved from each layer.
+!! Passes 1 to 4 have the 4 combinations of ABSORB_ALL_SW and 1 or 2 mixed and buffer layers, and passes 5 and 6
+!! repeat passes 1 and 2 with CORRECT_ABSORPTION_DEPTH.  Finally, columns cooled by 0, 100, 200 and 300 degC m
+!! convect through the penetrating radiation, so that, without ABSORB_ALL_SW and CORRECT_ABSORPTION_DEPTH, the mixed
+!! layer of thickness Hml, made of water at 10 degC, gains the heat of the surface fluxes and the part
+!! 1 - exp(-Hml / 30) of the penetrating radiation.
 subroutine test_pen_sw(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(bml_case), target :: bc ! The case
-  real, allocatable :: Hml_sw(:) ! The mixed layer thicknesses with the shortwave radiation [m]
-  real :: sw, lw, heat_in, heat_lost, X_pen ! The shortwave and other fluxes [W m-2] and the heat flux in
-                   ! and lost through the bottom [degC m] and a heat gain [degC m]
-  integer :: pass, i, is, js, nkml, nkbl
+  real :: Hml_p(4,6), T1_p(4,6) ! The mixed layer thickness [m] and the temperature of the first layer [degC] of each
+                   ! column in each pass
+  real :: Hml_surf ! The mixed layer thickness of the third column with the same net heating at the surface [m]
+  real :: Hml_c ! The mixed layer thickness of a cooled column [m]
+  real :: sw, lw, heat_in, heat_lost ! The shortwave and other fluxes [W m-2] and the heat flux in and lost through
+                   ! the bottom [degC m]
+  real :: pen, h_heat, h_k, top, tau, SWa, heat_bnd, dT_up ! The penetrating heat flux at the top of a layer
+                   ! [degC m], the thickness heated above a layer [m], the thickness of the layer [m], the depth of
+                   ! its top in the initial column [m], its optical depth [nondim], the fraction of its heating that
+                   ! is moved up [nondim], the heat it absorbs [degC m] and the warming of the mixed layer [degC]
+  integer :: pass, i, k, is, js, nkml, nkbl
   character(len=60) :: lines(2) ! The parameters of this case
   character(len=24) :: lab ! A label for the case
 
   sw = 200.0 ; lw = -50.0
-  allocate(Hml_sw(8))
-  do pass=1,4
-    nkml = 1 ; nkbl = 1 ; if (pass >= 3) then ; nkml = 2 ; nkbl = 2 ; endif
+  do pass=1,6
+    nkml = 1 ; nkbl = 1 ; if ((pass == 3) .or. (pass == 4)) then ; nkml = 2 ; nkbl = 2 ; endif
     lines(1) = 'ABSORB_ALL_SW = True' ; if (mod(pass,2) == 0) lines(1) = 'ABSORB_ALL_SW = False'
     lines(2) = 'CORRECT_ABSORPTION_DEPTH = False'
+    if (pass >= 5) lines(2) = 'CORRECT_ABSORPTION_DEPTH = True'
     write(lab, '("shortwave pass ",i1)') pass
-    call test_fixture_init(fx, "bml_pensw_"//to_string(pass), [ character(len=60) :: base_lines, lines ])
+    call test_fixture_init(fx, "bml_pensw_"//to_string(pass), ([ character(len=60) :: base_lines, lines ]))
     call set_up_case(fx, bc, nkml, nkbl)
     is = fx%G%isc ; js = fx%G%jsc
     bc%st%fluxes%sw(:,:) = sw * fx%US%W_m2_to_QRZ_T
@@ -900,21 +989,70 @@ subroutine test_pen_sw(error)
                       dheat=[(heat_in - heat_lost, i=1,4)], dsalt=[0.0, 0.0, 0.0, 0.0])
     do i=1,4
       call check(error, bc%Hml(is+i-1,js) > 0.0, .true., more=trim(lab)//": there is a mixed layer")
+      Hml_p(i,pass) = bc%Hml(is+i-1,js) * fx%GV%H_to_m
+      T1_p(i,pass) = bc%st%tv%T(is+i-1,js,1) * fx%US%C_to_degC
     enddo
-    Hml_sw(2*(pass-1)+1) = bc%Hml(is+2,js) * fx%GV%H_to_m
     call tear_down_case(fx, bc)
     call test_fixture_end(fx)
   enddo
+  do i=1,4
+    call check_real(error, Hml_p(i,2), Hml_p(i,1), thr=0.0, &
+                    more="ABSORB_ALL_SW does not change the mixed layer, 1 mixed layer [m]")
+    call check_real(error, Hml_p(i,4), Hml_p(i,3), thr=0.0, &
+                    more="ABSORB_ALL_SW does not change the mixed layer, 2 mixed layers [m]")
+    call check_real(error, Hml_p(i,5), Hml_p(i,1), thr=0.0, &
+                    more="CORRECT_ABSORPTION_DEPTH does not change the mixed layer [m]")
+    call check_real(error, Hml_p(i,6), Hml_p(i,2), thr=0.0, &
+                    more="CORRECT_ABSORPTION_DEPTH does not change the mixed layer without ABSORB_ALL_SW [m]")
+    ! The warming of the mixed layer by the heat that CORRECT_ABSORPTION_DEPTH moves up from the layers below it,
+    ! which are what is left of the initial layers of 20 m below the mixed layer, as they are when they absorb.
+    pen = 0.6 * sw * dt_s / (Rho0_mks * Cp_mks) * exp(-Hml_p(i,1) / 30.0)
+    h_heat = Hml_p(i,1) ; dT_up = 0.0
+    do k=1,5
+      top = layer_m * real(k-1)
+      h_k = min(layer_m, max(0.0, (top + layer_m) - Hml_p(i,1)))
+      if (h_k <= 0.0) cycle
+      tau = h_k / 30.0
+      heat_bnd = pen * (1.0 - exp(-tau))
+      SWa = ((tau + (tau + 2.0)*exp(-tau)) - 2.0) / ((tau + h_heat / 30.0) * (1.0 - exp(-tau)))
+      SWa = min(SWa, h_heat / (h_heat + h_k))
+      dT_up = dT_up + (SWa * heat_bnd) / h_heat
+      pen = pen * exp(-tau) ; h_heat = h_heat + h_k
+    enddo
+    call check_real(error, T1_p(i,5) - T1_p(i,1), dT_up, rel=.true., thr=1.0e-8, &
+                    more="CORRECT_ABSORPTION_DEPTH warms the mixed layer by the heat moved up [degC]")
+    call check_real(error, T1_p(i,6) - T1_p(i,2), dT_up, rel=.true., thr=1.0e-8, &
+                    more="CORRECT_ABSORPTION_DEPTH warms the mixed layer without ABSORB_ALL_SW [degC]")
+  enddo
   ! The same net surface heating without any penetration, for comparison.
-  call test_fixture_init(fx, "bml_pensw_0", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_pensw_0", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 1)
+  is = fx%G%isc ; js = fx%G%jsc
   bc%st%fluxes%sw(:,:) = sw * fx%US%W_m2_to_QRZ_T
   bc%st%fluxes%lw(:,:) = lw * fx%US%W_m2_to_QRZ_T
   do i=1,4 ; call set_ustar(fx, bc, i, 0.005*real(i)) ; enddo
   call run_bml(fx, bc)
-  X_pen = bc%Hml(is+2,js) * fx%GV%H_to_m
-  call check(error, Hml_sw(1) > X_pen, .true., &
+  Hml_surf = bc%Hml(is+2,js) * fx%GV%H_to_m
+  call check(error, Hml_p(3,1) > Hml_surf, .true., &
              more="penetrating radiation gives a deeper mixed layer than surface heating")
+  call tear_down_case(fx, bc)
+  call test_fixture_end(fx)
+  ! Convection through the penetrating radiation.
+  call test_fixture_init(fx, "bml_pensw_conv", ([ character(len=60) :: base_lines, 'ABSORB_ALL_SW = False', &
+                                                 'CORRECT_ABSORPTION_DEPTH = False' ]))
+  call set_up_case(fx, bc, 1, 1)
+  is = fx%G%isc ; js = fx%G%jsc
+  bc%st%fluxes%sw(:,:) = sw * fx%US%W_m2_to_QRZ_T
+  bc%optics%sw_pen_band(1,:,:) = 0.6 * sw * fx%US%W_m2_to_QRZ_T
+  do i=1,4 ; call set_heating(fx, bc, i, -100.0*real(i-1)) ; enddo
+  call run_bml(fx, bc)
+  heat_in = sw * dt_s / (Rho0_mks * Cp_mks)
+  do i=1,4
+    Hml_c = bc%Hml(is+i-1,js) * fx%GV%H_to_m
+    call check_real(error, (bc%st%tv%T(is+i-1,js,1) * fx%US%C_to_degC - 10.0) * Hml_c, &
+                    (0.4*heat_in - 100.0*real(i-1)) + 0.6*heat_in * (1.0 - exp(-Hml_c / 30.0)), thr=1.0e-9, &
+                    more="the mixed layer gains the penetrating radiation absorbed over its thickness [degC m]")
+  enddo
   call tear_down_case(fx, bc)
   call test_fixture_end(fx)
 end subroutine test_pen_sw
@@ -930,7 +1068,7 @@ subroutine test_shelf_ustar(error)
                    ! the effective one [m s-1], the work per unit of entrainment [m2 s-2] and the entrainment [m]
   integer :: i, is, js
 
-  call test_fixture_init(fx, "bml_shelf", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_shelf", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 1, shelf=.true.)
   is = fx%G%isc ; js = fx%G%jsc
   frac = [0.0, 0.5, 1.0, 0.25]
@@ -971,8 +1109,8 @@ subroutine test_ekman(error)
   f0 = 1.0e-4
   ustar = [0.005, 0.01, 0.02, 0.04]
   do pass=1,2
-    call test_fixture_init(fx, "bml_ekman"//to_string(pass), [ character(len=60) :: base_lines, &
-        'RESOLVE_EKMAN = True', 'ML_OMEGA_FRAC = 0.5' ])
+    call test_fixture_init(fx, "bml_ekman"//to_string(pass), ([ character(len=60) :: base_lines, &
+        'RESOLVE_EKMAN = True', 'ML_OMEGA_FRAC = 0.5' ]))
     call set_up_case(fx, bc, 2, 1)
     is = fx%G%isc ; js = fx%G%jsc
     call save_shared_grid(fx, gcopy)
@@ -1023,8 +1161,8 @@ subroutine test_rivermix(error)
                    ! entrainment [m2 s-2], and the thickness of the mixed layer [m] and entrainment [m]
   integer :: is, js
 
-  call test_fixture_init(fx, "bml_rivermix", [ character(len=60) :: base_lines, 'DO_RIVERMIX = True', &
-      'RIVERMIX_DEPTH = 10.0' ])
+  call test_fixture_init(fx, "bml_rivermix", ([ character(len=60) :: base_lines, 'DO_RIVERMIX = True', &
+      'RIVERMIX_DEPTH = 10.0' ]))
   call set_up_case(fx, bc, 1, 1)
   is = fx%G%isc ; js = fx%G%jsc
   ! Make the salinity of the first layer positive, at the same density, with a warmer layer.
@@ -1057,7 +1195,7 @@ subroutine test_rivermix(error)
 
   ! Without river mixing the same runoff gives a mixed layer that is shallower by the river TKE over the work to
   ! entrain.
-  call test_fixture_init(fx, "bml_norivermix", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_norivermix", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 1)
   bc%st%tv%T(:,:,1) = 25.0 * fx%US%degC_to_C
   bc%st%tv%S(:,:,1) = S1 * fx%US%ppt_to_S
@@ -1071,6 +1209,46 @@ subroutine test_rivermix(error)
   call test_fixture_end(fx)
 end subroutine test_rivermix
 
+!> Liquid runoff and calving add water at the temperature of the first layer, 10 degC here, unless
+!! USE_RIVER_HEAT_CONTENT and USE_CALVING_HEAT_CONTENT give their heat content, which is set here to that of water at
+!! 2 degC and 4 degC.  Column 1 has liquid runoff, column 2 calving and column 3 both, at 0.01 kg m-2 s-1 each, and
+!! column 4 neither, and the 4 passes have the 4 combinations of the two flags.  The runoff adds 0.01 dt / Rho0 m of
+!! water each, without salt.
+subroutine test_runoff_heat(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(bml_case), target :: bc ! The case
+  real :: flux, dm, T_r, T_c, T_lr, T_fr ! The runoff [kg m-2 s-1], the water it adds [m], the temperatures of the
+                   ! river and calving water [degC] and the temperatures they enter with [degC]
+  real :: lrun(4), frun(4) ! The liquid and frozen runoff of each column [kg m-2 s-1]
+  integer :: pass, i, is
+  character(len=60) :: lines(2) ! The parameters of the case
+
+  flux = 0.01 ; T_r = 2.0 ; T_c = 4.0
+  dm = flux * dt_s / Rho0_mks
+  lrun = [flux, 0.0, flux, 0.0] ; frun = [0.0, flux, flux, 0.0]
+  do pass=0,3
+    lines(1) = 'USE_RIVER_HEAT_CONTENT = False' ; if (btest(pass,0)) lines(1) = 'USE_RIVER_HEAT_CONTENT = True'
+    lines(2) = 'USE_CALVING_HEAT_CONTENT = False' ; if (btest(pass,1)) lines(2) = 'USE_CALVING_HEAT_CONTENT = True'
+    call test_fixture_init(fx, "bml_runoff"//to_string(pass), ([ character(len=60) :: base_lines, lines ]))
+    call set_up_case(fx, bc, 1, 1)
+    is = fx%G%isc
+    do i=1,4
+      bc%st%fluxes%lrunoff(is+i-1,:) = lrun(i) * (fx%US%kg_m3_to_R * fx%US%m_to_Z * fx%US%T_to_s)
+      bc%st%fluxes%frunoff(is+i-1,:) = frun(i) * (fx%US%kg_m3_to_R * fx%US%m_to_Z * fx%US%T_to_s)
+      bc%st%fluxes%heat_content_lrunoff(is+i-1,:) = Cp_mks * lrun(i) * T_r * fx%US%W_m2_to_QRZ_T
+      bc%st%fluxes%heat_content_frunoff(is+i-1,:) = Cp_mks * frun(i) * T_c * fx%US%W_m2_to_QRZ_T
+    enddo
+    call run_bml(fx, bc)
+    T_lr = 10.0 ; if (btest(pass,0)) T_lr = T_r
+    T_fr = 10.0 ; if (btest(pass,1)) T_fr = T_c
+    call check_result(error, fx, bc, "runoff heat content "//to_string(pass), dmass=[dm, dm, 2.0*dm, 0.0], &
+                      dheat=[dm*T_lr, dm*T_fr, dm*(T_lr + T_fr), 0.0], dsalt=[0.0, 0.0, 0.0, 0.0])
+    call tear_down_case(fx, bc)
+    call test_fixture_end(fx)
+  enddo
+end subroutine test_runoff_heat
+
 !> With the non-Boussinesq energetics (BML_NONBOUSINESQ) the work against the stratification is
 !! g Rho0 h (1/R1 - 1/R2) / 2 in place of g h (R2 - R1) / (2 Rho0), so the wind entrains a little less, by the ratio
 !! (R1 R2) / Rho0^2.  The cooled and heated columns obey the same conservation laws.
@@ -1082,7 +1260,7 @@ subroutine test_nonbous(error)
                    ! [kg m-3], the work per unit entrainment [m2 s-2], the entrainment [m] and a heat gain [degC m]
   integer :: i, is, js
 
-  call test_fixture_init(fx, "bml_nonbous", [ character(len=60) :: base_lines, 'BML_NONBOUSINESQ = True' ])
+  call test_fixture_init(fx, "bml_nonbous", ([ character(len=60) :: base_lines, 'BML_NONBOUSINESQ = True' ]))
   call set_up_case(fx, bc, 1, 1)
   is = fx%G%isc ; js = fx%G%jsc
   call check(error, bc%CS%nonBous_energetics, .true., more="the non-Boussinesq energetics are used")
@@ -1109,81 +1287,133 @@ subroutine test_nonbous(error)
   call test_fixture_end(fx)
 end subroutine test_nonbous
 
+!> The forcing and the surface layers of the columns of test_resort: column 1 is stable with wind, column 2 is cooled
+!! by 100 degC m, column 3 has an inversion between the first two layers (1034.5 kg m-3 above 1034.0 kg m-3), and
+!! column 4 has an inversion between the last two of the mixed and buffer layers (1034.8 kg m-3 above 1034.2 kg m-3).
+subroutine set_resort_state(fx, bc)
+  type(test_fixture_type), intent(in)    :: fx !< The model setup
+  type(bml_case),          intent(inout) :: bc !< The case
+  integer :: k, is
+
+  is = fx%G%isc
+  call set_ustar(fx, bc, 1, 0.02) ; call set_ustar(fx, bc, 2, 0.01) ; call set_ustar(fx, bc, 3, 0.01)
+  call set_ustar(fx, bc, 4, 0.01)
+  call set_heating(fx, bc, 2, -100.0)
+  do k=1,fx%GV%ke
+    bc%st%tv%S(is+2,:,k) = bc%st%tv%S(is,:,k) ; bc%st%tv%S(is+3,:,k) = bc%st%tv%S(is,:,k)
+  enddo
+  bc%st%tv%S(is+2,:,1) = sal_of_rho(1034.5, 10.0) * fx%US%ppt_to_S
+  bc%st%tv%S(is+2,:,2) = sal_of_rho(1034.0, 10.0) * fx%US%ppt_to_S
+  bc%st%tv%S(is+3,:,bc%nkmb-1) = sal_of_rho(1034.8, 10.0) * fx%US%ppt_to_S
+  bc%st%tv%S(is+3,:,bc%nkmb) = sal_of_rho(1034.2, 10.0) * fx%US%ppt_to_S
+  bc%S0 = bc%st%tv%S
+end subroutine set_resort_state
+
 !> Resorting the surface layers by density instead of convective adjustment, with and without convective adjustment
-!! of the first layers before the sorting.  A stable column gives the same mixed layer as without resorting, and a
-!! column with an inversion, with the first layer denser than the second, is sorted: the mixed layer then holds the
-!! mixture that the instability makes, whichever way it is found.
+!! of the first ML_PRESORT_NK_CONV_ADJ layers before the sorting (see set_resort_state for the columns).  The stable
+!! column and the cooled column have the same mixed layer as without resorting.  Without the convective adjustment,
+!! the layers with an inversion are sorted rather than mixed, so the lightest layer, of 20 m, becomes the mixed layer
+!! and the wind entrains h_e = mstar ustar^3 dt / (g 20 dR / (2 Rho0)) of the next lighter layer, dR denser: dR is
+!! 0.5 kg m-3 in column 3, 0.6 kg m-3 in column 4 with 2 mixed and buffer layers, and 0.2 kg m-3 in column 4 with 4
+!! (the 1034.2 kg m-3 below the 1034.0 kg m-3 of the first layer).  The convective adjustment mixes an inversion that
+!! is within its reach (pairs of layers k1 < k with k1 at most nkmb and k at most ML_PRESORT_NK_CONV_ADJ) as the
+!! convection without resorting does, which gives the mixed layer of the column without resorting; the inversion of
+!! column 4 between layers 3 and 4 is beyond the reach of 3 layers, so with 3 it is sorted as without the
+!! adjustment.  In every case the thick layers are stably stratified from the first layer down.
 subroutine test_resort(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(bml_case), target :: bc, bc_ref ! The cases with and without resorting
-  integer :: pass, nkml, nkbl, i, k, is, js
+  integer :: pass, nkml, nkbl, nconv, i, k, is, js
   character(len=60) :: lines(2) ! The parameters of the case
   character(len=40) :: lab ! A label for the case
-  real :: Hml_res(2) ! The mixed layer thicknesses of the first two columns with resorting [H ~> m or kg m-2]
+  real :: Hml_res(4) ! The mixed layer thicknesses of the columns with resorting [m]
+  real :: dR(4) ! The density difference that the wind works against in the sorted columns [kg m-3]
+  real :: r_above ! The density of the thick layer above [kg m-3]
+  logical :: sorted(4) ! True for the columns whose inversion is sorted rather than mixed
 
-  do pass=1,4
+  do pass=1,5
     nkml = 1 ; nkbl = 1 ; if (pass >= 3) then ; nkml = 2 ; nkbl = 2 ; endif
+    nconv = 0
+    if (pass == 2) nconv = 3
+    if (pass == 4) nconv = 3
+    if (pass == 5) nconv = 4
     lines(1) = 'ML_RESORT = True'
-    lines(2) = 'ML_PRESORT_NK_CONV_ADJ = 0' ; if (mod(pass,2) == 0) lines(2) = 'ML_PRESORT_NK_CONV_ADJ = 3'
+    write(lines(2), '("ML_PRESORT_NK_CONV_ADJ = ",i1)') nconv
     write(lab, '("resort, pass ",i1)') pass
-    call test_fixture_init(fx, "bml_resort"//to_string(pass), [ character(len=60) :: base_lines, lines ])
+    call test_fixture_init(fx, "bml_resort"//to_string(pass), ([ character(len=60) :: base_lines, lines ]))
     call set_up_case(fx, bc, nkml, nkbl)
     is = fx%G%isc ; js = fx%G%jsc
-    ! Column 1 is stable with wind, column 2 is cooled, column 3 has an inversion between the first two layers, and
-    ! column 4 has an inversion between the last two of the mixed and buffer layers.
-    call set_ustar(fx, bc, 1, 0.02) ; call set_ustar(fx, bc, 2, 0.01) ; call set_ustar(fx, bc, 3, 0.01)
-    call set_ustar(fx, bc, 4, 0.01)
-    call set_heating(fx, bc, 2, -100.0)
-    do k=1,fx%GV%ke
-      bc%st%tv%S(is+2,:,k) = bc%st%tv%S(is,:,k) ; bc%st%tv%S(is+3,:,k) = bc%st%tv%S(is,:,k)
-    enddo
-    bc%st%tv%S(is+2,:,1) = sal_of_rho(1034.5, 10.0) * fx%US%ppt_to_S
-    bc%st%tv%S(is+2,:,2) = sal_of_rho(1034.0, 10.0) * fx%US%ppt_to_S
-    bc%st%tv%S(is+3,:,bc%nkmb-1) = sal_of_rho(1034.8, 10.0) * fx%US%ppt_to_S
-    bc%st%tv%S(is+3,:,bc%nkmb) = sal_of_rho(1034.2, 10.0) * fx%US%ppt_to_S
-    bc%S0 = bc%st%tv%S
+    call set_resort_state(fx, bc)
     call run_bml(fx, bc)
-    call check_result(error, fx, bc, trim(lab), dmass=[0.0, 0.0, 0.0, 0.0], dheat=[0.0, -100.0, 0.0, 0.0])
+    call check_result(error, fx, bc, trim(lab), dmass=[0.0, 0.0, 0.0, 0.0], dheat=[0.0, -100.0, 0.0, 0.0], &
+                      dsalt=[0.0, 0.0, 0.0, 0.0])
     do i=1,4
       call check(error, bc%Hml(is+i-1,js) > 0.0, .true., more=trim(lab)//": there is a mixed layer")
-      do k=bc%nkmb,fx%GV%ke-1
-        call check(error, col_rho(fx, bc, is+i-1, js, k) <= col_rho(fx, bc, is+i-1, js, k+1) + 1.0e-9, .true., &
-                   more=trim(lab)//": the layers below the mixed layers are stably stratified")
-      enddo
+      r_above = col_rho(fx, bc, is+i-1, js, 1)
+      do k=2,fx%GV%ke ; if (bc%st%h(is+i-1,js,k) * fx%GV%H_to_m > 1.0e-6) then
+        call check(error, col_rho(fx, bc, is+i-1, js, k) >= r_above - 1.0e-9, .true., &
+                   more=trim(lab)//": the thick layers are stably stratified from the first layer down")
+        r_above = col_rho(fx, bc, is+i-1, js, k)
+      endif ; enddo
+      Hml_res(i) = bc%Hml(is+i-1,js) * fx%GV%H_to_m
     enddo
-    Hml_res(1:2) = bc%Hml(is:is+1,js)
     call tear_down_case(fx, bc)
     call test_fixture_end(fx)
-    ! The stable column and the cooled column have the same mixed layers without resorting.
-    call test_fixture_init(fx, "bml_noresort"//to_string(pass), [ character(len=60) :: base_lines ])
+    sorted(:) = .false. ; dR(:) = 0.0
+    if (nconv == 0) then ; sorted(3:4) = .true. ; dR(3) = 0.5 ; dR(4) = 0.6 ; endif
+    if (nkml + nkbl == 4) dR(4) = 0.2
+    if ((nkml + nkbl == 4) .and. (nconv < 4)) sorted(4) = .true.
+    ! The same columns without resorting.
+    call test_fixture_init(fx, "bml_noresort"//to_string(pass), ([ character(len=60) :: base_lines ]))
     call set_up_case(fx, bc_ref, nkml, nkbl)
-    call set_ustar(fx, bc_ref, 1, 0.02) ; call set_ustar(fx, bc_ref, 2, 0.01)
-    call set_heating(fx, bc_ref, 2, -100.0)
+    call set_resort_state(fx, bc_ref)
     call run_bml(fx, bc_ref)
-    call check_real(error, Hml_res(1) * fx%GV%H_to_m, bc_ref%Hml(is,js) * fx%GV%H_to_m, rel=.true., thr=1.0e-9, &
-                    more=trim(lab)//": resorting gives the mixed layer of the stable column [m]")
-    call check_real(error, Hml_res(2) * fx%GV%H_to_m, bc_ref%Hml(is+1,js) * fx%GV%H_to_m, rel=.true., thr=1.0e-9, &
-                    more=trim(lab)//": resorting gives the mixed layer of the cooled column [m]")
+    do i=1,4
+      if (sorted(i)) then
+        call check_real(error, Hml_res(i), layer_m + mstar * 0.01**3 * dt_s / (0.5 * g_mks(fx) / Rho0_mks * &
+                        layer_m * dR(i)), rel=.true., thr=1.0e-9, &
+                        more=trim(lab)//": the wind mixed layer of the sorted column "//to_string(i)//" [m]")
+      else
+        call check_real(error, Hml_res(i), bc_ref%Hml(is+i-1,js) * fx%GV%H_to_m, rel=.true., thr=1.0e-9, &
+                        more=trim(lab)//": resorting gives the mixed layer of column "//to_string(i)// &
+                        " without resorting [m]")
+      endif
+    enddo
     call tear_down_case(fx, bc_ref)
     call test_fixture_end(fx)
   enddo
 end subroutine test_resort
 
 !> Limiting the detrainment from the buffer layers by the surface region thickness of the neighboring columns keeps
-!! conservation.
+!! conservation, and caps the detrainment.  The cap is max(0, Hsfc - H_nbr), with Hsfc the thickness of the mixed and
+!! buffer layers after the entrainment and
+!!   H_nbr = min(0.5 max(Hp_n), max(Hp_n - 0.2 min(Hs, Hs_n)))
+!! with the maxima over the 4 neighbors n of the column (those in j are the same column here) of their mixed and buffer
+!! layer thicknesses Hp_n and total thicknesses Hs_n at the start of the step.  The designed columns have one mixed
+!! layer of 20 m at Rt - 1.5 and 2 buffer layers at Rt - 0.6 and Rt - 0.2 kg m-3, with Rt = 1036.5 kg m-3 the target
+!! density of the first interior layer, of 5 m and 10 m, except in column 4, where they are 16 m and 30 m, under a
+!! heating of 10 degC m and a friction velocity of 0.02 m s-1.  Without the limit columns 1 to 3 detrain to 31 m of
+!! mixed and buffer layers.  With it, columns 1 and 3, next to column 4, have H_nbr = 0.5 * 66 = 33 m, so they keep
+!! exactly 33 m, while the detrainment of columns 2 (H_nbr = 17.5 m) and 4 (H_nbr = 33 m) is below their caps and is
+!! not changed.
 subroutine test_limit_det(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(bml_case), target :: bc ! The case
-  integer :: pass, nkml, nkbl, i, j, is, js
+  real :: hp(4), hs(4) ! The initial thickness of the mixed and buffer layers and of the whole column [m]
+  real :: hfin(4,0:1) ! The final thickness of the mixed and buffer layers without and with the limit [m]
+  real :: h_nbr(4) ! The thickness from the neighbors that limits the detrainment [m]
+  real :: Rt ! The target density of the first interior layer [kg m-3]
+  real :: h_b1, h_b2 ! The thicknesses of the buffer layers [m]
+  integer :: pass, nkml, nkbl, lim, i, j, k, ip, im, is, js
   character(len=40) :: lab ! A label for the case
 
   do pass=1,2
     nkml = 1 ; nkbl = pass
     write(lab, '("limit, nkbl=",i1)') nkbl
-    call test_fixture_init(fx, "bml_limit"//to_string(pass), [ character(len=60) :: base_lines, &
-        'LIMIT_BUFFER_DETRAIN = True' ])
+    call test_fixture_init(fx, "bml_limit"//to_string(pass), ([ character(len=60) :: base_lines, &
+        'LIMIT_BUFFER_DETRAIN = True' ]))
     call set_up_case(fx, bc, nkml, nkbl)
     is = fx%G%isc ; js = fx%G%jsc
     do i=1,4
@@ -1197,6 +1427,67 @@ subroutine test_limit_det(error)
     call tear_down_case(fx, bc)
     call test_fixture_end(fx)
   enddo
+
+  ! The designed columns, without and with the limit.
+  do lim=0,1
+    write(lab, '("designed limit ",i1)') lim
+    call test_fixture_init(fx, "bml_limit_d"//to_string(lim), ([ character(len=60) :: base_lines, &
+        'LIMIT_BUFFER_DETRAIN = '//trim(merge('True ', 'False', lim == 1)) ]))
+    call set_up_case(fx, bc, 1, 2)
+    is = fx%G%isc ; js = fx%G%jsc
+    Rt = fx%GV%Rlay(bc%nkmb+1) * fx%US%R_to_kg_m3
+    do i=1,4
+      h_b1 = 5.0 ; h_b2 = 10.0 ; if (i == 4) then ; h_b1 = 16.0 ; h_b2 = 30.0 ; endif
+      bc%st%h(is+i-1,:,1) = layer_m * fx%GV%m_to_H
+      bc%st%h(is+i-1,:,2) = h_b1 * fx%GV%m_to_H
+      bc%st%h(is+i-1,:,3) = h_b2 * fx%GV%m_to_H
+      bc%st%tv%S(is+i-1,:,1) = sal_of_rho(Rt - 1.5, 10.0) * fx%US%ppt_to_S
+      bc%st%tv%S(is+i-1,:,2) = sal_of_rho(Rt - 0.6, 10.0) * fx%US%ppt_to_S
+      bc%st%tv%S(is+i-1,:,3) = sal_of_rho(Rt - 0.2, 10.0) * fx%US%ppt_to_S
+      call set_ustar(fx, bc, i, 0.02) ; call set_heating(fx, bc, i, 10.0)
+    enddo
+    bc%h0 = bc%st%h ; bc%T0 = bc%st%tv%T ; bc%S0 = bc%st%tv%S
+    do i=1,4
+      hp(i) = 0.0 ; hs(i) = 0.0
+      do k=1,bc%nkmb ; hp(i) = hp(i) + bc%h0(is+i-1,js,k) * fx%GV%H_to_m ; enddo
+      do k=1,fx%GV%ke ; hs(i) = hs(i) + bc%h0(is+i-1,js,k) * fx%GV%H_to_m ; enddo
+    enddo
+    call run_bml(fx, bc)
+    call check_result(error, fx, bc, trim(lab), dmass=[0.0, 0.0, 0.0, 0.0], dheat=[10.0, 10.0, 10.0, 10.0], &
+                      dsalt=[0.0, 0.0, 0.0, 0.0])
+    do i=1,4
+      ! The neighbors in i are periodic, and those in j are the same column.
+      ip = mod(i,4) + 1 ; im = mod(i+2,4) + 1
+      h_nbr(i) = min(0.5 * max(hp(im), hp(ip), hp(i)), max(hp(im) - 0.2*min(hs(i), hs(im)), &
+                     hp(ip) - 0.2*min(hs(i), hs(ip)), hp(i) - 0.2*hs(i)))
+      hfin(i,lim) = 0.0
+      do k=1,bc%nkmb ; hfin(i,lim) = hfin(i,lim) + bc%st%h(is+i-1,js,k) * fx%GV%H_to_m ; enddo
+      do j=js+1,fx%G%jec
+        call check_real(error, sum(bc%st%h(is+i-1,j,1:bc%nkmb)) * fx%GV%H_to_m, hfin(i,lim), thr=0.0, &
+                        more=trim(lab)//": the rows of column "//to_string(i)//" are the same [m]")
+      enddo
+    enddo
+    call tear_down_case(fx, bc)
+    call test_fixture_end(fx)
+  enddo
+  call check_real(error, h_nbr(1), 33.0, rel=.true., thr=1.0e-12, more="H_nbr of column 1 is half of 66 m [m]")
+  call check_real(error, h_nbr(3), 33.0, rel=.true., thr=1.0e-12, more="H_nbr of column 3 is half of 66 m [m]")
+  do i=1,3
+    call check_real(error, hfin(i,0), 31.0, rel=.true., thr=1.0e-6, &
+                    more="without the limit column "//to_string(i)//" detrains to 31 m [m]")
+  enddo
+  call check(error, (hfin(1,0) < h_nbr(1)) .and. (hfin(3,0) < h_nbr(3)), .true., &
+             more="without the limit columns 1 and 3 detrain below H_nbr")
+  call check(error, (hfin(2,0) >= h_nbr(2)) .and. (hfin(4,0) >= h_nbr(4)), .true., &
+             more="without the limit columns 2 and 4 detrain less than their caps")
+  call check_real(error, hfin(1,1), h_nbr(1), rel=.true., thr=1.0e-12, &
+                  more="with the limit column 1 detrains only down to H_nbr [m]")
+  call check_real(error, hfin(3,1), h_nbr(3), rel=.true., thr=1.0e-12, &
+                  more="with the limit column 3 detrains only down to H_nbr [m]")
+  call check_real(error, hfin(2,1), hfin(2,0), rel=.true., thr=1.0e-12, &
+                  more="the limit does not change the detrainment of column 2, below its cap [m]")
+  call check_real(error, hfin(4,1), hfin(4,0), rel=.true., thr=1.0e-12, &
+                  more="the limit does not change the detrainment of column 4, below its cap [m]")
 end subroutine test_limit_det
 
 !> The number of density inversions between the thick layers (more than a micron) from the deepest of the mixed and
@@ -1226,6 +1517,7 @@ subroutine reset_case(fx, bc)
 
   bc%st%h(:,:,:) = bc%h0(:,:,:) ; bc%st%tv%T(:,:,:) = bc%T0(:,:,:) ; bc%st%tv%S(:,:,:) = bc%S0(:,:,:)
   bc%st%fluxes%lw(:,:) = 0.0 ; bc%st%fluxes%sw(:,:) = 0.0 ; bc%st%fluxes%ustar(:,:) = 0.0
+  bc%st%fluxes%tau_mag(:,:) = 0.0
   bc%optics%sw_pen_band(:,:,:) = 0.0
 end subroutine reset_case
 
@@ -1235,7 +1527,9 @@ end subroutine reset_case
 !! layers and the splitting of layers, whose results are not known in closed form, so the checks are the conservation
 !! of the mass, heat and salt of each column (with all of the shortwave radiation absorbed, the heat is that of the
 !! fluxes), the consistency of the thicknesses with the entrainments, that the layers are not negative, that the
-!! mixed layers are uniform, and that the layers below the mixed and buffer layers stay stably stratified.
+!! mixed layers are uniform, and that the layers below the mixed and buffer layers stay stably stratified.  The
+!! convective adjustment before the resorting acts on the state before the forcing, which is stable here, so
+!! ML_PRESORT_NK_CONV_ADJ (which must be given with ML_RESORT) is 0; test_resort and test_random exercise it.
 subroutine test_sweep(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1262,8 +1556,8 @@ subroutine test_sweep(error)
     do nkml=1,2 ; do nkbl=1,2
       write(lab, '("sweep ",i1,", nkml=",i1,", nkbl=",i1)') opt, nkml, nkbl
       call test_fixture_init(fx, "bml_sweep_"//to_string(opt)//to_string(nkml)//to_string(nkbl), &
-                             [ character(len=60) :: base_lines, lines, 'ABSORB_ALL_SW = True', &
-                               'ML_PRESORT_NK_CONV_ADJ = 1' ])
+                             ([ character(len=60) :: base_lines, lines, 'ABSORB_ALL_SW = True', &
+                               'ML_PRESORT_NK_CONV_ADJ = 0' ]))
       call set_up_case(fx, bc, nkml, nkbl)
       is = fx%G%isc ; js = fx%G%jsc
       n_neg = 0
@@ -1290,98 +1584,168 @@ end subroutine test_sweep
 
 !> The next number of a simple deterministic pseudo-random sequence, uniform in [0,1) [nondim]
 real function rand_next(state)
-  integer(kind=8), intent(inout) :: state !< The state of the generator
+  integer(int64), intent(inout) :: state !< The state of the generator
 
-  state = modulo(1103515245_8 * state + 12345_8, 2147483648_8)
+  state = modulo(1103515245_int64 * state + 12345_int64, 2147483648_int64)
   rand_next = real(state) / 2147483648.0
 end function rand_next
 
-!> Random states of the mixed and buffer layers (thicknesses, temperatures and densities, including water that is
-!! denser than the interior layers, and some massless layers) under random surface heat and shortwave fluxes, wind and
-!! water fluxes, for every combination of numbers of mixed and buffer layers and with and without resorting, the
-!! non-Boussinesq energetics and the limit on the detrainment.  The detrainment into the interior layers, the
-!! splitting of the buffer layers and the extrapolation of properties follow from these states, and are not known in
-!! closed form, but they must conserve the mass, heat and salt of every column, give thicknesses that follow from the
-!! entrainments, and leave no negative thicknesses.  The heat and salt are conserved (apart from the surface fluxes)
-!! except with resorting and with the limit on the detrainment from a single buffer layer, which are not checked here.
+!> Set a random state of the surface layers of column i (counted from 1), the same in all rows, and random forcing:
+!! thicknesses, temperatures and densities of the mixed and buffer layers, including water that is denser than the
+!! interior layers and some massless layers, random thicknesses of the interior layers, and random surface heat and
+!! shortwave fluxes, wind, and, with water, evaporation and precipitation.  The temperatures, of 18 to 30 degC, keep
+!! the salinities that give the densities with the linear equation of state positive (mixedlayer_detrain_2 limits
+!! the salinity of a buffer layer to be at least 0, which with a negative salinity detrains a negative thickness
+!! into the interior).  The expected changes of the column integrals of heat (for the case without water fluxes) and
+!! of mass are returned.
+subroutine set_random_column(fx, bc, i, seed, water, dheat, dmass)
+  type(test_fixture_type), intent(in)    :: fx    !< The model setup
+  type(bml_case),          intent(inout) :: bc    !< The case
+  integer,                 intent(in)    :: i     !< The column, from 1
+  integer(int64),          intent(inout) :: seed  !< The state of the random number generator
+  logical,                 intent(in)    :: water !< If true, add evaporation and precipitation
+  real,                    intent(out)   :: dheat !< The heat gain of the column without water fluxes [degC m]
+  real,                    intent(out)   :: dmass !< The mass gain of the column [m]
+  real :: rho, T1, h_k, X, sw, E, P ! The density [kg m-3], temperature [degC], thickness [m], heat gain [degC m],
+                   ! shortwave flux [W m-2], evaporation and precipitation [kg m-2 s-1]
+  integer :: k, is
+
+  is = fx%G%isc
+  do k=1,bc%nkmb
+    h_k = 1.0 + 39.0 * rand_next(seed)
+    if (rand_next(seed) < 0.1) h_k = 0.0
+    T1 = 18.0 + 12.0 * rand_next(seed)
+    rho = 1033.5 + 4.0 * rand_next(seed)
+    bc%st%h(is+i-1,:,k) = h_k * fx%GV%m_to_H
+    bc%st%tv%T(is+i-1,:,k) = T1 * fx%US%degC_to_C
+    bc%st%tv%S(is+i-1,:,k) = sal_of_rho(rho, T1) * fx%US%ppt_to_S
+  enddo
+  do k=bc%nkmb+1,fx%GV%ke
+    bc%st%h(is+i-1,:,k) = (5.0 + 25.0 * rand_next(seed)) * fx%GV%m_to_H
+  enddo
+  X = -200.0 + 400.0 * rand_next(seed) ; sw = 0.0 ; E = 0.0 ; P = 0.0
+  if (rand_next(seed) < 0.5) sw = 600.0 * rand_next(seed)
+  if (rand_next(seed) < 0.3) E = 0.03 * rand_next(seed)
+  if (rand_next(seed) < 0.3) P = 0.03 * rand_next(seed)
+  if (.not.water) then ; E = 0.0 ; P = 0.0 ; endif
+  if (rand_next(seed) < 0.3) X = 3.0 * X
+  call set_ustar(fx, bc, i, 0.1 * rand_next(seed)**2)
+  call set_heating(fx, bc, i, X)
+  call set_water(fx, bc, i, E, P)
+  bc%st%fluxes%sw(is+i-1,:) = sw * fx%US%W_m2_to_QRZ_T
+  bc%optics%sw_pen_band(1,is+i-1,:) = 0.6 * sw * fx%US%W_m2_to_QRZ_T
+  dheat = X + sw * dt_s / (Rho0_mks * Cp_mks)
+  dmass = (P - E) * dt_s / Rho0_mks
+end subroutine set_random_column
+
+!> Random states of the mixed and buffer layers and random forcing (see set_random_column), for every combination of
+!! numbers of mixed and buffer layers and with and without resorting, the non-Boussinesq energetics and the limit on
+!! the detrainment, and with resorting both without and with a convective adjustment of all of the mixed and buffer
+!! layers before the sorting.  The detrainment into the interior layers, the splitting of the buffer layers and the
+!! extrapolation of properties follow from these states, and are not known in closed form, but they must conserve the
+!! mass, heat and salt of every column, give thicknesses that follow from the entrainments, and leave no negative
+!! thicknesses.  The runs with the convective adjustment use a separate random sequence, so that the other runs keep
+!! their states.  Three known bugs are excluded by the configurations they occur in, with deliberate failing checks
+!! elsewhere (the states named here are those of the generator at the start of the pass):
+!!  - #130: with one buffer layer and the non-Boussinesq energetics, mixedlayer_detrain_1 can detrain more than the
+!!    buffer layer holds, which gives negative thicknesses, so the signs are not checked there.  Here, with resorting
+!!    and 1 mixed layer, pass 2 (state 686644093) gives -4.79 m in the bottom layer of column 4 (see
+!!    test_detrain_1_negative), and with 2 mixed layers, pass 4 (state 1228248532) gives -60.2 m in column 1.
+!!  - #131: with one buffer layer, LIMIT_BUFFER_DETRAIN does not conserve heat and salt, so they are not checked
+!!    there.  Here, with the limit alone and 1 mixed layer, pass 5 (state 1564472058) gives errors of 86.8 degC m and
+!!    0.018 ppt m in column 3.  See test_limit_det_one_buffer in MOM_bulk_mixed_layer_more_tests.
+!!  - #132: with one mixed layer and two buffer layers, mixedlayer_detrain_2 does not conserve heat and salt, so they
+!!    are not checked there.  Here, with resorting and the limit, pass 2 (state 16290141) gives errors of 5.98 degC m
+!!    and -0.665 ppt m in column 2, and with resorting alone, pass 8 (state 828633331) gives -0.140 ppt m in column 2.
+!!    See test_random_one_ml in MOM_bulk_mixed_layer_more_tests.
 subroutine test_random(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
   type(bml_case), target :: bc ! The case
-  integer(kind=8) :: seed ! The state of the random number generator
+  integer(int64) :: seed, seed_cv, seed_hold ! The states of the random number generators for the runs without and
+                   ! with the convective adjustment, and a saved state
   real :: dheat(4), dmass(4), dsalt(4) ! Expected changes of the column integrals [degC m], [m], [ppt m]
-  real :: rho, T1, h_k, X, sw, E, P ! Temporaries: the density [kg m-3], temperature [degC], thickness [m], heat gain
-                   ! [degC m], shortwave flux [W m-2], evaporation and precipitation [kg m-2 s-1]
-  integer :: opt, nkml, nkbl, pass, i, k, is, js, n_neg
+  integer :: opt, iconv, nkml, nkbl, pass, i
   logical :: conserve ! If true, check the conservation of heat and salt
+  logical :: signs ! If true, check that the thicknesses and entrainments are not negative
   logical :: water ! If true, the pass has evaporation and precipitation
-  character(len=60) :: lines(3) ! The parameters of the case
+  character(len=60) :: lines(4) ! The parameters of the case
   character(len=48) :: lab ! A label for the case
 
-  seed = 12345_8
-  do opt=0,7
-    if (btest(opt,0) .and. btest(opt,1)) cycle ! Resorting with the non-Boussinesq energetics gives negative thicknesses
+  seed = 12345_int64 ; seed_cv = 54321_int64
+  do opt=0,7 ; do iconv=0,1
+    if ((iconv == 1) .and. .not.btest(opt,0)) cycle ! The convective adjustment is only used with resorting.
     lines(1) = 'ML_RESORT = False' ; if (btest(opt,0)) lines(1) = 'ML_RESORT = True'
     lines(2) = 'BML_NONBOUSINESQ = False' ; if (btest(opt,1)) lines(2) = 'BML_NONBOUSINESQ = True'
     lines(3) = 'LIMIT_BUFFER_DETRAIN = False' ; if (btest(opt,2)) lines(3) = 'LIMIT_BUFFER_DETRAIN = True'
     do nkml=1,2 ; do nkbl=1,2
-      write(lab, '("random ",i1,", nkml=",i1,", nkbl=",i1)') opt, nkml, nkbl
-      call test_fixture_init(fx, "bml_random_"//to_string(opt)//to_string(nkml)//to_string(nkbl), &
-                             [ character(len=60) :: base_lines, lines, 'ABSORB_ALL_SW = True', &
-                               'ML_PRESORT_NK_CONV_ADJ = 1' ])
+      write(lines(4), '("ML_PRESORT_NK_CONV_ADJ = ",i1)') iconv * (nkml + nkbl)
+      write(lab, '("random ",i1,", presort ",i1,", nkml=",i1,", nkbl=",i1)') opt, iconv*(nkml+nkbl), nkml, nkbl
+      if (iconv == 1) then ; seed_hold = seed ; seed = seed_cv ; endif
+      call test_fixture_init(fx, "bml_random_"//to_string(opt)//to_string(iconv)//to_string(nkml)//to_string(nkbl), &
+                             ([ character(len=60) :: base_lines, lines, 'ABSORB_ALL_SW = True' ]))
       call set_up_case(fx, bc, nkml, nkbl)
-      is = fx%G%isc ; js = fx%G%jsc ; n_neg = 0
-      ! Resorting and, with one buffer layer, limiting the detrainment do not conserve heat and salt in these states.
-      conserve = .not.(btest(opt,0) .or. (btest(opt,2) .and. (nkbl == 1)))
+      signs = .not.(btest(opt,1) .and. (nkbl == 1))                         ! #130
+      conserve = .not.((btest(opt,2) .and. (nkbl == 1)) .or. &              ! #131
+                       ((nkml == 1) .and. (nkbl == 2)))                     ! #132
       do pass=1,12
         water = (pass > 6)
         call reset_case(fx, bc)
         bc%st%fluxes%evap(:,:) = 0.0 ; bc%st%fluxes%lprec(:,:) = 0.0
         do i=1,4
-          ! The state of the surface layers of the column i, the same in all rows, with a chance of a massless layer.
-          do k=1,bc%nkmb
-            h_k = 1.0 + 39.0 * rand_next(seed)
-            if (rand_next(seed) < 0.1) h_k = 0.0
-            T1 = 4.0 + 12.0 * rand_next(seed)
-            rho = 1033.5 + 4.0 * rand_next(seed)
-            bc%st%h(is+i-1,:,k) = h_k * fx%GV%m_to_H
-            bc%st%tv%T(is+i-1,:,k) = T1 * fx%US%degC_to_C
-            bc%st%tv%S(is+i-1,:,k) = sal_of_rho(rho, T1) * fx%US%ppt_to_S
-          enddo
-          do k=bc%nkmb+1,fx%GV%ke
-            bc%st%h(is+i-1,:,k) = (5.0 + 25.0 * rand_next(seed)) * fx%GV%m_to_H
-          enddo
-          X = -200.0 + 400.0 * rand_next(seed) ; sw = 0.0 ; E = 0.0 ; P = 0.0
-          if (rand_next(seed) < 0.5) sw = 600.0 * rand_next(seed)
-          if (rand_next(seed) < 0.3) E = 0.03 * rand_next(seed)
-          if (rand_next(seed) < 0.3) P = 0.03 * rand_next(seed)
-          if (.not.water) then ; E = 0.0 ; P = 0.0 ; endif
-          if (rand_next(seed) < 0.3) X = 3.0 * X
-          call set_ustar(fx, bc, i, 0.1 * rand_next(seed)**2)
-          call set_heating(fx, bc, i, X)
-          call set_water(fx, bc, i, E, P)
-          bc%st%fluxes%sw(is+i-1,:) = sw * fx%US%W_m2_to_QRZ_T
-          bc%optics%sw_pen_band(1,is+i-1,:) = 0.6 * sw * fx%US%W_m2_to_QRZ_T
-          dheat(i) = X + sw * dt_s / (Rho0_mks * Cp_mks)
-          dmass(i) = (P - E) * dt_s / Rho0_mks
+          call set_random_column(fx, bc, i, seed, water, dheat(i), dmass(i))
           dsalt(i) = 0.0
         enddo
         bc%h0 = bc%st%h ; bc%T0 = bc%st%tv%T ; bc%S0 = bc%st%tv%S
         call run_bml(fx, bc)
         if (.not.conserve) then
-          call check_result(error, fx, bc, trim(lab), dmass=dmass)
+          call check_result(error, fx, bc, trim(lab), dmass=dmass, allow_negative=.not.signs)
         elseif (water) then
           ! The heat that the water fluxes carry depends on the temperatures of the layers they come from.
-          call check_result(error, fx, bc, trim(lab)//", with water fluxes", dmass=dmass, dsalt=dsalt)
+          call check_result(error, fx, bc, trim(lab)//", with water fluxes", dmass=dmass, dsalt=dsalt, &
+                            allow_negative=.not.signs)
         else
-          call check_result(error, fx, bc, trim(lab), dmass=dmass, dsalt=dsalt, dheat=dheat)
+          call check_result(error, fx, bc, trim(lab), dmass=dmass, dsalt=dsalt, dheat=dheat, &
+                            allow_negative=.not.signs)
         endif
       enddo
       call tear_down_case(fx, bc)
       call test_fixture_end(fx)
+      if (iconv == 1) then ; seed_cv = seed ; seed = seed_hold ; endif
     enddo ; enddo
-  enddo
+  enddo ; enddo
 end subroutine test_random
+
+!> With one buffer layer and the non-Boussinesq energetics, mixedlayer_detrain_1 detrains more than the buffer layer
+!! holds into the bottom layer when the buffer layer is denser than the target density of the bottom layer (#130).
+!! The state is that of pass 2 of test_random with resorting, the non-Boussinesq energetics, 1 mixed layer and 1
+!! buffer layer, from the generator state 686644093.  In column 4 the mixed layer is 33.31 m at 28.83 degC and
+!! 1037.084 kg m-3, the buffer layer 6.30 m at 25.63 degC and 1034.070 kg m-3, and the interior layers 16.46 m,
+!! 19.41 m and 21.87 m, under a heat gain of -185.39 degC m, 262.94 W m-2 of shortwave radiation and a friction
+!! velocity of 2.818e-3 m s-1.  The step gives the bottom layer a thickness of -4.79 m.  This check fails until #130
+!! is fixed.
+subroutine test_detrain_1_negative(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx ! The model setup
+  type(bml_case), target :: bc ! The case
+  integer(int64) :: seed ! The state of the random number generator
+  real :: dheat(4), dmass(4) ! Expected changes of the column integrals [degC m], [m]
+  integer :: i
+
+  call test_fixture_init(fx, "bml_detrain1_negative", ([ character(len=60) :: base_lines, 'ML_RESORT = True', &
+                         'BML_NONBOUSINESQ = True', 'ML_PRESORT_NK_CONV_ADJ = 0', 'ABSORB_ALL_SW = True' ]))
+  call set_up_case(fx, bc, 1, 1)
+  call reset_case(fx, bc)
+  bc%st%fluxes%evap(:,:) = 0.0 ; bc%st%fluxes%lprec(:,:) = 0.0
+  seed = 686644093_int64
+  do i=1,4 ; call set_random_column(fx, bc, i, seed, .false., dheat(i), dmass(i)) ; enddo
+  bc%h0 = bc%st%h ; bc%T0 = bc%st%tv%T ; bc%S0 = bc%st%tv%S
+  call run_bml(fx, bc)
+  call check(error, minval(bc%st%h(fx%G%isc+3,fx%G%jsc,:)) >= 0.0, .true., &
+             more="one buffer layer does not detrain more than it holds, leaving no negative thickness (bug #130)")
+  call tear_down_case(fx, bc)
+  call test_fixture_end(fx)
+end subroutine test_detrain_1_negative
 
 ! ----------------------------------------------------------------------------------------------------------------
 !  Internal routines
@@ -1394,6 +1758,17 @@ end subroutine test_random
 !! g h_ent (R_tot - h R2) / (2 Rho0) times NSTAR2 with R_tot = 10350, which is 10 * 10 K * 0.15 in terms of K = g / (2
 !! Rho0), and the loss of mean kinetic energy, from 0.5 * 10 * 0.2^2 to 0.5 * 20 * 0.1^2, times the bulk Richardson
 !! number, goes into dKE_CA.
+!!   With nz_conv = 2 only the first two layers are adjusted: a column of 1035, 1034 and 1033.5 kg m-3 has its first
+!! two layers mixed, and the lighter third layer is left alone, and a column of 1034, 1035 and 1034.5 kg m-3, with its
+!! instability between layers 2 and 3, is not changed.
+!!   The released energy (cTKE) and the kinetic energy lost (dKE_CA) of a layer that is entrained into the layer above
+!! are carried up with it when the entrained layer is above the deepest of the mixed and buffer layers (k < nkmb).
+!! With 10 m layers of 1035, 1034.2 and 1034 kg m-3 above a stable interior and velocities of 0.2, 0.1 and
+!! -0.1 m s-1, layer 2 first takes layer 3 (cTKE(2) = 10 K 2 NSTAR2 = 3 K, and the kinetic energy of 0.1 m3 s-2 is
+!! lost), then layer 1 takes the 20 m of layer 2 at 1034.1 kg m-3 (20 K 9 NSTAR2 = 27 K, and 0.4/3 m3 s-2 is lost).
+!! With 1 mixed and 2 buffer layers (nkmb = 3) layer 2 is above nkmb, so cTKE(1) = 30 K and dKE_CA(1) is the bulk
+!! Richardson number times 0.1 + 0.4/3 m3 s-2, while with 1 buffer layer (nkmb = 2) layer 2 is the deepest buffer
+!! layer, so cTKE(1) = 27 K and dKE_CA(1) is the bulk Richardson number times 0.4/3 m3 s-2.
 subroutine test_convective_adjustment(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1403,14 +1778,17 @@ subroutine test_convective_adjustment(error)
   real :: rho_set(5) = [1035.0, 1034.0, 1036.0, 1036.5, 1037.0] ! The layer densities [kg m-3]
   real :: rho_mean, Kg, u_new, ke_loss ! The mean density [kg m-3], g / (2 Rho0) [m4 s-2 kg-1], the mean velocity
                    ! [m s-1] and the loss of mean kinetic energy [H L2 T-2 ~> m3 s-2]
+  real :: ke_loss2 ! The loss of mean kinetic energy when layer 2 takes layer 3 [H L2 T-2 ~> m3 s-2]
+  real :: cTKE_to_mks ! The conversion of cTKE to [m3 s-2] from [H Z2 T-2 ~> m3 s-2 or J m-2]
+  real :: rho_col(5,2) ! The layer densities of two columns [kg m-3]
   integer :: i, k, is, js, isd, ied, nz, ntest
 
-  call test_fixture_init(fx, "bml_convadj", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_convadj", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 2)
   is = fx%G%isc ; js = fx%G%jsc ; isd = fx%G%isd ; ied = fx%G%ied ; nz = fx%GV%ke
   allocate(h(isd:ied,0:nz), T(isd:ied,0:nz), S(isd:ied,0:nz), R0(isd:ied,0:nz), SpV0(isd:ied,0:nz), Rcv(isd:ied,0:nz))
   allocate(u(isd:ied,nz), v(isd:ied,nz), eps(isd:ied,nz), d_eb(isd:ied,nz), dKE_CA(isd:ied,nz), cTKE(isd:ied,nz))
-  do ntest=1,2
+  do ntest=1,4
     h(:,:) = 10.0 * fx%GV%m_to_H ; T(:,:) = 10.0 * fx%US%degC_to_C
     S(:,:) = 0.0 ; u(:,:) = 0.0 ; v(:,:) = 0.0 ; eps(:,:) = 0.0 ; d_eb(:,:) = 0.0 ; dKE_CA(:,:) = 1.0 ; cTKE(:,:) = 1.0
     h(:,0) = 0.0 ; eps(:,4:nz) = fx%GV%Angstrom_H
@@ -1451,13 +1829,70 @@ subroutine test_convective_adjustment(error)
                 (0.1 * fx%US%m_s_to_L_T)**2
       call check_real(error, dKE_CA(is,1), bc%CS%bulk_Ri_convective * ke_loss, rel=.true., thr=1.0e-12, &
                       more="the mean kinetic energy lost in mixing, times BULK_RI_CONVECTIVE")
-    else
+    elseif (ntest == 2) then
+      ! Column is has an instability between layers 1 and 2, with a lighter layer 3, and column is+1 has an
+      ! instability between layers 2 and 3.
+      rho_col(:,1) = [1035.0, 1034.0, 1033.5, 1036.5, 1037.0]
+      rho_col(:,2) = [1034.0, 1035.0, 1034.5, 1036.5, 1037.0]
+      do i=1,2 ; do k=1,nz
+        S(is+i-1,k) = sal_of_rho(rho_col(k,i), 10.0) * fx%US%ppt_to_S
+        R0(is+i-1,k) = rho_col(k,i) * fx%US%kg_m3_to_R
+        Rcv(is+i-1,k) = R0(is+i-1,k) ; SpV0(is+i-1,k) = 1.0 / R0(is+i-1,k)
+      enddo ; enddo
       call convective_adjustment(h, u, v, R0, SpV0, Rcv, T, S, eps, d_eb, dKE_CA, cTKE, js, fx%G, fx%GV, fx%US, &
-                                 bc%CS, nz_conv=1)
-      call check_real(error, maxval(abs(d_eb)) * fx%GV%H_to_m, 0.0, thr=0.0, &
-                      more="adjusting only the first layer does nothing")
-      call check_real(error, h(is,2) * fx%GV%H_to_m, 10.0, rel=.true., thr=1.0e-12, &
-                      more="the layers are not changed [m]")
+                                 bc%CS, nz_conv=2)
+      call check_real(error, h(is,1) * fx%GV%H_to_m, 20.0, rel=.true., thr=1.0e-12, &
+                      more="adjusting two layers mixes the first two [m]")
+      call check_real(error, h(is,2) * fx%GV%H_to_m, 0.0, thr=1.0e-12, &
+                      more="adjusting two layers empties the second [m]")
+      call check_real(error, h(is,3) * fx%GV%H_to_m, 10.0, rel=.true., thr=1.0e-12, &
+                      more="adjusting two layers leaves the lighter third layer alone [m]")
+      call check_real(error, R0(is,1) * fx%US%R_to_kg_m3, 1034.5, rel=.true., thr=1.0e-12, &
+                      more="adjusting two layers gives the mean of the first two [kg m-3]")
+      call check_real(error, maxval(abs(d_eb(is+1,:))) * fx%GV%H_to_m, 0.0, thr=0.0, &
+                      more="adjusting two layers does not reach an instability between layers 2 and 3 [m]")
+      call check_real(error, h(is+1,2) * fx%GV%H_to_m, 10.0, rel=.true., thr=1.0e-12, &
+                      more="adjusting two layers leaves layer 2 above the instability alone [m]")
+    else
+      ! The carrying up of the released energy and the lost kinetic energy, with nkmb = 3 and then nkmb = 2.
+      rho_col(:,1) = [1035.0, 1034.2, 1034.0, 1036.0, 1036.5]
+      do k=1,nz
+        S(:,k) = sal_of_rho(rho_col(k,1), 10.0) * fx%US%ppt_to_S
+        R0(:,k) = rho_col(k,1) * fx%US%kg_m3_to_R
+        Rcv(:,k) = R0(:,k) ; SpV0(:,k) = 1.0 / R0(:,k)
+      enddo
+      u(:,1) = 0.2 * fx%US%m_s_to_L_T ; u(:,2) = 0.1 * fx%US%m_s_to_L_T ; u(:,3) = -0.1 * fx%US%m_s_to_L_T
+      if (ntest == 4) bc%CS%nkbl = 1
+      call convective_adjustment(h, u, v, R0, SpV0, Rcv, T, S, eps, d_eb, dKE_CA, cTKE, js, fx%G, fx%GV, fx%US, bc%CS)
+      bc%CS%nkbl = 2
+      Kg = 0.5 * g_mks(fx) / Rho0_mks
+      cTKE_to_mks = fx%GV%H_to_m * fx%US%Z_to_m**2 * fx%US%s_to_T**2
+      call check_real(error, h(is,1) * fx%GV%H_to_m, 30.0, rel=.true., thr=1.0e-12, &
+                      more="the first layer takes layers 2 and 3 [m]")
+      call check_real(error, (h(is,2) + h(is,3)) * fx%GV%H_to_m, 0.0, thr=1.0e-12, &
+                      more="layers 2 and 3 are emptied [m]")
+      call check_real(error, h(is,4) * fx%GV%H_to_m, 10.0, rel=.true., thr=1.0e-12, &
+                      more="the stable interior is not changed [m]")
+      call check_real(error, R0(is,1) * fx%US%R_to_kg_m3, 1034.4, rel=.true., thr=1.0e-12, &
+                      more="the density of the mixture of the three layers [kg m-3]")
+      call check_real(error, cTKE(is,2) * cTKE_to_mks, 3.0 * Kg, rel=.true., thr=1.0e-12, &
+                      more="the energy released when layer 2 takes layer 3 [m3 s-2]")
+      ke_loss2 = 0.5 * (10.0 * fx%GV%m_to_H) * (0.1 * fx%US%m_s_to_L_T)**2 * 2.0
+      ke_loss = 0.5 * (10.0 * fx%GV%m_to_H) * (0.2 * fx%US%m_s_to_L_T)**2 - 0.5 * (30.0 * fx%GV%m_to_H) * &
+                (0.2 * fx%US%m_s_to_L_T / 3.0)**2
+      call check_real(error, dKE_CA(is,2), bc%CS%bulk_Ri_convective * ke_loss2, rel=.true., thr=1.0e-12, &
+                      more="the mean kinetic energy lost when layer 2 takes layer 3")
+      if (ntest == 3) then
+        call check_real(error, cTKE(is,1) * cTKE_to_mks, 30.0 * Kg, rel=.true., thr=1.0e-12, &
+                        more="nkmb = 3: the energy released by layer 2 is carried up into layer 1 [m3 s-2]")
+        call check_real(error, dKE_CA(is,1), bc%CS%bulk_Ri_convective * (ke_loss + ke_loss2), rel=.true., &
+                        thr=1.0e-12, more="nkmb = 3: the kinetic energy lost by layer 2 is carried up into layer 1")
+      else
+        call check_real(error, cTKE(is,1) * cTKE_to_mks, 27.0 * Kg, rel=.true., thr=1.0e-12, &
+                        more="nkmb = 2: the energy released by the deepest buffer layer is not carried up [m3 s-2]")
+        call check_real(error, dKE_CA(is,1), bc%CS%bulk_Ri_convective * ke_loss, rel=.true., thr=1.0e-12, &
+                        more="nkmb = 2: the kinetic energy lost by the deepest buffer layer is not carried up")
+      endif
     endif
   enddo
   call tear_down_case(fx, bc)
@@ -1465,7 +1900,7 @@ subroutine test_convective_adjustment(error)
 end subroutine test_convective_adjustment
 
 !> Sorting of the mixed and buffer layers by increasing density gives the order of the layers, leaving out the layers
-!! that are massless (thinner than eps).
+!! that are massless (no thicker than eps, which is 0 for the mixed and buffer layers and an Angstrom below them).
 subroutine test_sort_ml(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx ! The model setup
@@ -1475,7 +1910,7 @@ subroutine test_sort_ml(error)
   integer, allocatable :: ksort(:,:) ! The sorted order of the layers
   integer :: i, k, is, js, isd, ied, nz, pass
 
-  call test_fixture_init(fx, "bml_sort", [ character(len=60) :: base_lines ])
+  call test_fixture_init(fx, "bml_sort", ([ character(len=60) :: base_lines ]))
   call set_up_case(fx, bc, 1, 2)
   is = fx%G%isc ; js = fx%G%jsc ; isd = fx%G%isd ; ied = fx%G%ied ; nz = fx%GV%ke
   allocate(h(isd:ied,0:nz), R0(isd:ied,0:nz), SpV0(isd:ied,0:nz), eps(isd:ied,nz), ksort(isd:ied,nz))
@@ -1483,19 +1918,22 @@ subroutine test_sort_ml(error)
     h(:,:) = 10.0 * fx%GV%m_to_H ; h(:,0) = 0.0
     eps(:,:) = 0.0 ; eps(:,4:nz) = fx%GV%Angstrom_H
     ! Column is: three mixed and buffer layers out of order, then a stable interior; column is+1 has a massless
-    ! second layer, column is+2 is in order, and column is+3 has the interior layers out of order.
+    ! second layer, column is+2 is in order with an interior layer of exactly eps and one of 1.5 eps, and column
+    ! is+3 has the interior layers out of order.
     R0(is,1:nz) = [1035.0, 1034.0, 1034.5, 1036.0, 1037.0]
     R0(is+1,1:nz) = [1035.0, 1034.0, 1034.5, 1036.0, 1037.0]
     R0(is+2,1:nz) = [1034.0, 1034.5, 1035.0, 1036.0, 1037.0]
     R0(is+3,1:nz) = [1034.5, 1034.0, 1035.0, 1037.0, 1036.0]
     h(is+1,2) = 0.0
+    h(is+2,4) = eps(is+2,4) ; h(is+2,5) = 1.5 * eps(is+2,5)
     R0(:,1:nz) = R0(:,1:nz) * fx%US%kg_m3_to_R
     SpV0(:,1:nz) = 1.0 / R0(:,1:nz)
     bc%CS%nonBous_energetics = (pass == 2)
     call sort_ML(h, R0, SpV0, eps, fx%G, fx%GV, bc%CS, ksort)
     call check_int_array(error, ksort(is,:), [2, 3, 1, 4, 5], more="layers 1 to 3 are sorted by density")
     call check_int_array(error, ksort(is+1,:), [3, 1, 4, 5, -1], more="the massless layer is left out")
-    call check_int_array(error, ksort(is+2,:), [1, 2, 3, 4, 5], more="layers in order stay in order")
+    call check_int_array(error, ksort(is+2,:), [1, 2, 3, 5, -1], &
+                         more="layers in order stay in order, without a layer of eps but with one of 1.5 eps")
     ! The layers below the buffer layers are assumed to be sorted, so they are taken in order.
     call check_int_array(error, ksort(is+3,:), [2, 1, 3, 4, 5], more="layers below the buffer layers are not sorted")
   enddo
@@ -1510,6 +1948,7 @@ subroutine test_ef4(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   real :: Ht, En, I_L, dR, ef, ef_p, ef_m, dEn ! The thickness, entrainment, inverse decay scale, the derivative
                    ! and values of EF4 [m], [m], [m-1], [m-2], [m-1]
+  integer :: n
 
   Ht = 20.0 ; En = 5.0
   ef = EF4(Ht, En, 0.0, dR)
@@ -1517,7 +1956,8 @@ subroutine test_ef4(error)
   call check_real(error, dR, 1.0 / (Ht + En)**2, rel=.true., thr=1.0e-14, more="its derivative without decay")
   ef = EF4(Ht, En, 0.0)
   call check_real(error, ef, En / ((Ht + En) * Ht), rel=.true., thr=1.0e-14, more="EF4 without the derivative")
-  do I_L = 0.01, 0.2, 0.05
+  do n=0,3
+    I_L = 0.01 + 0.05*real(n)
     ef = EF4(Ht, En, I_L, dR)
     dEn = 1.0e-4
     ef_p = EF4(Ht, En + dEn, I_L) ; ef_m = EF4(Ht, En - dEn, I_L)
@@ -1527,5 +1967,6 @@ subroutine test_ef4(error)
     call check(error, ef > 0.0, .true., more="EF4 is positive")
   enddo
 end subroutine test_ef4
+
 
 end module MOM_bulk_mixed_layer_tests

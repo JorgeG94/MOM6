@@ -2,7 +2,8 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
-!> Driver for the unit test of the diagnostics of the surface wave interface.
+!> Driver for the unit test of the diagnostics of the surface wave interface, which are written to a file and
+!! read back.  La_turbulent is not requested (#37).
 program test_MOM_wave_interface_diags
 
 use MOM_wave_interface_tests, only : collect_diag_tests

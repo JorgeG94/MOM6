@@ -3,6 +3,15 @@
 ! SPDX-License-Identifier: Apache-2.0
 
 !> Unit tests for log_repro
+!!
+!! log_repro is meant to give the same bits on every platform.  test_log_golden_wide and test_log_golden_near_one
+!! check the bit patterns of its results over two grids of 100000 inputs (the grids of the optional value dump)
+!! against checksums of the results of a build without FMA contraction, which are the same at -O0 and -O2.  The
+!! table path is not affected by FMA contraction, but the compensated polynomial of the near-one path is: with
+!! gfortran -O2 -mfma (or -march=native on a processor with FMA) 16 of the 100000 near-one results change by one
+!! ULP, so test_log_golden_near_one fails in such a build (#286).  The accuracy tests compare with
+!! a real128 reference and require errors below 1 ULP; the property tests check identities that a multiplicative
+!! error of log_repro would satisfy as well, so they do not test its accuracy.
 module MOM_log_repro_tests
 
 use, intrinsic :: ieee_arithmetic, only : ieee_value
@@ -107,7 +116,7 @@ subroutine test_log_general(error)
 
   real :: x, val, ref, err
     ! Input, result, reference, and relative error [nondim]
-  real, parameter :: tol = 1.e-12
+  real, parameter :: tol = 1.e-15
     ! Relative tolerance [nondim]
 
   x = 0.33
@@ -139,7 +148,8 @@ subroutine test_log_two(error)
 end subroutine test_log_two
 
 
-!> Test log_repro at range reduction boundary: 0.5
+!> Test log_repro(0.5) against -ln(2).  The input is a power of 2, so the reduced significand is exactly 1 and only
+!! the K ln(2) term of the table path contributes.
 subroutine test_log_half(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
@@ -157,7 +167,10 @@ subroutine test_log_half(error)
 end subroutine test_log_half
 
 
-!> Test log_repro at half the range reduction boundary: sqrt(2)
+!> Test log_repro(sqrt(2)) against ln(2)/2.  log_repro reduces its input to a significand z in [1, 2) and a bin of
+!! width 1/128 (log_table), so sqrt(2) is not a boundary of the range reduction but an ordinary input in bin 53.
+!! The boundaries that matter are the bin edges 1 + k/128, which the sweeps sample, and the near-one cutoffs, which
+!! test_log_near_one_boundaries and test_log_golden_near_one check.
 subroutine test_log_sqrt2(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
@@ -175,7 +188,7 @@ subroutine test_log_sqrt2(error)
 end subroutine test_log_sqrt2
 
 
-!> Test log_repro at half the range reduction boundary: 1 / sqrt(2)
+!> Test log_repro(1/sqrt(2)) against -ln(2)/2.  As for sqrt(2), this is an ordinary input in bin 53 of the table.
 subroutine test_log_inv_sqrt2(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
@@ -199,7 +212,7 @@ subroutine test_log_ten(error)
 
   real :: val, err
     ! Result and relative error [nondim]
-  real, parameter :: tol = 1.e-12
+  real, parameter :: tol = 1.e-15
     ! Relative tolerance [nondim]
 
   val = log_repro(10.)
@@ -449,10 +462,23 @@ subroutine test_log_near_one_below(error)
   print '(2x, "log_repro(1-eps) = ", ES22.15, ", abs err = ", ES9.2)', val, err
 
   call check(error, err < tol, "log_repro(1-eps) absolute error exceeds tolerance")
+
+  ! 1 - epsilon is two ULP below 1.  The nearest value below 1 is 1 - epsilon/2, whose logarithm,
+  ! -epsilon/2 - epsilon**2/8 - ..., rounds to -epsilon/2.
+  x = nearest(1., -1.)
+  ref = -0.5 * epsilon(1.)
+  val = log_repro(x)
+  err = abs(val - ref)
+
+  print '(2x, "log_repro(1-eps/2) = ", ES22.15, ", abs err = ", ES9.2)', val, err
+
+  call check(error, err < tol, "log_repro(1-eps/2) absolute error exceeds tolerance")
 end subroutine test_log_near_one_below
 
 
-!> Test a near-one input that exposed a one-bit GCC/NVHPC difference.
+!> Test a near-one input that exposed a one-bit GCC/NVHPC difference.  This test accepts both results, so it only
+!! checks accuracy; test_log_golden_near_one requires the result of a build without FMA contraction, Z'3FABE6FF7AB5B9AE'
+!! (#286).
 subroutine test_log_near_one_sensitive_bit(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
@@ -467,6 +493,11 @@ subroutine test_log_near_one_sensitive_bit(error)
     ! Input, result, reference, and ULP error [nondim]
   integer(kind=int_kind) :: val_bits
     !< Bit pattern of the log_repro() result.
+
+  if (realquad < 0) then
+    call skip_test(error, "Quad precision is unavailable.")
+    return
+  endif
 
   x = transfer(x_bits, 0.)
   val = log_repro(x)
@@ -588,6 +619,8 @@ subroutine test_log_near_one_sweep(error)
     endif
 
     ulp_err = real(abs_err, kind(rmold)) / ulp_val
+    ! A NaN result is as wrong as a result can be, and would otherwise never become the maximum.
+    if (ieee_is_nan(val)) ulp_err = huge(1.0)
     if (ulp_err > max_ulp) then
       max_ulp = ulp_err
       x_max_ulp = x
@@ -655,7 +688,8 @@ end subroutine test_log_near_one_boundaries
 
 !> Test ULP accuracy over a wide range of positive values.
 !!
-!! log_repro should be within a few ULP of the true value.
+!! log_repro should be within 1 ULP of the true value; the largest error over this grid is 0.503 ULP in every build
+!! that has been tried, with and without FMA contraction.
 subroutine test_log_ulp_accuracy(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
@@ -718,21 +752,22 @@ subroutine test_log_ulp_accuracy(error)
   val_vec = log_repro(x)
   val_quad_vec = log(real(x, realq))
 
-  ! Assert that log_repro() is within 8 ULP and compare with intrinsic log().
+  ! Assert that log_repro() is within 1 ULP and compare with intrinsic log().
   print '(1x,a)', '=== scalar log_repro() and log() accuracy'
-  call check_log_accuracy_comparison(error, x, val, val_log, val_quad, xmin, xmax, max_ulp_tol=8.)
+  call check_log_accuracy_comparison(error, x, val, val_log, val_quad, xmin, xmax, max_ulp_tol=1.)
 
   ! We expect scalar and vector implementations to agree.
   call check(error, all(val == val_vec), 'Scalar and vector log_repro() do not agree')
   print '(1x,a)', '=== vector log_repro() and log() accuracy'
-  call check_log_accuracy_comparison(error, x, val_vec, val_log_vec, val_quad_vec, xmin, xmax, max_ulp_tol=8.)
+  call check_log_accuracy_comparison(error, x, val_vec, val_log_vec, val_quad_vec, xmin, xmax, max_ulp_tol=1.)
 end subroutine test_log_ulp_accuracy
 
 
 !> Test bitwise agreement between scalar log_repro() and a do-concurrent loop.
 !! When compiled with NVIDIA standard parallelism offload, this exercises
 !! log_repro() in a GPU kernel while keeping reference generation and bit
-!! comparisons on the host.
+!! comparisons on the host.  Unless the build offloads do concurrent (nvfortran -stdpar=gpu), which no CI build
+!! does, this compares the host function with itself.
 subroutine test_log_do_concurrent_bitwise(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
@@ -793,6 +828,7 @@ subroutine test_log_do_concurrent_bitwise(error)
   enddo
 
   print '(2x,"do-concurrent log_repro() matched scalar results for ",i0," inputs")', npts
+  print '(2x,"(this compares the host log_repro() with itself unless do concurrent is offloaded)")'
 end subroutine test_log_do_concurrent_bitwise
 
 
@@ -896,6 +932,8 @@ subroutine check_log_accuracy_comparison(error, x, val, val_log, ref, xmin, xmax
     endif
 
     ulp_err = real(err, kind(rmold)) / ulp_val
+    ! A NaN result is as wrong as a result can be, and would otherwise never become the maximum.
+    if (ieee_is_nan(val(i))) ulp_err = huge(1.0)
     if (ulp_err > max_ulp) then
       max_ulp = ulp_err
       x_max_ulp = x(i)
@@ -938,73 +976,72 @@ end subroutine check_log_accuracy_comparison
 
 !> Test the logarithmic property: log(x*y) = log(x) + log(y)
 !!
-!! This property test verifies that log_repro produces consistent results
-!! by checking the logarithm of a product against the sum of logarithms,
-!! within floating-point tolerance.
+!! This property test checks that log_repro of a product equals the sum of log_repro of its factors.  The error is
+!! measured in units of the spacing of the largest of |log(x1)|, |log(x2)| and 1, so that it is bounded when the
+!! product is close to 1: the rounding of x1*x2 then changes log(x1*x2) by up to 1.1e-16, which is a large relative
+!! error of a small logarithm.  With results within 0.51 ULP, the difference is at most about 3.5 of these units.
+!! The pairs come from an integer linear congruential generator and are exact, so they do not depend on the
+!! compiler.  A multiplicative error of log_repro satisfies the identity, so this is not a test of accuracy.
 subroutine test_log_product_property(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
   integer, parameter :: npts = 1000
-  real, parameter :: tol = 1.e-13
+  real, parameter :: tol = 4.
     ! Error tolerance [nondim]
 
   real :: r1, r2
     ! Input logarithms [nondim]
   real :: x1, x2
     ! Test inputs [nondim]
-  real :: log_product, log_sum
-    ! Product and sum-form log_repro results [nondim]
+  real :: l1, l2, log_product, log_sum
+    ! log_repro of the factors, of the product and the sum of the logarithms of the factors [nondim]
   real :: log_product_std, log_sum_std
     ! Product and sum-form log results [nondim]
   real :: err, err_std, max_err, max_err_std
-    ! Errors and maxima for log_repro and log [nondim]
+    ! Errors and maxima for log_repro and log, in units of the spacing of the largest logarithm [nondim]
   real :: r1_max, r2_max, r1_max_std, r2_max_std
     ! Input logarithms at maximum errors [nondim]
+  real :: unit_err
+    ! The spacing of the largest of the logarithms and 1 [nondim]
   integer :: i
-  real :: seed
-    ! Pseudo-random seed [nondim]
+  integer(kind=int_kind) :: seed
+    ! State of the pseudo-random sequence
 
   max_err = 0.
   max_err_std = 0.
+  r1_max = 0. ; r2_max = 0. ; r1_max_std = 0. ; r2_max_std = 0.
 
-  ! Use a simple deterministic sequence for reproducibility.
-  seed = 0.246813579
+  ! Use a deterministic integer sequence for reproducibility.
+  seed = 246813579_int_kind
 
   do i = 1, npts
     ! Generate pseudo-random logarithms in a range where the product is finite.
-    ! Keep r1, r2 in [-5, 5] so x1*x2 is in exp([-10, 10]).
-    seed = mod(seed * 1103515245. + 12345., 2.**31)
-    r1 = (seed / 2.**31) * 10. - 5.
-
-    seed = mod(seed * 1103515245. + 12345., 2.**31)
-    r2 = (seed / 2.**31) * 10. - 5.
+    ! Keep r1, r2 in [-5, 5) so x1*x2 is in exp([-10, 10]).  Both are exact multiples of 2**-31.
+    seed = next_lcg(seed)
+    r1 = real(10_int_kind * (seed - 2_int_kind**30)) / 2.**31
+    seed = next_lcg(seed)
+    r2 = real(10_int_kind * (seed - 2_int_kind**30)) / 2.**31
 
     x1 = exp_repro(r1)
     x2 = exp_repro(r2)
 
+    l1 = log_repro(x1)
+    l2 = log_repro(x2)
     log_product = log_repro(x1 * x2)
-    log_sum = log_repro(x1) + log_repro(x2)
+    log_sum = l1 + l2
     log_product_std = log(x1 * x2)
     log_sum_std = log(x1) + log(x2)
 
-    if (log_product /= 0.) then
-      err = abs(log_sum - log_product) / abs(log_product)
-    else
-      err = abs(log_sum - log_product)
-    endif
-
+    unit_err = spacing(max(abs(l1), abs(l2), 1.))
+    err = abs(log_sum - log_product) / unit_err
+    if (ieee_is_nan(err)) err = huge(1.)
     if (err > max_err) then
       max_err = err
       r1_max = r1
       r2_max = r2
     endif
 
-    if (log_product_std /= 0.) then
-      err_std = abs(log_sum_std - log_product_std) / abs(log_product_std)
-    else
-      err_std = abs(log_sum_std - log_product_std)
-    endif
-
+    err_std = abs(log_sum_std - log_product_std) / unit_err
     if (err_std > max_err_std) then
       max_err_std = err_std
       r1_max_std = r1
@@ -1013,25 +1050,29 @@ subroutine test_log_product_property(error)
   enddo
 
   print '("Tested ", i0, " random positive (x1, x2) pairs")', npts
-  print '("log_repro max rel err in log_repro(x1*x2) vs log_repro(x1)+log_repro(x2):", t82, ES12.5)', &
-      max_err
+  print '("log_repro max err in log_repro(x1*x2) vs log_repro(x1)+log_repro(x2), in ULP of the largest log:", &
+         &t100, f8.4)', max_err
   print '("  at log(x1) = ", f10.6, ", log(x2) = ", f10.6)', r1_max, r2_max
-  print '("log() max rel err in log(x1*x2) vs log(x1)+log(x2):", t82, ES12.5)', max_err_std
+  print '("log() max err in log(x1*x2) vs log(x1)+log(x2), in ULP of the largest log:", t100, f8.4)', max_err_std
   print '("  at log(x1) = ", f10.6, ", log(x2) = ", f10.6)', r1_max_std, r2_max_std
 
-  call check(error, max_err < tol, "log_repro product property test failed")
+  call check(error, max_err <= tol, "log_repro product property test failed: the largest difference is "// &
+             to_string(max_err)//" ULP of the largest logarithm")
 end subroutine test_log_product_property
 
 
 !> Test the logarithmic property: log(1/x) = -log(x)
 !!
-!! This property test verifies that log_repro(1/x) equals the negation of
-!! log_repro(x), within floating-point tolerance.
+!! This property test checks that log_repro(1/x) equals -log_repro(x).  The error is measured in units of the spacing
+!! of the larger of |log(x)| and 1.  The rounding of 1/x changes its logarithm by up to 1.1e-16, so with results
+!! within 0.51 ULP the difference is at most about 1.5 of these units.  The inputs come from an integer linear
+!! congruential generator and are exact.  A multiplicative error of log_repro satisfies the identity, so this is not a
+!! test of accuracy.
 subroutine test_log_reciprocal_property(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
   integer, parameter :: npts = 1000
-  real, parameter :: tol = 1.e-13
+  real, parameter :: tol = 2.
     ! Error tolerance [nondim]
 
   real :: r
@@ -1043,24 +1084,27 @@ subroutine test_log_reciprocal_property(error)
   real :: log_inv_x_std, neg_log_x_std
     ! Reciprocal-input and negated log results [nondim]
   real :: err, err_std, max_err, max_err_std
-    ! Errors and maxima for log_repro and log [nondim]
+    ! Errors and maxima for log_repro and log, in units of the spacing of the logarithm [nondim]
   real :: r_max, r_max_std
     ! Input logarithms at maximum errors [nondim]
+  real :: unit_err
+    ! The spacing of the larger of the logarithm and 1 [nondim]
   integer :: i
-  real :: seed
-    ! Pseudo-random seed [nondim]
+  integer(kind=int_kind) :: seed
+    ! State of the pseudo-random sequence
 
   max_err = 0.
   max_err_std = 0.
+  r_max = 0. ; r_max_std = 0.
 
-  ! Use a simple deterministic sequence for reproducibility.
-  seed = 0.135792468
+  ! Use a deterministic integer sequence for reproducibility.
+  seed = 135792468_int_kind
 
   do i = 1, npts
     ! Generate pseudo-random logarithms that avoid overflow and underflow.
-    ! Keep r in [-300, 300] so x and 1/x are both representable.
-    seed = mod(seed * 1103515245. + 12345., 2.**31)
-    r = (seed / 2.**31) * 600. - 300.
+    ! Keep r in [-300, 300) so x and 1/x are both representable.  r is an exact multiple of 2**-31.
+    seed = next_lcg(seed)
+    r = real(600_int_kind * (seed - 2_int_kind**30)) / 2.**31
 
     x = exp_repro(r)
 
@@ -1069,23 +1113,15 @@ subroutine test_log_reciprocal_property(error)
     log_inv_x_std = log(1. / x)
     neg_log_x_std = -log(x)
 
-    if (neg_log_x /= 0.) then
-      err = abs(log_inv_x - neg_log_x) / abs(neg_log_x)
-    else
-      err = abs(log_inv_x - neg_log_x)
-    endif
-
+    unit_err = spacing(max(abs(neg_log_x), 1.))
+    err = abs(log_inv_x - neg_log_x) / unit_err
+    if (ieee_is_nan(err)) err = huge(1.)
     if (err > max_err) then
       max_err = err
       r_max = r
     endif
 
-    if (neg_log_x_std /= 0.) then
-      err_std = abs(log_inv_x_std - neg_log_x_std) / abs(neg_log_x_std)
-    else
-      err_std = abs(log_inv_x_std - neg_log_x_std)
-    endif
-
+    err_std = abs(log_inv_x_std - neg_log_x_std) / unit_err
     if (err_std > max_err_std) then
       max_err_std = err_std
       r_max_std = r
@@ -1093,13 +1129,169 @@ subroutine test_log_reciprocal_property(error)
   enddo
 
   print '("Tested ", i0, " random positive x values")', npts
-  print '("log_repro max rel err in log_repro(1/x) vs -log_repro(x):", t72, ES12.5)', max_err
+  print '("log_repro max err in log_repro(1/x) vs -log_repro(x), in ULP of the log:", t80, f8.4)', max_err
   print '("  at log(x) = ", f10.6)', r_max
-  print '("log() max rel err in log(1/x) vs -log(x):", t72, ES12.5)', max_err_std
+  print '("log() max err in log(1/x) vs -log(x), in ULP of the log:", t80, f8.4)', max_err_std
   print '("  at log(x) = ", f10.6)', r_max_std
 
-  call check(error, max_err < tol, "log_repro reciprocal property test failed")
+  call check(error, max_err <= tol, "log_repro reciprocal property test failed: the largest difference is "// &
+             to_string(max_err)//" ULP of the logarithm")
 end subroutine test_log_reciprocal_property
+
+
+!> The next value of a linear congruential sequence in [0, 2**31), in integer arithmetic so that it does not depend
+!! on the compiler or its options
+function next_lcg(seed) result(next)
+  integer(kind=int_kind), intent(in) :: seed !< The current value, in [0, 2**31)
+  integer(kind=int_kind) :: next !< The next value, in [0, 2**31)
+
+  next = modulo(seed * 1103515245_int_kind + 12345_int_kind, 2_int_kind**31)
+end function next_lcg
+
+
+!> Test log_repro at subnormal inputs, which it normalizes with integer operations before the table path.
+!!
+!! The smallest subnormal, which test_log_smallest_subnormal checks, has a single fraction bit, so it does not test
+!! the normalization of the other fraction bits.  This test checks five subnormals with different leading bits and a
+!! sweep of 2001 inputs that are uniformly spaced in their bit patterns over the subnormal range, against a real128
+!! reference.  The inputs are given as bit patterns, so that they are subnormal even if the build flushes subnormal
+!! results of arithmetic to zero.
+subroutine test_log_subnormals(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  integer, parameter :: npts_sweep = 2001
+  integer(kind=int_kind), parameter :: point_bits(5) = [ 3_int_kind, 12345_int_kind, &
+      1501199875790165_int_kind, 2251799813685248_int_kind, 4503599627370495_int_kind ]
+    !< Bit patterns of 3 * nearest(0, 1), a small subnormal, about tiny/3, tiny/2 and nearest(tiny, -1)
+  real :: x(npts_sweep + 5), val(npts_sweep + 5)
+    ! Inputs and results [nondim]
+  real(kind=realq) :: ref(npts_sweep + 5)
+    ! Quad references [nondim]
+  integer(kind=int_kind) :: start_bits, end_bits, span, step, rem, offset, denom
+    !< Bit coordinates of the sweep and its integer-grid spacing
+  integer :: i
+
+  if (realquad < 0) then
+    call skip_test(error, "Quad precision is unavailable.")
+    return
+  endif
+
+  do i = 1, 5
+    x(i) = transfer(point_bits(i), 0.)
+  enddo
+  start_bits = 1_int_kind
+  end_bits = transfer(tiny(1.), 0_int_kind) - 1_int_kind
+  span = end_bits - start_bits
+  denom = int(npts_sweep - 1, int_kind)
+  step = span / denom
+  rem = modulo(span, denom)
+  do i = 1, npts_sweep
+    offset = int(i - 1, int_kind)
+    x(5 + i) = transfer(start_bits + offset * step + (offset * rem) / denom, 0.)
+  enddo
+
+  do i = 1, size(x)
+    val(i) = log_repro(x(i))
+    ref(i) = log(real(x(i), realq))
+  enddo
+  print '(1x,a)', '=== log_repro() accuracy for subnormal inputs'
+  call check_ulp_accuracy(error, x, val, ref, max_ulp_tol=1.)
+end subroutine test_log_subnormals
+
+
+!> Return two checksums of the bit patterns of log_repro over a grid of positive normal inputs whose bit patterns
+!! are uniformly spaced integers from start_bits to end_bits, as in the optional value dump.  The first is the sum of
+!! the low 32 bits and 3 times the high 32 bits of each result, and the second is the exclusive or of the results
+!! rotated by their index, so that it depends on the order.  Neither can overflow for 100000 points.
+subroutine log_grid_checksums(npts, start_bits, end_bits, sum_chk, xor_chk)
+  integer,                intent(in)  :: npts       !< Number of points in the grid
+  integer(kind=int_kind), intent(in)  :: start_bits !< Bit pattern of the first input
+  integer(kind=int_kind), intent(in)  :: end_bits   !< Bit pattern of the last input
+  integer(kind=int_kind), intent(out) :: sum_chk    !< The sum of the 32-bit halves of the results
+  integer(kind=int_kind), intent(out) :: xor_chk    !< The exclusive or of the rotated results
+
+  integer(kind=int_kind) :: span, step, rem, offset, denom, bits
+    !< Integer-grid spacing values and the bit pattern of a result
+  integer :: i
+
+  span = end_bits - start_bits
+  denom = int(npts - 1, int_kind)
+  step = span / denom
+  rem = modulo(span, denom)
+  sum_chk = 0_int_kind ; xor_chk = 0_int_kind
+  do i = 1, npts
+    offset = int(i - 1, int_kind)
+    bits = transfer(log_repro(transfer(start_bits + offset * step + (offset * rem) / denom, 0.)), 0_int_kind)
+    sum_chk = sum_chk + (ibits(bits, 0, 32) + 3_int_kind * ibits(bits, 32, 32))
+    xor_chk = ieor(xor_chk, ishftc(bits, modulo(i, 64)))
+  enddo
+end subroutine log_grid_checksums
+
+
+!> Test the bit patterns of log_repro over the wide grid of the value dump, 100000 inputs from 1e-10 to 1e10, against
+!! checksums of the results of a build without FMA contraction.  These inputs use the table path, apart from about 290
+!! that are within the near-one cutoffs, and their results are the same with FMA contraction (-O2 -mfma and
+!! -O3 -march=native) as without.
+subroutine test_log_golden_wide(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  integer(kind=int_kind), parameter :: sum_ref = 859914949832587_int_kind
+    !< The expected sum of the 32-bit halves of the results
+  integer(kind=int_kind), parameter :: xor_ref = 8457821646994521306_int_kind
+    !< The expected exclusive or of the rotated results
+  integer(kind=int_kind) :: sum_chk, xor_chk
+    !< The checksums of the results
+
+  call log_grid_checksums(log_dump_npts, log_dump_wide_start_bits, log_dump_wide_end_bits, sum_chk, xor_chk)
+  print '(2x,"wide grid checksums: ",i0,", ",Z16.16)', sum_chk, xor_chk
+  call check(error, (sum_chk == sum_ref) .and. (xor_chk == xor_ref), &
+             "log_repro results over the wide grid differ from the expected bit patterns: checksums "// &
+             to_string(sum_chk)//" and "//to_string(xor_chk)//", expected "//to_string(sum_ref)//" and "// &
+             to_string(xor_ref))
+end subroutine test_log_golden_wide
+
+
+!> Test the bit patterns of log_repro over the near-one interval of the value dump, 100000 inputs from 1 - 1/16 to
+!! 1 + 265/4096, against checksums of the results of a build without FMA contraction, and at two inputs: one whose
+!! result changes with gfortran FMA contraction and that of test_log_near_one_sensitive_bit, whose result has differed
+!! between GCC and NVHPC builds.  The grid ends at the near-one cutoffs, so a change of either cutoff sends
+!! some of these inputs through the table path, which changes the bits of some results although both paths are
+!! accurate to 1 ULP.  The compensated polynomial of the near-one path changes with FMA contraction: with gfortran
+!! -O2 -mfma or -O3 -march=native 16 of these results change by one ULP, so this test fails in such a build, as does
+!! a build that otherwise changes the order of evaluation (#286).
+subroutine test_log_golden_near_one(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+
+  integer(kind=int_kind), parameter :: sum_ref = 959556079141137_int_kind
+    !< The expected sum of the 32-bit halves of the results
+  integer(kind=int_kind), parameter :: xor_ref = -1278355248387773199_int_kind
+    !< The expected exclusive or of the rotated results
+  integer(kind=int_kind), parameter :: x_bits(2) = [ 4606621433803475663_int_kind, 4607434661109602316_int_kind ]
+    !< Inputs Z'3FEE01C9808E8ACF' and Z'3FF0E569BD42980C', whose results depend on the compiler or its options
+  integer(kind=int_kind), parameter :: golden_bits(2) = [ -4634073891317118912_int_kind, &
+                                                           4588014630356761006_int_kind ]
+    !< Results Z'BFB0765925218840' and Z'3FABE6FF7AB5B9AE' without FMA contraction
+  integer(kind=int_kind) :: sum_chk, xor_chk
+    !< The checksums of the results
+  real :: val
+    !< A result [nondim]
+  integer :: i
+
+  call log_grid_checksums(log_dump_npts, transfer(1. - (1. / 16.), 0_int_kind), &
+                          transfer(1. + 0.064697265625, 0_int_kind), sum_chk, xor_chk)
+  print '(2x,"near-one grid checksums: ",i0,", ",Z16.16)', sum_chk, xor_chk
+  call check(error, (sum_chk == sum_ref) .and. (xor_chk == xor_ref), &
+             "log_repro results over the near-one grid differ from the expected bit patterns (#286"// &
+             " if built with FMA contraction): checksums "//to_string(sum_chk)//" and "//to_string(xor_chk)// &
+             ", expected "//to_string(sum_ref)//" and "//to_string(xor_ref))
+  do i = 1, size(x_bits)
+    val = log_repro(transfer(x_bits(i), 0.))
+    print '(2x,"log_repro(",a,") = ",a)', real_bits_hex(transfer(x_bits(i), 0.)), real_bits_hex(val)
+    call check(error, transfer(val, 0_int_kind) == golden_bits(i), "log_repro("//real_bits_hex(transfer(x_bits(i), &
+               0.))//") = "//real_bits_hex(val)//" differs from the result without FMA contraction, "// &
+               real_bits_hex(transfer(golden_bits(i), 0.))//" (#286)")
+  enddo
+end subroutine test_log_golden_near_one
 
 
 !> Optionally print deterministic log comparison values for platform comparisons.
@@ -1116,7 +1308,10 @@ subroutine test_log_value_dump(error)
   logical :: use_do_concurrent
 
   call get_environment_variable("MOM_DUMP_LOG", dump_enabled, status=status)
-  if (status /= 0) return
+  if (status /= 0) then
+    call skip_test(error, "The log comparison dump is only written with MOM_DUMP_LOG set.")
+    return
+  endif
 
   use_do_concurrent = .false.
   call get_environment_variable("MOM_DUMP_LOG_DO_CONCURRENT", concurrent_mode, status=status)
@@ -1299,7 +1494,10 @@ subroutine collect_log_repro_tests(tests)
     new_unittest("test_log_value_dump", test_log_value_dump), &
     new_unittest("test_log_ulp_accuracy", test_log_ulp_accuracy), &
     new_unittest("test_log_near_one_sweep", test_log_near_one_sweep), &
-    new_unittest("test_log_near_one_boundaries", test_log_near_one_boundaries) ]
+    new_unittest("test_log_near_one_boundaries", test_log_near_one_boundaries), &
+    new_unittest("test_log_subnormals", test_log_subnormals), &
+    new_unittest("test_log_golden_wide", test_log_golden_wide), &
+    new_unittest("test_log_golden_near_one", test_log_golden_near_one) ]
 end subroutine collect_log_repro_tests
 
 end module MOM_log_repro_tests

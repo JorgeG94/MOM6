@@ -18,15 +18,28 @@
 !!  - the flux form conserves the content of the tracer, which is the sum of its concentration times the volume,
 !!    and the monotonic schemes make no new extrema at a Courant number of 0.5;
 !!  - the slope limiter of PLM and the limiters of PPM and PPM:H3 turn a step into a first order upwind scheme, so
-!!    a block of ones in a field of zeros is moved by an exact fraction of its edge cell, in either direction;
-!!  - the PLM and PPM reconstructions are exact for a linear profile, so that profile moves without distortion;
-!!  - transports of more than the volume of a cell take several iterations, and these are repeated by the caller
-!!    when it limits the iterations, as the offline tracer transport does;
-!!  - the diagnostic fluxes are those that give the change in the content of each cell.
+!!    a block of ones in a field of zeros is moved by an exact fraction of its edge cell, in either direction, and
+!!    a single peak is moved as a constant, so it keeps 1 - c of its value at a Courant number c;
+!!  - a linear profile is moved without distortion, which first order upwind also does, so the accuracy of the
+!!    reconstructions is tested with a parabola, which all three schemes move exactly to within roundoff, and
+!!    first order upwind does not;
+!!  - the limiters of the slopes and edge values are tested with a cell of 1 or 9 between cells of 0 and 10, for
+!!    which the edge values of each scheme follow by hand, in x and y and for flow in either direction;
+!!  - the values in land cells and in the halos beyond the walls do not matter;
+!!  - the transport out of a cell in one pass is limited by its volume, less what leaves through its other face;
+!!  - transports of more than the volume of a cell take several iterations, in a gyre that fills and empties cells,
+!!    and these are repeated by the caller when it limits the iterations, as the offline tracer transport does;
+!!  - a cell can be emptied completely, and with TRACER_ADVECT_RESIDUAL_BUG = False a transport out of a cell that is
+!!    empty at first is done once the cell has been filled, while with the bug it is discarded;
+!!  - the order of the directions follows G%first_direction unless x_first_in is given;
+!!  - the diagnostic fluxes are those that give the change in the content of each cell, with uniform cell areas and
+!!    with areas that differ between cells;
+!!  - specified open boundaries on each of the four sides set the concentration of inflows to that of the reservoir.
 module MOM_tracer_advect_tests
 
-use MOM_open_boundary, only : ocean_OBC_type, OBC_DIRECTION_W, OBC_DIRECTION_S, segment_tracer_registry_type
+use MOM_open_boundary, only : ocean_OBC_type, OBC_DIRECTION_E, OBC_DIRECTION_W, OBC_DIRECTION_N, OBC_DIRECTION_S
 use MOM_test_fixture, only : test_fixture_type, test_fixture_init, test_fixture_end
+use MOM_test_fixture, only : shared_grid_copy, save_shared_grid, restore_shared_grid
 use MOM_testdrive_utils, only : check, check_real
 use MOM_tracer_advect_schemes, only : ADVECT_PLM, ADVECT_PPM, ADVECT_PPMH3
 use MOM_tracer_advect, only : advect_tracer, tracer_advect_init, tracer_advect_end, tracer_advect_CS
@@ -84,15 +97,25 @@ subroutine collect_tests(tests)
     new_unittest("zonal transport of a block is first order upwind", test_upwind_x), &
     new_unittest("meridional transport of a block is first order upwind and stops at the walls", test_upwind_y), &
     new_unittest("a linear profile is transported exactly", test_linear), &
+    new_unittest("a parabola is transported exactly by each scheme, in x and y", test_parabola), &
+    new_unittest("the limiters give the edge values of a cell of 1 or 9 between 0 and 10", test_limiters), &
+    new_unittest("a single peak is transported as a constant", test_peak), &
+    new_unittest("land cells and the halos beyond the walls do not change the results", test_land_and_walls), &
+    new_unittest("outflow through opposite faces is limited by the volume of the cell", test_outflow_limit), &
     new_unittest("transports of more than a cell volume take several iterations", test_subcycling), &
+    new_unittest("a gyre with transports of more than a cell volume, in several iterations", test_gyre), &
     new_unittest("limited iterations leave the remaining transport for another call", test_limited_iterations), &
     new_unittest("each tracer uses its own scheme", test_tracer_scheme), &
+    new_unittest("a cell is emptied completely", test_emptied_cell), &
+    new_unittest("TRACER_ADVECT_RESIDUAL_BUG and its default", test_residual_bug), &
+    new_unittest("the order of the directions", test_direction_order), &
     new_unittest("expression forms, stencil option and halo option give the same results", test_variants), &
-    new_unittest("diagnostic fluxes account for the change in content", test_diagnostic_fluxes), &
+    new_unittest("diagnostic fluxes account for the change in content, with uniform and varying areas", &
+                 test_diagnostic_fluxes), &
     new_unittest("resolved and parameterized flux diagnostics do not change the tracers", test_flux_types), &
     new_unittest("concentrations below the underflow concentration are set to zero", test_underflow), &
     new_unittest("no transport takes place out of a dry cell", test_dry_donor), &
-    new_unittest("inflow through an open boundary carries the reservoir concentration", test_obc) ]
+    new_unittest("inflow through open boundaries on each side carries the reservoir concentration", test_obc) ]
 end subroutine collect_tests
 
 ! ----------------------------------------------------------------------------------------------------------------
@@ -119,21 +142,27 @@ end function clamp_j
 
 !> Set up the fixture with the given advection scheme, initialize the advection and register one or two tracers.
 !! The tracers are set to the value 1.0 and 2.0, the thickness to 200 m and the transports to zero.
-subroutine begin_case(fx, st, scheme, ntr, extra, tr2_scheme)
+!! TRACER_ADVECT_RESIDUAL_BUG is set to False unless default_residual is true.
+subroutine begin_case(fx, st, scheme, ntr, extra, tr2_scheme, default_residual)
   type(test_fixture_type), target, intent(inout) :: fx  !< The model setup
   type(adv_state), target, intent(inout) :: st !< The state, which is allocated here
   character(len=*),        intent(in)    :: scheme !< The default advection scheme
   integer,                 intent(in)    :: ntr !< The number of tracers, 1 or 2
   character(len=*), optional, intent(in) :: extra(:) !< More lines of MOM_input text
   integer,          optional, intent(in) :: tr2_scheme !< The advection scheme of the second tracer
+  logical,          optional, intent(in) :: default_residual !< If present and true, TRACER_ADVECT_RESIDUAL_BUG
+                                                   !! is not set here, so that it takes its default value or the
+                                                   !! value in extra
   ! Local variables
   character(len=100), allocatable :: lines(:) ! The lines of MOM_input text
+  logical :: set_residual ! If true, set TRACER_ADVECT_RESIDUAL_BUG to False
   integer :: isd, ied, jsd, jed, IsdB, IedB, JsdB, JedB, nz
 
-  allocate(lines(3))
+  set_residual = .true. ; if (present(default_residual)) set_residual = .not.default_residual
+  allocate(lines(merge(3, 2, set_residual)))
   lines(1) = 'DT = 3000.' ; lines(2) = 'TRACER_ADVECTION_SCHEME = "'//trim(scheme)//'"'
-  lines(3) = 'TRACER_ADVECT_RESIDUAL_BUG = False'
-  if (present(extra)) lines = [ lines, [ character(len=100) :: extra ] ]
+  if (set_residual) lines(3) = 'TRACER_ADVECT_RESIDUAL_BUG = False'
+  if (present(extra)) lines = [ character(len=100) :: lines, extra ]
   call test_fixture_init(fx, "tracer_advect", lines)
   isd = fx%G%isd ; ied = fx%G%ied ; jsd = fx%G%jsd ; jed = fx%G%jed ; nz = fx%GV%ke
   IsdB = fx%G%IsdB ; IedB = fx%G%IedB ; JsdB = fx%G%JsdB ; JedB = fx%G%JedB
@@ -250,6 +279,112 @@ subroutine set_block(fx, st, tr, in_x)
     endif
   enddo ; enddo
 end subroutine set_block
+
+!> Fill a tracer with a profile in x, with the given value in each of the columns 1 to ni of the domain, the same in
+!! every row and layer, and the halos wrapped around the periodic domain.
+subroutine set_columns(fx, st, tr, vals)
+  type(test_fixture_type), intent(in)    :: fx  !< The model setup
+  type(adv_state),         intent(in)    :: st  !< The state
+  real,                    intent(inout) :: tr(fx%G%isd:,fx%G%jsd:,:) !< The tracer [conc]
+  real,                    intent(in)    :: vals(:) !< The value in each column [conc]
+  integer :: i, j
+
+  do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    tr(i,j,:) = vals(wrap_i(fx%G%isc, st%ni, i) - fx%G%isc + 1)
+  enddo ; enddo
+end subroutine set_columns
+
+!> Fill a tracer with a profile in y, with the given value in each of the rows 1 to nj of the domain, the same in
+!! every column and layer, and the halos copies of the nearest row.
+subroutine set_rows(fx, st, tr, vals)
+  type(test_fixture_type), intent(in)    :: fx  !< The model setup
+  type(adv_state),         intent(in)    :: st  !< The state
+  real,                    intent(inout) :: tr(fx%G%isd:,fx%G%jsd:,:) !< The tracer [conc]
+  real,                    intent(in)    :: vals(:) !< The value in each row [conc]
+  integer :: i, j
+
+  do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+    tr(i,j,:) = vals(clamp_j(fx%G%jsc, st%nj, j) - fx%G%jsc + 1)
+  enddo ; enddo
+end subroutine set_rows
+
+!> The largest difference between a tracer and its expected value in the column p of the domain, over all of its
+!! rows and layers, if in_x is true, or in the row p, over all of its columns and layers, if in_x is false.
+real function line_err(fx, st, tr, in_x, p, expect)
+  type(test_fixture_type), intent(in) :: fx  !< The model setup
+  type(adv_state),         intent(in) :: st  !< The state
+  real,                    intent(in) :: tr(fx%G%isd:,fx%G%jsd:,:) !< The tracer [conc]
+  logical,                 intent(in) :: in_x !< If true, p is a column, otherwise a row
+  integer,                 intent(in) :: p   !< The column or row, counted from 1 at the start of the domain
+  real,                    intent(in) :: expect(:) !< The expected value in each layer, or in all layers if
+                                                   !! there is only one [conc]
+  real :: e ! The expected value in a layer [conc]
+  integer :: i, j, k
+
+  line_err = 0.0
+  do k=1,fx%GV%ke
+    e = expect(min(k, size(expect)))
+    if (in_x) then
+      i = fx%G%isc + p - 1
+      do j=fx%G%jsc,fx%G%jsc+st%nj-1 ; line_err = max(line_err, abs(tr(i,j,k) - e)) ; enddo
+    else
+      j = fx%G%jsc + p - 1
+      do i=fx%G%isc,fx%G%isc+st%ni-1 ; line_err = max(line_err, abs(tr(i,j,k) - e)) ; enddo
+    endif
+  enddo
+end function line_err
+
+!> The mean over the fraction c of a cell at its right edge, if right is true, or at its left edge, of the parabola
+!! with the left and right edge values aL and aR and the mean Tc over the cell.  This is the concentration of the
+!! tracer that a transport of c times the volume of the cell carries out of it.  The parabola is
+!! p(x) = aL + x (aR - aL) + a6 x (1 - x) for 0 <= x <= 1, with a6 = 6 Tc - 3 (aL + aR) so that its mean is Tc,
+!! and the means of x and of x (1 - x) over [1 - c, 1] are 1 - c/2 and c/2 - c**2/3, and over [0, c] they are c/2
+!! and c/2 - c**2/3.
+real function slab_mean(aL, aR, Tc, c, right)
+  real,    intent(in) :: aL    !< The value at the left edge [conc]
+  real,    intent(in) :: aR    !< The value at the right edge [conc]
+  real,    intent(in) :: Tc    !< The mean over the cell [conc]
+  real,    intent(in) :: c     !< The fraction of the cell [nondim]
+  logical, intent(in) :: right !< If true, take the mean at the right edge, otherwise at the left edge
+  real :: a6 ! The curvature of the parabola [conc]
+
+  a6 = 6.0*Tc - 3.0*(aL + aR)
+  if (right) then
+    slab_mean = aL + (aR - aL)*(1.0 - 0.5*c) + a6*(0.5*c - c**2/3.0)
+  else
+    slab_mean = aL + (aR - aL)*(0.5*c) + a6*(0.5*c - c**2/3.0)
+  endif
+end function slab_mean
+
+!> Set the transports to those of a gyre, from a streamfunction that is zero on the walls and periodic in x, so
+!! that the transports do not diverge and the volume of each cell is the same before and after the transport.  In
+!! the first layer the largest zonal transport is 0.75 amp times the volume of a cell, and the largest meridional
+!! transport is about 0.35 amp times it, and the transports increase by the factor 1 + 0.25 (k-1) with the layer k.
+subroutine set_gyre(fx, st, amp)
+  type(test_fixture_type), intent(in)    :: fx  !< The model setup
+  type(adv_state),         intent(inout) :: st  !< The state
+  real,                    intent(in)    :: amp !< The amplitude of the streamfunction as a fraction of the
+                                                !! volume of a cell [nondim]
+  real :: psi(fx%G%IsdB:fx%G%IedB,fx%G%JsdB:fx%G%JedB) ! The streamfunction at the corners [H L2 ~> m3 or kg]
+  real :: fk ! The factor by which the transports of a layer differ from those of the first [nondim]
+  integer :: i, j, k
+
+  psi(:,:) = 0.0
+  do J=fx%G%jsc,fx%G%jec-1 ; do I=fx%G%IsdB,fx%G%IedB
+    psi(I,J) = (amp*st%vol) * sin(pi*real(J - fx%G%jsc + 1) / real(st%nj)) * &
+               (1.0 + 0.5*cos(2.0*pi*real(modulo(I - fx%G%isc + 1, st%ni)) / real(st%ni)))
+  enddo ; enddo
+  st%uh(:,:,:) = 0.0 ; st%vh(:,:,:) = 0.0
+  do k=1,fx%GV%ke
+    fk = 1.0 + 0.25*real(k-1)
+    do j=fx%G%jsc,fx%G%jec ; do I=fx%G%isc-1,fx%G%iec
+      st%uh(I,j,k) = fk * (psi(I,j) - psi(I,j-1))
+    enddo ; enddo
+    do J=fx%G%jsc-1,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+      st%vh(i,J,k) = fk * (psi(i-1,J) - psi(i,J))
+    enddo ; enddo
+  enddo
+end subroutine set_gyre
 
 !> The content of a tracer in the computational domain, the sum of the concentration times the volume of each cell
 !! of a layer, where the volumes are that of thickness h, or the volume before the transport if hprev is true
@@ -490,11 +625,12 @@ subroutine test_upwind_y(error)
   enddo ; enddo
 end subroutine test_upwind_y
 
-!> A tracer that varies linearly in x, which the slopes of PLM and the edge values of PPM reproduce exactly, is
-!! moved by a Courant number c to become T - c b where b is the change per cell, in the cells that are not within
-!! the stencils of the seam of the periodic domain, in which the profile is not linear.  The fluxes through the
-!! faces of a cell depend on the cells within two of the upwind cell for PPM, so the columns 4 and 5 are exact for
-!! either direction of the flow.
+!> A tracer that varies linearly in x is moved by a Courant number c to become T - c b where b is the change per
+!! cell, in the cells that are not within the stencils of the seam of the periodic domain, in which the profile is
+!! not linear.  The fluxes through the faces of a cell depend on the cells within two of the upwind cell for PPM, so
+!! the columns 4 and 5 are exact for either direction of the flow.  First order upwind also moves a line exactly,
+!! so this only checks that the slopes of PLM and the edge values of PPM, which are exact for a line, are not
+!! wrong in a way that distorts it.  test_parabola checks the accuracy of the reconstructions.
 subroutine test_linear(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -521,6 +657,291 @@ subroutine test_linear(error)
     call end_case(fx, st)
   enddo ; enddo
 end subroutine test_linear
+
+!> A parabola T(i) = 2 i + 0.1 i**2 of the cell index, given as the means over the cells, is moved by a uniform flow
+!! with a Courant number c to T(i - c) by each of the schemes, as their reconstructions of a parabola are exact where
+!! the slopes and edge values are not limited.  PLM is exact here too, as the error of its linear reconstruction is
+!! the same in every cell, so it cancels in the difference of the fluxes.  First order upwind gives
+!! T(i) - c (T(i) - T(i-1)), which differs from T(i - c) by 0.1 c (1 - c).  In x, the cells whose fluxes do not
+!! depend on the cells across the seam of the periodic domain, which the reconstructions of PPM reach two cells
+!! beyond the upwind cell, are the columns 4 to 6 for an eastward flow and 3 to 5 for a westward flow.  In y, the
+!! slopes next to the walls are zero, so only the row 4 for a northward flow and the row 3 for a southward flow are
+!! exact.  The Courant number differs between the layers.
+subroutine test_parabola(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(adv_state), target :: st
+  real :: vals(8) ! The tracer in each column or row [conc]
+  real, allocatable :: expect(:) ! The expected tracer in each layer of a column or row [conc]
+  real :: c   ! The Courant number in the first layer [nondim]
+  real :: sgn ! The sign of the flow [nondim]
+  real :: ck  ! The signed Courant number in a layer [nondim]
+  real :: err ! The largest difference from the expected values [conc]
+  integer :: d, n, m, p, p1, p2, k
+  logical :: in_x
+  character(len=40) :: label
+
+  c = 0.3
+  do p=1,8 ; vals(p) = 2.0*real(p) + 0.1*real(p)**2 ; enddo
+  do d=1,2 ; do n=1,n_scheme ; do m=1,2
+    in_x = (d == 1) ; sgn = merge(1.0, -1.0, m == 1)
+    call begin_case(fx, st, trim(schemes(n)), 1)
+    allocate(expect(fx%GV%ke))
+    if (in_x) then
+      call set_transports(fx, st, sgn*c, 0.0, .false.)
+      call set_columns(fx, st, st%t1, vals(1:st%ni))
+      p1 = merge(4, 3, m == 1) ; p2 = p1 + 2
+      label = trim(schemes(n))//merge(", eastward", ", westward", m == 1)
+    else
+      call set_transports(fx, st, 0.0, sgn*c, .false.)
+      call set_rows(fx, st, st%t1, vals(1:st%nj))
+      p1 = merge(4, 3, m == 1) ; p2 = p1
+      label = trim(schemes(n))//merge(", northward", ", southward", m == 1)
+    endif
+    call advect(fx, st)
+    err = 0.0
+    do p=p1,p2
+      do k=1,fx%GV%ke
+        ck = sgn * (c * (1.0 + 0.1*real(k-1)))
+        expect(k) = 2.0*(real(p) - ck) + 0.1*(real(p) - ck)**2
+      enddo
+      err = max(err, line_err(fx, st, st%t1, in_x, p, expect))
+    enddo
+    call check_real(error, err, 0.0, thr=1.0e-13, more=trim(label)//": a parabola T(i) moves to T(i - c)")
+    deallocate(expect)
+    call end_case(fx, st)
+  enddo ; enddo ; enddo
+end subroutine test_parabola
+
+!> The limiters of each scheme are active for a cell of a = 1 or 9 between cells of 0 and 10, in the profile
+!! 0, 0, 0, a, 10, 10, ... along x or y.  The edge values of the cell of a, from the west or south to the east or
+!! north, follow by hand, as the slopes of its neighbors are zero because each of them is next to a cell with the
+!! same value:
+!!  - PLM: the slope is limited to twice the difference from the nearer neighbor, 2, so the edges are a - 1 and a + 1;
+!!  - PPM: the edges from the slopes are (a - 2/3) / 2 and (a + 10 + 2/3) / 2, and the limiter of the parabola
+!!    replaces the edge on the side of the larger difference, so that the parabola has no extremum within the cell,
+!!    which gives the edges 1/6 and 8/3 for a = 1, and 22/3 and 59/6 for a = 9;
+!!  - PPM:H3: the third order edges, bounded by the neighbors, are 0 and 25/6 for a = 1, and 35/6 and 10 for a = 9,
+!!    and the limiter of the parabola gives 0 and 3 for a = 1, and 7 and 10 for a = 9.
+!! A flow with a Courant number c to the east or north carries the mean f of the parabola with these edges over the
+!! fraction c of the cell at its downstream edge out of it, and the cells on either side carry 0 and 10, so the cell
+!! of a becomes a - c f and the next cell 10 + c (f - 10).  A flow to the west or south carries the mean f over the
+!! fraction c at the other edge into the cell before, which becomes c f, while the cell of a becomes a + c (10 - f).
+subroutine test_limiters(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(adv_state), target :: st
+  real :: vals(8) ! The tracer in each column or row [conc]
+  real :: edge(2,2,n_scheme) ! The west or south and the east or north edge values of the cell of a, for a = 1
+                             ! and 9 and each scheme [conc]
+  real :: a   ! The tracer in the cell between 0 and 10 [conc]
+  real :: f   ! The mean concentration that the transport carries out of the cell of a [conc]
+  real :: c   ! The Courant number [nondim]
+  real :: sgn ! The sign of the flow [nondim]
+  real :: e3, e4, e5 ! The expected tracer in the cells 3, 4 and 5 [conc]
+  real :: err ! The largest difference from the expected values [conc]
+  integer :: d, n, na, m
+  logical :: in_x, fwd
+  character(len=60) :: label
+
+  edge(:,1,1) = [0.0, 2.0] ; edge(:,2,1) = [8.0, 10.0]
+  edge(:,1,2) = [1.0/6.0, 8.0/3.0] ; edge(:,2,2) = [22.0/3.0, 59.0/6.0]
+  edge(:,1,3) = [0.0, 3.0] ; edge(:,2,3) = [7.0, 10.0]
+  c = 0.4
+  do d=1,2 ; do n=1,n_scheme ; do na=1,2 ; do m=1,2
+    in_x = (d == 1) ; fwd = (m == 1) ; sgn = merge(1.0, -1.0, fwd)
+    a = merge(1.0, 9.0, na == 1)
+    vals(:) = 10.0 ; vals(1:3) = 0.0 ; vals(4) = a
+    call begin_case(fx, st, trim(schemes(n)), 1)
+    if (in_x) then
+      call set_transports(fx, st, sgn*c, 0.0, .false., same_k=.true.)
+      call set_columns(fx, st, st%t1, vals(1:st%ni))
+    else
+      call set_transports(fx, st, 0.0, sgn*c, .false., same_k=.true.)
+      call set_rows(fx, st, st%t1, vals(1:st%nj))
+    endif
+    call advect(fx, st)
+    f = slab_mean(edge(1,na,n), edge(2,na,n), a, c, fwd)
+    if (fwd) then
+      e3 = 0.0 ; e4 = a - c*f ; e5 = 10.0 + c*(f - 10.0)
+    else
+      e3 = c*f ; e4 = a + c*(10.0 - f) ; e5 = 10.0
+    endif
+    err = max(line_err(fx, st, st%t1, in_x, 3, [e3]), line_err(fx, st, st%t1, in_x, 4, [e4]), &
+              line_err(fx, st, st%t1, in_x, 5, [e5]))
+    write(label, '(A," in ",A,", a = ",I0,", flow ",A)') trim(schemes(n)), merge("x", "y", in_x), nint(a), &
+          trim(merge("forward ", "backward", fwd))
+    call check_real(error, err, 0.0, thr=1.0e-13, more=trim(label)//": the cells 3 to 5")
+    call end_case(fx, st)
+  enddo ; enddo ; enddo ; enddo
+end subroutine test_limiters
+
+!> A single cell of 4 in a field of zeros is a local maximum, for which PLM has no slope and PPM and PPM:H3 use a
+!! constant, so a uniform flow with a Courant number c carries 4 c out of it into the next cell downstream, and
+!! leaves 4 (1 - c), in x and y and for flow in either direction.  The peak is in the column 4 or the row 3.
+subroutine test_peak(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(adv_state), target :: st
+  real :: vals(8) ! The tracer in each column or row [conc]
+  real :: c   ! The Courant number [nondim]
+  real :: sgn ! The sign of the flow [nondim]
+  real :: e   ! The expected tracer in a column or row [conc]
+  real :: err ! The largest difference from the expected values [conc]
+  integer :: d, n, m, p, q, nq
+  logical :: in_x, fwd
+  character(len=60) :: label
+
+  c = 0.4
+  do d=1,2 ; do n=1,n_scheme ; do m=1,2
+    in_x = (d == 1) ; fwd = (m == 1) ; sgn = merge(1.0, -1.0, fwd)
+    p = merge(4, 3, in_x)
+    vals(:) = 0.0 ; vals(p) = 4.0
+    call begin_case(fx, st, trim(schemes(n)), 1)
+    if (in_x) then
+      call set_transports(fx, st, sgn*c, 0.0, .false., same_k=.true.)
+      call set_columns(fx, st, st%t1, vals(1:st%ni)) ; nq = st%ni
+    else
+      call set_transports(fx, st, 0.0, sgn*c, .false., same_k=.true.)
+      call set_rows(fx, st, st%t1, vals(1:st%nj)) ; nq = st%nj
+    endif
+    call advect(fx, st)
+    err = 0.0
+    do q=1,nq
+      e = 0.0
+      if (q == p) e = 4.0*(1.0 - c)
+      if (q == p + merge(1, -1, fwd)) e = 4.0*c
+      err = max(err, line_err(fx, st, st%t1, in_x, q, [e]))
+    enddo
+    write(label, '(A," in ",A,", flow ",A)') trim(schemes(n)), merge("x", "y", in_x), &
+          trim(merge("forward ", "backward", fwd))
+    call check_real(error, err, 0.0, thr=1.0e-14, more=trim(label)//": a peak of 4 becomes 4 (1 - c)")
+    call end_case(fx, st)
+  enddo ; enddo ; enddo
+end subroutine test_peak
+
+!> The values of a tracer in land cells and in the halo rows beyond the walls do not change the results, as the slopes
+!! of PLM are zero next to closed faces and PPM and PPM:H3 use a constant there.  The column 8 is made land by
+!! masking it and its faces, a smooth tracer with a ramp in x is advected by divergent transports that are zero
+!! through the closed faces, and the results in the other cells are the same whether the land column and the halo
+!! rows beyond the walls have the values of that tracer or 100, with either direction first.
+subroutine test_land_and_walls(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(adv_state), target :: st
+  type(shared_grid_copy) :: saved ! The shared grid, whose masks are changed here
+  real, allocatable :: ta(:,:,:) ! The tracer after the transport with smooth values on land [conc]
+  real :: err ! The largest difference between the two cases in the cells that are not land [conc]
+  integer :: n, o, m, i, j, il
+  logical :: xf
+
+  do n=1,n_scheme ; do o=1,2 ; do m=1,2
+    xf = (o == 1)
+    call begin_case(fx, st, trim(schemes(n)), 1)
+    call save_shared_grid(fx, saved)
+    il = fx%G%isc + st%ni - 1
+    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+      if (wrap_i(fx%G%isc, st%ni, i) /= il) cycle
+      fx%G%mask2dT(i,j) = 0.0 ; fx%G%mask2dCu(i,j) = 0.0 ; fx%G%mask2dCu(i-1,j) = 0.0
+    enddo ; enddo
+    do J=fx%G%JsdB,fx%G%JedB ; do i=fx%G%isd,fx%G%ied
+      if (wrap_i(fx%G%isc, st%ni, i) == il) fx%G%mask2dCv(i,J) = 0.0
+    enddo ; enddo
+    call set_smooth(fx, st, st%t1) ; call set_thickness(fx, st, 0.1) ; call set_transports(fx, st, 0.3, 0.2, .true.)
+    ! A ramp in x makes the column next to the land monotonic, so that its slope would depend on the land value.
+    do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+      st%t1(i,j,:) = st%t1(i,j,:) + 0.3*real(wrap_i(fx%G%isc, st%ni, i) - fx%G%isc)
+    enddo ; enddo
+    if (m == 2) then
+      do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+        if ((wrap_i(fx%G%isc, st%ni, i) == il) .or. (j < fx%G%jsc) .or. (j > fx%G%jec)) st%t1(i,j,:) = 100.0
+      enddo ; enddo
+    endif
+    call advect(fx, st, x_first=xf)
+    if (m == 1) then
+      allocate(ta, source=st%t1)
+    else
+      err = 0.0
+      do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec ; if (i /= il) then
+        err = max(err, maxval(abs(st%t1(i,j,:) - ta(i,j,:))))
+      endif ; enddo ; enddo
+      call check_real(error, err, 0.0, thr=0.0, more=trim(schemes(n))//merge(", x first", ", y first", xf)// &
+                      ": the values on land and beyond the walls do not matter")
+      call check(error, all(st%t1(il,fx%G%jsc:fx%G%jec,:) == 100.0), .true., &
+                 more=trim(schemes(n))//": the land column keeps its value")
+      deallocate(ta)
+    endif
+    call restore_shared_grid(fx, saved)
+    call end_case(fx, st)
+  enddo ; enddo ; enddo
+end subroutine test_land_and_walls
+
+!> A cell that loses 0.8 of its volume through one face and 0.3 through the opposite face can lose no more than its
+!! volume in an iteration.  The transport out through each face is limited to the volume of the cell less the
+!! transport out through the other face, here 0.7 and 0.2, but not to less than half of the volume, so 0.1 of the
+!! volume is left to transport through the face with the larger outflow and none through the other.  With outflows
+!! of 0.8 and 0.7, both are limited to half of the volume, so 0.3 and 0.2 are left.  This is done with one
+!! iteration, with the volumes before the transport given, for the larger outflow through either face, in x and y,
+!! and the volumes after it are those of the transport that was done.
+subroutine test_outflow_limit(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(adv_state), target :: st
+  real, allocatable :: vol(:,:,:) ! The volume of each cell before the transport [H L2 ~> m3 or kg]
+  real, allocatable :: uhr(:,:,:) ! The remaining zonal transport [H L2 ~> m3 or kg]
+  real, allocatable :: vhr(:,:,:) ! The remaining meridional transport [H L2 ~> m3 or kg]
+  real :: big, small ! The outflows through the faces on the east or north and the west or south side of the
+                     ! cell, as fractions of its volume [nondim]
+  real, parameter :: bigs(3) = [0.8, 0.3, 0.8]   ! The values of big in each case [nondim]
+  real, parameter :: smalls(3) = [0.3, 0.8, 0.7] ! The values of small in each case [nondim]
+  real, parameter :: rps(3) = [0.1, 0.0, 0.3]    ! The expected remaining transports through the face on the east
+                                                 ! or north side, as fractions of the volume [nondim]
+  real, parameter :: rms(3) = [0.0, -0.1, -0.2]  ! The expected remaining transports through the face on the west
+                                                 ! or south side, as fractions of the volume [nondim]
+  real :: rp, rm ! The expected remaining transports through those faces [H L2 ~> m3 or kg]
+  real :: err_r, err_v ! The largest differences of the remaining transports and the volumes [H L2 ~> m3 or kg]
+  integer :: d, m, i0, j0, i, j, k
+  logical :: in_x
+  character(len=40) :: label
+
+  do d=1,2 ; do m=1,3
+    in_x = (d == 1)
+    call begin_case(fx, st, 'PLM', 1)
+    allocate(vol(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,fx%GV%ke), source=st%vol)
+    allocate(uhr(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)
+    allocate(vhr(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,fx%GV%ke), source=0.0)
+    i0 = fx%G%isc + 3 ; j0 = fx%G%jsc + 2
+    big = bigs(m) ; small = smalls(m) ; rp = rps(m) * st%vol ; rm = rms(m) * st%vol
+    if (in_x) then
+      st%uh(i0,:,:) = big*st%vol ; st%uh(i0-1,:,:) = -small*st%vol
+    else
+      st%vh(:,j0,:) = big*st%vol ; st%vh(:,j0-1,:) = -small*st%vol
+    endif
+    call advect_tracer(st%h, st%uh, st%vh, st%OBC, st%dt, fx%G, fx%GV, fx%US, st%CS, st%Reg, &
+                       vol_prev=vol, max_iter_in=1, update_vol_prev=.true., uhr_out=uhr, vhr_out=vhr)
+    err_r = 0.0 ; err_v = 0.0
+    do k=1,fx%GV%ke
+      if (in_x) then
+        do j=fx%G%jsc,fx%G%jec
+          err_r = max(err_r, abs(uhr(i0,j,k) - rp), abs(uhr(i0-1,j,k) - rm))
+          err_v = max(err_v, abs(vol(i0,j,k)), abs(vol(i0+1,j,k) - ((1.0 + big)*st%vol - rp)), &
+                      abs(vol(i0-1,j,k) - ((1.0 + small)*st%vol + rm)))
+        enddo
+      else
+        do i=fx%G%isc,fx%G%iec
+          err_r = max(err_r, abs(vhr(i,j0,k) - rp), abs(vhr(i,j0-1,k) - rm))
+          err_v = max(err_v, abs(vol(i,j0,k)), abs(vol(i,j0+1,k) - ((1.0 + big)*st%vol - rp)), &
+                      abs(vol(i,j0-1,k) - ((1.0 + small)*st%vol + rm)))
+        enddo
+      endif
+    enddo
+    write(label, '(A,", outflows of ",F3.1," and ",F3.1)') merge("x", "y", in_x), big, small
+    call check_real(error, err_r / st%vol, 0.0, thr=1.0e-12, more=trim(label)//": the remaining transports")
+    call check_real(error, err_v / st%vol, 0.0, thr=1.0e-12, more=trim(label)//": the volumes after the transport")
+    deallocate(vol, uhr, vhr)
+    call end_case(fx, st)
+  enddo ; enddo
+end subroutine test_outflow_limit
 
 !> A transport that is 2.5 times the volume of a cell takes three iterations, after which a uniform tracer is uniform,
 !! the content is conserved and a block is within its limits.
@@ -550,6 +971,48 @@ subroutine test_subcycling(error)
     call end_case(fx, st)
   enddo
 end subroutine test_subcycling
+
+!> A gyre whose transports are up to 2.25 times the volume of a cell in x and 1.06 times it in y in the first layer,
+!! and twice that in the last, takes several iterations, in which cells are emptied and filled again and the
+!! halos are used for more than one iteration between their updates.  A uniform tracer stays uniform, the content of
+!! a smooth tracer is conserved and it has no new extrema, with each scheme and either direction first.  A stencil
+!! that is too narrow for the number of iterations between the halo updates gives fluxes through the faces at the
+!! seam of the periodic domain that differ between the two sides, which breaks the conservation.
+subroutine test_gyre(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(adv_state), target :: st
+  real, allocatable :: t0(:,:,:) ! The tracer before the transport [conc]
+  real :: c0, c1 ! The content of the tracer before and after the transport [conc H L2 ~> conc m3 or conc kg]
+  integer :: n, m, k
+  integer :: isc, iec, jsc, jec ! The computational domain
+  logical :: xf
+  character(len=40) :: label
+
+  do n=1,n_scheme ; do m=1,2
+    xf = (m == 1)
+    label = trim(schemes(n))//merge(", x first", ", y first", xf)
+    call begin_case(fx, st, trim(schemes(n)), 2)
+    isc = fx%G%isc ; iec = fx%G%iec ; jsc = fx%G%jsc ; jec = fx%G%jec
+    call set_gyre(fx, st, 3.0)
+    call set_smooth(fx, st, st%t2)
+    allocate(t0, source=st%t2)
+    call advect(fx, st, x_first=xf)
+    call check_real(error, max_diff(fx, st%t1, st%t1*0.0 + 1.0), 0.0, thr=1.0e-13, &
+                    more=trim(label)//": a uniform tracer stays uniform in the gyre")
+    do k=1,fx%GV%ke
+      c0 = content(fx, st, t0, k, .true.) ; c1 = content(fx, st, st%t2, k, .false.)
+      call check_real(error, c1, c0, thr=1.0e-12, rel=.true., more=trim(label)//": content is conserved in the gyre")
+    enddo
+    call check(error, minval(st%t2(isc:iec,jsc:jec,:)) >= minval(t0(isc:iec,jsc:jec,:)) - 1.0e-12, .true., &
+               more=trim(label)//": the minimum is not lowered in the gyre")
+    call check(error, maxval(st%t2(isc:iec,jsc:jec,:)) <= maxval(t0(isc:iec,jsc:jec,:)) + 1.0e-12, .true., &
+               more=trim(label)//": the maximum is not raised in the gyre")
+    call check(error, max_diff(fx, st%t2, t0) > 1.0e-2, .true., more=trim(label)//": the gyre changes the tracer")
+    deallocate(t0)
+    call end_case(fx, st)
+  enddo ; enddo
+end subroutine test_gyre
 
 !> When the number of iterations is limited the remaining transport is returned, and the cell volumes after the
 !! iterations are updated, so a caller can advect with the remainder until nothing is left, as the offline tracer
@@ -638,8 +1101,154 @@ subroutine test_tracer_scheme(error)
   enddo
 end subroutine test_tracer_scheme
 
+!> A cell whose thickness after the transport is zero is emptied completely, in one iteration, into the next cell,
+!! which has the volume 2 V after the transport and V before it.  With concentrations of 3 in the emptied cell and 1
+!! in the next, the next becomes 2.  The cell can only be emptied because the advection adds 1e-13 of its volume to
+!! it, which is more than the minimum volume of 0.1 Angstrom that the limit on the outflow keeps in it only if the
+!! layer is thicker than 100 m, as here.  With thinner layers, the outflow can never be completed, which is FATAL
+!! with TRACER_ADVECT_RESIDUAL_BUG = False (#346).  This is tested in x and y.
+subroutine test_emptied_cell(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(adv_state), target :: st
+  integer :: d, n, i0, j0
+  logical :: in_x
+
+  do d=1,2 ; do n=1,2
+    in_x = (d == 1)
+    call begin_case(fx, st, trim(schemes(n)), 1)
+    if (in_x) then
+      i0 = fx%G%isc + 2
+      st%h(i0,:,:) = 0.0 ; st%h(i0+1,:,:) = 2.0*h0_m*fx%GV%m_to_H
+      st%uh(i0,:,:) = st%vol ; st%t1(i0,:,:) = 3.0
+    else
+      j0 = fx%G%jsc + 2
+      st%h(:,j0,:) = 0.0 ; st%h(:,j0+1,:) = 2.0*h0_m*fx%GV%m_to_H
+      st%vh(:,j0,:) = st%vol ; st%t1(:,j0,:) = 3.0
+    endif
+    call advect(fx, st)
+    call check_real(error, line_err(fx, st, st%t1, in_x, 4, [2.0]), 0.0, thr=1.0e-12, &
+                    more=trim(schemes(n))//" in "//merge("x", "y", in_x)//": the cell that receives the content")
+    call end_case(fx, st)
+  enddo ; enddo
+end subroutine test_emptied_cell
+
+!> Three cells along x or y have the volumes 2, 0 and 1, in units of the volume V of a cell, before the transport
+!! and 1, 0.5 and 1.5 after it, with transports of V from the first into the second and of 0.5 V from the second
+!! into the third.  With concentrations of 7 in the first cell and 1 in the others, the second cell is filled with
+!! 7 and passes half of it on, so the third cell becomes (1 + 0.5 x 7) / 1.5 = 3.  The transport out of the second
+!! cell can only be done in a second iteration, once the cell has been filled.  With TRACER_ADVECT_RESIDUAL_BUG it
+!! is discarded instead, so the third cell keeps its concentration of 1, which is the legacy behavior that the
+!! option recovers, not a correct result.  The option is true by default, as is ENABLE_BUGS_BY_DEFAULT, whose value
+!! it takes.  The cells are the columns 3 to 5 or the rows 2 to 4, and the reconstructions are exact here, as the
+!! first cell is a peak and the second has the value of the first at the second iteration.
+subroutine test_residual_bug(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(adv_state), target :: st
+  character(len=40) :: opt(1) ! The line of MOM_input text that sets the option
+  real :: h0  ! The thickness of the layers [H ~> m or kg m-2]
+  real :: err ! The largest difference from the expected values [conc]
+  integer :: d, n, v, p0, i0, j0
+  logical :: in_x, fixed
+  character(len=60) :: label
+
+  do d=1,2 ; do n=1,2 ; do v=1,4
+    in_x = (d == 1)
+    select case (v)
+      case (1) ; opt(1) = 'TRACER_ADVECT_RESIDUAL_BUG = False' ; fixed = .true.
+      case (2) ; opt(1) = 'TRACER_ADVECT_RESIDUAL_BUG = True' ; fixed = .false.
+      case (3) ; opt(1) = '(the default)' ; fixed = .false.
+      case default ; opt(1) = 'ENABLE_BUGS_BY_DEFAULT = False' ; fixed = .true.
+    end select
+    if (v == 3) then
+      call begin_case(fx, st, trim(schemes(n)), 1, default_residual=.true.)
+    else
+      call begin_case(fx, st, trim(schemes(n)), 1, extra=opt, default_residual=.true.)
+    endif
+    h0 = h0_m * fx%GV%m_to_H
+    p0 = merge(3, 2, in_x)
+    if (in_x) then
+      i0 = fx%G%isc + p0 - 1
+      st%h(i0+1,:,:) = 0.5*h0 ; st%h(i0+2,:,:) = 1.5*h0
+      st%uh(i0,:,:) = st%vol ; st%uh(i0+1,:,:) = 0.5*st%vol
+      st%t1(i0,:,:) = 7.0
+    else
+      j0 = fx%G%jsc + p0 - 1
+      st%h(:,j0+1,:) = 0.5*h0 ; st%h(:,j0+2,:) = 1.5*h0
+      st%vh(:,j0,:) = st%vol ; st%vh(:,j0+1,:) = 0.5*st%vol
+      st%t1(:,j0,:) = 7.0
+    endif
+    call advect(fx, st)
+    label = trim(schemes(n))//" in "//merge("x", "y", in_x)//", "//trim(opt(1))
+    err = max(line_err(fx, st, st%t1, in_x, p0, [7.0]), line_err(fx, st, st%t1, in_x, p0+1, [7.0]))
+    call check_real(error, err, 0.0, thr=1.0e-13, more=trim(label)//": the first two cells have 7")
+    call check_real(error, line_err(fx, st, st%t1, in_x, p0+2, [merge(3.0, 1.0, fixed)]), 0.0, thr=1.0e-13, &
+                    more=trim(label)//": the third cell has "//merge("3", "1", fixed))
+    call end_case(fx, st)
+  enddo ; enddo ; enddo
+end subroutine test_residual_bug
+
+!> The directions are taken in the order that x_first_in gives, if it is present, and otherwise x first if
+!! G%first_direction is even.  The order is seen in one iteration from a cell that loses 0.8 of its volume to the
+!! east and 0.8 to the north: in the first direction all of it goes, and in the second only the 0.2 of the volume
+!! that is left, so 0.6 of the volume is left to transport in that direction.
+subroutine test_direction_order(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(test_fixture_type), target :: fx
+  type(adv_state), target :: st
+  type(shared_grid_copy) :: saved ! The shared grid, whose first direction is changed here
+  real, allocatable :: vol(:,:,:) ! The volume of each cell before the transport [H L2 ~> m3 or kg]
+  real, allocatable :: uhr(:,:,:) ! The remaining zonal transport [H L2 ~> m3 or kg]
+  real, allocatable :: vhr(:,:,:) ! The remaining meridional transport [H L2 ~> m3 or kg]
+  integer :: fd, opt, i0, j0
+  logical :: xf ! True if x is expected to be first
+  character(len=60) :: label
+
+  do fd=0,1 ; do opt=1,3
+    call begin_case(fx, st, 'PLM', 1)
+    call save_shared_grid(fx, saved)
+    fx%G%first_direction = fd
+    allocate(vol(fx%G%isd:fx%G%ied,fx%G%jsd:fx%G%jed,fx%GV%ke), source=st%vol)
+    allocate(uhr(fx%G%IsdB:fx%G%IedB,fx%G%jsd:fx%G%jed,fx%GV%ke), source=0.0)
+    allocate(vhr(fx%G%isd:fx%G%ied,fx%G%JsdB:fx%G%JedB,fx%GV%ke), source=0.0)
+    i0 = fx%G%isc + 3 ; j0 = fx%G%jsc + 2
+    st%uh(i0,j0,:) = 0.8*st%vol ; st%vh(i0,j0,:) = 0.8*st%vol
+    select case (opt)
+      case (1)
+        call advect_tracer(st%h, st%uh, st%vh, st%OBC, st%dt, fx%G, fx%GV, fx%US, st%CS, st%Reg, &
+                           vol_prev=vol, max_iter_in=1, uhr_out=uhr, vhr_out=vhr)
+        xf = (fd == 0) ; label = "first_direction = "//char(48+fd)//", no x_first_in"
+      case (2)
+        call advect_tracer(st%h, st%uh, st%vh, st%OBC, st%dt, fx%G, fx%GV, fx%US, st%CS, st%Reg, &
+                           x_first_in=.true., vol_prev=vol, max_iter_in=1, uhr_out=uhr, vhr_out=vhr)
+        xf = .true. ; label = "first_direction = "//char(48+fd)//", x_first_in = True"
+      case default
+        call advect_tracer(st%h, st%uh, st%vh, st%OBC, st%dt, fx%G, fx%GV, fx%US, st%CS, st%Reg, &
+                           x_first_in=.false., vol_prev=vol, max_iter_in=1, uhr_out=uhr, vhr_out=vhr)
+        xf = .false. ; label = "first_direction = "//char(48+fd)//", x_first_in = False"
+    end select
+    call check_real(error, uhr(i0,j0,1) / st%vol, merge(0.0, 0.6, xf), thr=1.0e-12, &
+                    more=trim(label)//": the remaining zonal transport")
+    call check_real(error, vhr(i0,j0,1) / st%vol, merge(0.6, 0.0, xf), thr=1.0e-12, &
+                    more=trim(label)//": the remaining meridional transport")
+    deallocate(vol, uhr, vhr)
+    call restore_shared_grid(fx, saved)
+    call end_case(fx, st)
+  enddo ; enddo
+end subroutine test_direction_order
+
 !> The form of the expressions of PPM, the option to use the narrower stencil of PPM:H3 and the option of the order of
 !! the halo transports give the same results as the defaults, to roundoff, for a transport of less than a cell.
+!! This cannot tell whether an option is read at all, and for two of them it is all that can be tested here:
+!!  - TRACER_ADVECT_HALO_TRANSPORT_BUG skips the meridional transports in rows whose transports are only in halo
+!!    columns, but on one PE with a periodic x direction the halo columns are copies of the interior ones, so the
+!!    option has no effect in these tests;
+!!  - USE_HUYNH_STENCIL_BUG, which is only read when the default scheme is PPM:H3, makes the stencil of PPM:H3 2
+!!    instead of 3.  This only matters when the halos are used for more than one iteration, as in test_gyre, but
+!!    PPM:H3 only uses the upwind cell and its two neighbors and no slopes, so 2 seems to be enough, and the gyre
+!!    gives bitwise identical results with either setting, in both orders of the directions.  Whether the option
+!!    is needed at all is asked in #344, so it is not tested beyond this.
 subroutine test_variants(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
@@ -656,7 +1265,10 @@ subroutine test_variants(error)
     call end_case(fx, st)
     select case (v)
       case (1) ; opt(1) = 'TRACER_ADVECT_ANSWER_DATE = 20270101' ; opt(2) = 'TRACER_ADVECT_HALO_TRANSPORT_BUG = False'
-      case (2) ; opt(1) = 'USE_HUYNH_STENCIL_BUG = True' ; opt(2) = 'TRACER_ADVECT_HALO_TRANSPORT_BUG = True'
+      case (2)
+        ! USE_HUYNH_STENCIL_BUG is only read for PPM:H3, so PPM sets the default answer date instead.
+        opt(1) = 'TRACER_ADVECT_ANSWER_DATE = 20261231' ; opt(2) = 'TRACER_ADVECT_HALO_TRANSPORT_BUG = True'
+        if (n == 3) opt(1) = 'USE_HUYNH_STENCIL_BUG = True'
       case default
         opt(1) = 'TRACER_ADVECT_HALO_TRANSPORT_BUG = True' ; opt(2) = 'TRACER_ADVECTION_MAX_ITERATIONS = 10'
     end select
@@ -673,21 +1285,36 @@ end subroutine test_variants
 !> The advective fluxes that are diagnosed are the time averages of the fluxes of the tracer, so the change in
 !! the content of each cell, from the volume that it had before the transport to the volume it has after, is minus
 !! the divergence of the fluxes times the time step.  The convergence that is diagnosed is that divergence
-!! per unit area, and the flux in the vertical sum is the sum of the fluxes of the layers.  The flux at a face
-!! between a block of ones and zeros is the Courant number times the volume of a layer, divided by the time step.
+!! per unit area, and the fluxes in the vertical sums are the sums of the fluxes of the layers.  This is tested with
+!! the uniform cell areas of the grid, and with areas that differ by up to 30% between cells, which change the
+!! volumes of the cells before the transport and the convergence per unit area.  The flux at a face between a
+!! block of ones and zeros is the Courant number times the volume of a layer, divided by the time step.
 subroutine test_diagnostic_fluxes(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(adv_state), target :: st
+  type(shared_grid_copy) :: saved ! The shared grid, whose cell areas are changed here
   real, pointer :: p_adx(:,:,:), p_ady(:,:,:), p_adv(:,:,:) ! Pointers to the diagnostic arrays [conc H L2 T-1]
   real, pointer :: p_adx2(:,:), p_ady2(:,:) ! Pointers to the vertically summed diagnostic arrays
   real, allocatable :: t0(:,:,:) ! The tracer before the transport [conc]
-  real :: vol_before, vol_after, div, scale, err_c, err_a, err_s ! Terms of the budget of a cell
+  real :: vol_before, vol_after, div, scale, err_c, err_a, err_s, err_s2 ! Terms of the budget of a cell
+  real :: area0 ! The area of the cells of the grid [L2 ~> m2]
   real :: c ! The Courant number of the transport of the block [nondim]
-  integer :: i, j, k, n
+  integer :: i, j, k, n, na
+  character(len=40) :: label
 
-  do n=1,n_scheme
+  do na=1,2 ; do n=1,n_scheme
     call begin_case(fx, st, trim(schemes(n)), 1)
+    label = trim(schemes(n))//merge(", uniform areas", ", varying areas", na == 1)
+    if (na == 2) then
+      call save_shared_grid(fx, saved)
+      area0 = fx%G%areaT(fx%G%isc,fx%G%jsc)
+      do j=fx%G%jsd,fx%G%jed ; do i=fx%G%isd,fx%G%ied
+        fx%G%areaT(i,j) = area0 * (1.0 + 0.3*sin(2.0*pi*real(wrap_i(fx%G%isc, st%ni, i) - fx%G%isc)/real(st%ni) + &
+                                               0.7*real(clamp_j(fx%G%jsc, st%nj, j))))
+        fx%G%IareaT(i,j) = 1.0 / fx%G%areaT(i,j)
+      enddo ; enddo
+    endif
     ! Re-register the first tracer with the flux diagnostics, in a new registry
     call tracer_registry_end(st%Reg)
     call tracer_registry_init(fx%PF, st%Reg)
@@ -698,7 +1325,7 @@ subroutine test_diagnostic_fluxes(error)
     allocate(t0, source=st%t1)
     ! The fluxes are those of a single pass, which takes the Courant numbers of this transport to be below one.
     call advect(fx, st)
-    err_c = 0.0 ; err_a = 0.0 ; err_s = 0.0 ; scale = maxval(abs(st%adx)) * st%dt
+    err_c = 0.0 ; err_a = 0.0 ; err_s = 0.0 ; err_s2 = 0.0 ; scale = maxval(abs(st%adx)) * st%dt
     do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
       vol_after = fx%G%areaT(i,j) * st%h(i,j,k)
       vol_before = vol_after + ((st%uh(i,j,k) - st%uh(i-1,j,k)) + (st%vh(i,j,k) - st%vh(i,j-1,k)))
@@ -709,15 +1336,23 @@ subroutine test_diagnostic_fluxes(error)
     do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc-1,fx%G%iec
       err_s = max(err_s, abs(st%adx2(i,j) - sum(st%adx(i,j,:))))
     enddo ; enddo
+    do j=fx%G%jsc-1,fx%G%jec ; do i=fx%G%isc,fx%G%iec
+      err_s2 = max(err_s2, abs(st%ady2(i,j) - sum(st%ady(i,j,:))))
+    enddo ; enddo
+    call check(error, maxval(abs(st%ady)) > 0.1*maxval(abs(st%adx)), .true., &
+               more=trim(label)//": the meridional fluxes are not negligible")
     call check_real(error, err_c / scale, 0.0, thr=1.0e-11, &
-                    more=trim(schemes(n))//": the flux divergence gives the change of content")
+                    more=trim(label)//": the flux divergence gives the change of content")
     call check_real(error, err_a / (scale / st%dt), 0.0, thr=1.0e-11, &
-                    more=trim(schemes(n))//": the diagnosed convergence is the divergence of the fluxes")
+                    more=trim(label)//": the diagnosed convergence is the divergence of the fluxes")
     call check_real(error, err_s / (scale / st%dt), 0.0, thr=1.0e-11, &
-                    more=trim(schemes(n))//": the vertical sum of the zonal flux")
+                    more=trim(label)//": the vertical sum of the zonal flux")
+    call check_real(error, err_s2 / (scale / st%dt), 0.0, thr=1.0e-11, &
+                    more=trim(label)//": the vertical sum of the meridional flux")
     deallocate(t0)
+    if (na == 2) call restore_shared_grid(fx, saved)
     call end_case(fx, st)
-  enddo
+  enddo ; enddo
 
   ! The flux through a face of a block of ones, in a field of zeros, with a single zonal transport
   c = 0.4
@@ -838,15 +1473,20 @@ subroutine test_dry_donor(error)
   enddo
 end subroutine test_dry_donor
 
-!> Set up an open boundary with one segment across x or y, whose reservoir of the first tracer is 1.
-subroutine build_obc(fx, st, in_x)
+!> Set up an open boundary with one specified segment on a face across x or y, whose reservoir of the first tracer
+!! is 1.  A segment across x is on the face two cells from the west edge of the domain, east of the column 3, and a
+!! segment across y is on the face two cells from the south edge, north of the row 3.  The direction of the segment
+!! is that of the side of the domain that it bounds, so that the cells on the other side of it are outside.
+subroutine build_obc(fx, st, direction)
   type(test_fixture_type), intent(in)    :: fx  !< The model setup
   type(adv_state),         intent(inout) :: st  !< The state, whose open boundary structure is allocated here
-  logical,                 intent(in)    :: in_x !< If true, the segment is across x, on the face
-                                                !! two cells from the west edge of the domain, and if false it is
-                                                !! across y, on the face two cells from the south edge
-  integer :: i, j
+  integer,                 intent(in)    :: direction !< The direction of the segment, OBC_DIRECTION_W, E, S or N
+  integer :: i, j, sgn
+  logical :: in_x
 
+  in_x = ((direction == OBC_DIRECTION_W) .or. (direction == OBC_DIRECTION_E))
+  ! The segment numbers are negative for segments on the west and south and positive on the east and north.
+  sgn = 1 ; if ((direction == OBC_DIRECTION_W) .or. (direction == OBC_DIRECTION_S)) sgn = -1
   allocate(st%OBC)
   st%OBC%OBC_pe = .true. ; st%OBC%number_of_segments = 1
   st%OBC%open_u_BCs_exist_globally = .true. ; st%OBC%open_v_BCs_exist_globally = .true.
@@ -858,60 +1498,73 @@ subroutine build_obc(fx, st, in_x)
   associate (seg => st%OBC%segment(1))
     seg%on_pe = .true. ; seg%specified = .true. ; seg%open = .false.
     seg%is_E_or_W = in_x ; seg%is_N_or_S = .not.in_x
+    seg%direction = direction
     allocate(seg%tr_Reg)
     seg%tr_Reg%ntseg = 1 ; seg%tr_Reg%Tr(1)%ntr_index = 1
     allocate(seg%tr_Reg%Tr(1)%tres(fx%G%IsdB:fx%G%IedB,fx%G%JsdB:fx%G%JedB,fx%GV%ke), source=1.0)
     if (in_x) then
-      seg%direction = OBC_DIRECTION_W
       seg%HI%IsdB = fx%G%isc + 2 ; seg%HI%jsd = fx%G%jsc ; seg%HI%jed = fx%G%jec
-      do j=fx%G%jsc,fx%G%jec ; st%OBC%segnum_u(seg%HI%IsdB,j) = -1 ; enddo
+      do j=fx%G%jsc,fx%G%jec ; st%OBC%segnum_u(seg%HI%IsdB,j) = sgn ; enddo
     else
-      seg%direction = OBC_DIRECTION_S
       seg%HI%JsdB = fx%G%jsc + 2 ; seg%HI%JedB = seg%HI%JsdB ; seg%HI%isd = fx%G%isc ; seg%HI%ied = fx%G%iec
-      do i=fx%G%isc,fx%G%iec ; st%OBC%segnum_v(i,seg%HI%JsdB) = -1 ; enddo
+      do i=fx%G%isc,fx%G%iec ; st%OBC%segnum_v(i,seg%HI%JsdB) = sgn ; enddo
     endif
   end associate
 end subroutine build_obc
 
-!> A uniform flow in a tracer field of zero, through a boundary face of an open boundary segment that is a specified
-!! inflow, carries the concentration of the reservoir of the segment (here 1) rather than that of the cell upwind of
-!! the face, so the first cell downwind of the face gains a concentration equal to the Courant number, and the cell
-!! upwind, which is outside the open boundary, does not change.  Without the open boundary nothing changes.
+!> A uniform flow through a boundary face of an open boundary segment that is a specified inflow carries the
+!! concentration of the reservoir of the segment (here 1) rather than that of the cell upwind of the face, which is
+!! outside the open boundary and does not change.  The tracer is 2 in the first cell inside and 0 elsewhere, so the
+!! cell inside, which is a peak, loses 2 c and gains c, and the next cell gains 2 c.  Nothing else changes.  The
+!! cell outside has the concentration of the reservoir in the reconstructions, but with the cells on either side of
+!! it, of 0 and 2, it has a slope there, so that the reconstruction would carry more than the reservoir
+!! concentration.  This is tested for segments on the west, east, south and north sides of the domain, with the
+!! flow into the domain.
+!!
+!! The segments are specified ones.  For open segments that are not specified, advect_x sets the flux of every
+!! inflow to that of the reservoir, while advect_y only does so for inflow from a masked cell, and otherwise uses the
+!! reconstruction in which the cell outside has the concentration of the reservoir.  These differ when the cell
+!! outside is not land and the slopes there are not zero.  Which is intended is asked in #345, so
+!! this is not tested.
 subroutine test_obc(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type), target :: fx
   type(adv_state), target :: st
   real :: c ! The Courant number of the transport [nondim]
-  integer :: n, m, i0, j0
+  integer :: n, m, p_in, p_out, nq
+  integer :: dirs(4) ! The directions of the segments
   logical :: in_x
+  character(len=20) :: label
 
   c = 0.3
-  do m=1,2 ; do n=1,2
-    in_x = (m == 1)
+  dirs = [OBC_DIRECTION_W, OBC_DIRECTION_E, OBC_DIRECTION_S, OBC_DIRECTION_N]
+  do m=1,4 ; do n=1,2
+    in_x = (m <= 2)
     call begin_case(fx, st, merge('PLM', 'PPM', n == 1), 1)
-    call build_obc(fx, st, in_x)
+    call build_obc(fx, st, dirs(m))
     st%t1(:,:,:) = 0.0
-    i0 = fx%G%isc + 2 ; j0 = fx%G%jsc + 2
-    if (in_x) then
-      call set_transports(fx, st, c, 0.0, .false., same_k=.true.)
-    else
-      call set_transports(fx, st, 0.0, c, .false., same_k=.true.)
-    endif
+    ! The segment is between the cells 3 and 4, the flow is from the outside, and the cell inside is p_in.
+    select case (m)
+      case (1) ; call set_transports(fx, st, c, 0.0, .false., same_k=.true.) ; p_in = 4 ; label = 'west segment'
+      case (2) ; call set_transports(fx, st, -c, 0.0, .false., same_k=.true.) ; p_in = 3 ; label = 'east segment'
+      case (3) ; call set_transports(fx, st, 0.0, c, .false., same_k=.true.) ; p_in = 4 ; label = 'south segment'
+      case default
+        call set_transports(fx, st, 0.0, -c, .false., same_k=.true.) ; p_in = 3 ; label = 'north segment'
+    end select
+    p_out = 7 - p_in ; nq = merge(st%nj, st%ni, in_x)
+    label = trim(label)//merge(', PLM', ', PPM', n == 1)
+    if (in_x) then ; st%t1(fx%G%isc+p_in-1,:,:) = 2.0 ; else ; st%t1(:,fx%G%jsc+p_in-1,:) = 2.0 ; endif
     call advect(fx, st)
-    if (in_x) then
-      call check_real(error, st%t1(i0+1,fx%G%jsc+1,2), c, thr=1.0e-14, &
-                      more="the cell downwind of the open boundary gains the Courant number times the reservoir, x")
-      call check_real(error, st%t1(i0,fx%G%jsc+1,2), 0.0, thr=0.0, more="the cell outside the open boundary is "// &
-                      "not changed, x")
-      call check_real(error, sum(abs(st%t1(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,2))), &
-                      c * real(fx%G%jec - fx%G%jsc + 1), thr=1.0e-13, more="nothing else changes, x")
-    else
-      call check_real(error, st%t1(fx%G%isc+1,j0+1,2), c, thr=1.0e-14, &
-                      more="the cell downwind of the open boundary gains the Courant number times the reservoir, y")
-      call check_real(error, sum(abs(st%t1(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,2))), &
-                      c * real(fx%G%iec - fx%G%isc + 1), thr=1.0e-13, more="nothing else changes, y")
-    endif
-    deallocate(st%OBC%segment(1)%tr_Reg, st%OBC%segment, st%OBC%segnum_u, st%OBC%segnum_v)
+    call check_real(error, line_err(fx, st, st%t1, in_x, p_in, [2.0 - c]), 0.0, thr=1.0e-14, &
+                    more=trim(label)//": the cell inside gains the Courant number times the reservoir")
+    call check_real(error, line_err(fx, st, st%t1, in_x, 2*p_in - p_out, [2.0*c]), 0.0, thr=1.0e-14, &
+                    more=trim(label)//": the next cell inside")
+    call check_real(error, line_err(fx, st, st%t1, in_x, p_out, [0.0]), 0.0, thr=0.0, &
+                    more=trim(label)//": the cell outside the open boundary is not changed")
+    call check_real(error, sum(abs(st%t1(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,:))), &
+                    (2.0 + c) * real(nq * fx%GV%ke), thr=1.0e-12, more=trim(label)//": nothing else changes")
+    deallocate(st%OBC%segment(1)%tr_Reg)
+    deallocate(st%OBC%segment, st%OBC%segnum_u, st%OBC%segnum_v)
     deallocate(st%OBC)
     call end_case(fx, st)
   enddo ; enddo

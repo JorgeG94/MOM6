@@ -2,8 +2,8 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
-!> Driver for the unit tests of the full convective adjustment with dimensional rescaling.
-!! that the results in MKS units do not depend on the units.
+!> Driver for the unit tests of the full convective adjustment with dimensional rescaling, which checks that the
+!! results in MKS units do not depend on the units.
 program test_MOM_full_convection_rescaled
 
 use MOM_full_convection_tests, only : collect_tests

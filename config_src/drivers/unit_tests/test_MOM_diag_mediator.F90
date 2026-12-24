@@ -35,7 +35,12 @@ call set_test_diagnostics([character(len=60) :: &
     'ocean_model:dmo_psv', 'ocean_model:dmo_custom', 'ocean_model:dmo_static1', &
     'ocean_model:dmo_TLc', 'ocean_model:dmo_BLc', 'ocean_model:dmo_CuLc', 'ocean_model:dmo_CvLc', &
     'ocean_model:dmo_B1c', 'ocean_model:dmo_Cu1c', 'ocean_model:dmo_Cv1c', &
-    'ocean_model:dmo_point', 'ocean_model:dmo_vfalse', 'ocean_model:dmo_zpoint'])
+    'ocean_model:dmo_point', 'ocean_model:dmo_vfalse', 'ocean_model:dmo_zpoint', &
+    'ocean_model:dmr_vd_req', 'ocean_model:dmo_CvL_ones', 'ocean_model:dmo_Cv1_ones', &
+    'ocean_model:dmo_static_Cv1', 'ocean_model:dmo_pu_m', 'ocean_model:dmo_pv_m', &
+    'ocean_model:dmo_int_xy', 'ocean_model:dmo_int_xy_xyave', 'ocean_model:dmo_vext_xy', &
+    'ocean_model:dmo_vext_xy_xyave', 'ocean_model:dmo_Cu_xy', 'ocean_model:dmo_Cu_xy_xyave', &
+    'ocean_model:dmo_Cv_xy', 'ocean_model:dmo_Cv_xy_xyave'])
 call test_infra_init()
 call run_unit_test_driver(collect_tests, "test_MOM_diag_mediator")
 call test_infra_end()

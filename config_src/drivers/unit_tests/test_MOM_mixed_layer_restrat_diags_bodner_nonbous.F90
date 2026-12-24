@@ -2,7 +2,7 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
-!> Driver for the unit test of the diagnostics of the  mixed-layer restratification.
+!> Driver for the unit test of the diagnostics of the mixed-layer restratification.
 program test_MOM_mixed_layer_restrat_diags_bodner_nonbous
 
 use MOM_mixed_layer_restrat_diags_tests, only : collect_bodner_nonbous_tests

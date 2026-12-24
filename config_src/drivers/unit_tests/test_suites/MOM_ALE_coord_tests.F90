@@ -44,15 +44,19 @@ subroutine collect_tests(tests)
     new_unittest("zstar zScale and eta_orig", test_zstar_zscale_eta), &
     new_unittest("zstar rigid top at zero matches default", test_zstar_rigid_zero), &
     new_unittest("zstar rigid top below surface", test_zstar_rigid_below), &
+    new_unittest("zstar rigid top and sea floor clamps", test_zstar_rigid_clamps), &
     new_unittest("sigma lifecycle", test_sigma_lifecycle), &
     new_unittest("sigma layers are fractions of the column", test_sigma_fractions), &
     new_unittest("sigma flat surface and uniform fractions", test_sigma_uniform), &
     new_unittest("sigma inflates thin layers", test_sigma_inflate), &
     new_unittest("rho lifecycle", test_rho_lifecycle), &
     new_unittest("rho linear stratification places target densities", test_rho_linear), &
+    new_unittest("rho densities at the reference pressure", test_rho_ref_pressure), &
+    new_unittest("rho rigid top is ignored", test_rho_rigid_top), &
     new_unittest("rho integrating downward", test_rho_downward), &
     new_unittest("rho out-of-range targets inflate vanished layers", test_rho_out_of_range), &
     new_unittest("rho single massive layer", test_rho_single_layer), &
+    new_unittest("rho shorter column keeps its thickness", test_rho_short_column), &
     new_unittest("rho column from the iterative builder", test_rho_iterative), &
     new_unittest("copy_finite_thicknesses", test_copy_finite_thicknesses), &
     new_unittest("old_inflate_layers_1d", test_old_inflate_layers), &
@@ -130,26 +134,38 @@ subroutine test_zstar_stretch_down(error)
   call end_coord_zlike(CS)
 end subroutine test_zstar_stretch_down
 
-!> The interfaces span exactly [-depth, eta] and are monotonic for a range of free surface heights.
+!> The interfaces span exactly [-depth, eta] and are monotonic for a range of free surface heights, and in
+!! columns shallower than the target resolution the deepest layers are inflated to the minimum thickness.
 subroutine test_zstar_conserved(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(zlike_CS), pointer :: CS ! The z-like coordinate control structure
   real :: zi(6)     ! Interface positions [m]
-  real :: eta(4)    ! Free surface heights [m]
+  real :: depth(6)  ! Depths of the sea floor [m]
+  real :: eta(6)    ! Free surface heights [m]
   real :: h_min     ! The smallest layer thickness [m]
   integer :: n, k
 
   nullify(CS)
   call init_coord_zlike(CS, 5, [5., 10., 15., 20., 25.])
   call set_zlike_params(CS, min_thickness=0.01)
-  eta = [-30., -1., 0., 40.]
+  ! In the first four columns the 75 m of target resolution fit in the column, so no layer is inflated.  In the
+  ! last two the sea floor at -20 m is above the notional levels at about -30 and -50 m, so the two deepest
+  ! layers are inflated to the minimum thickness, which then binds.
+  depth = [75., 75., 75., 75., 20., 20.]
+  eta = [-30., -1., 0., 40., 0., -1.]
   do n = 1, size(eta)
-    call build_zstar_column(CS, 75., 75. + eta(n), zi)
+    call build_zstar_column(CS, depth(n), depth(n) + eta(n), zi)
     call check_real(error, zi(1), eta(n), more="top is at eta", thr=0.)
-    call check_real(error, zi(6), -75., more="bottom is at -depth", thr=0.)
+    call check_real(error, zi(6), -depth(n), more="bottom is at -depth", thr=0.)
     h_min = huge(h_min)
     do k = 1, 5 ; h_min = min(h_min, zi(k) - zi(k+1)) ; enddo
-    call check(error, h_min >= 0.01, .true., more="all layers at least min_thickness")
+    ! The tolerance allows for the roundoff in the differences of interface heights of order 20 m.
+    call check(error, h_min >= 0.01 - 1.e-12, .true., more="all layers at least min_thickness")
+    if (depth(n) < 75.) then
+      call check_real(error, h_min, 0.01, more="the minimum thickness binds in a shallow column", thr=1.e-12)
+      call check_real_array(error, zi(4:5) - zi(5:6), [0.01, 0.01], &
+                            more="the two deepest layers are inflated", thr=1.e-12)
+    endif
   enddo
   call end_coord_zlike(CS)
 end subroutine test_zstar_conserved
@@ -245,6 +261,30 @@ subroutine test_zstar_rigid_below(error)
   call end_coord_zlike(CS)
 end subroutine test_zstar_rigid_below
 
+!> With a rigid top the interfaces below the top of the column are kept at or below the rigid top, and at or above
+!! the sea floor plus the minimum thicknesses of the layers below them.
+subroutine test_zstar_rigid_clamps(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(zlike_CS), pointer :: CS ! The z-like coordinate control structure
+  real :: zi(5) ! Interface positions [m]
+
+  nullify(CS)
+  call init_coord_zlike(CS, 4, [10., 10., 10., 10.])
+  call set_zlike_params(CS, min_thickness=0.1)
+  ! The surface is at 20 m, above a rigid top at 0, and the stretching is 120/100 = 1.2.  The notional level
+  ! z*=-10 would be at 20 - 1.2*10 = 8, above the rigid top, so it is clamped to the rigid top at 0, while the
+  ! levels z*=-20 and -30 are at 20 - 24 = -4 and 20 - 36 = -16.
+  call build_zstar_column(CS, 100., 120., zi, z_rigid_top=0., eta_orig=20.)
+  call check_real_array(error, zi, [20., 0., -4., -16., -100.], more="interfaces clamped to the rigid top", &
+                        thr=1.e-12)
+  ! In a 10 m column the notional levels at -10, -20 and -30 are at or below the sea floor, so they are raised
+  ! to leave the minimum thickness of 0.1 m for each layer below them.
+  call build_zstar_column(CS, 10., 10., zi, z_rigid_top=0., eta_orig=0.)
+  call check_real_array(error, zi, [0., -9.7, -9.8, -9.9, -10.], more="interfaces clamped above the sea floor", &
+                        thr=1.e-12)
+  call end_coord_zlike(CS)
+end subroutine test_zstar_rigid_clamps
+
 !> Check that the sigma control structure can be initialized and deallocated.
 subroutine test_sigma_lifecycle(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
@@ -329,15 +369,16 @@ end subroutine test_rho_lifecycle
 !!
 !! The equation of state is rho = 1000 - 0.2*T, with T = 20 - 0.1*z' where z' is the depth below the
 !! surface, so the density is 996 + 0.02*z' at layer centers.  The top of the column has density 996.0
-!! and the bottom 996.8.
-subroutine linear_column(EOS, interp_CS, T, S)
+!! and the bottom 996.8.  If dRho_dp is present, dRho_dp times the pressure is added to the density.
+subroutine linear_column(EOS, interp_CS, T, S, dRho_dp)
   type(EOS_type),       intent(out) :: EOS       !< Linear equation of state
   type(interp_CS_type), intent(out) :: interp_CS !< Interpolation controls
   real,                 intent(out) :: T(4)      !< Temperature [degC]
   real,                 intent(out) :: S(4)      !< Salinity [ppt]
+  real,       optional, intent(in)  :: dRho_dp   !< The partial derivative of density with pressure [s2 m-2]
   integer :: k
 
-  call EOS_manual_init(EOS, form_of_EOS=EOS_LINEAR, Rho_T0_S0=1000., dRho_dT=-0.2, dRho_dS=0.8)
+  call EOS_manual_init(EOS, form_of_EOS=EOS_LINEAR, Rho_T0_S0=1000., dRho_dT=-0.2, dRho_dS=0.8, dRho_dp=dRho_dp)
   ! PLM with boundary extrapolation reproduces a linear profile exactly.
   call set_interp_scheme(interp_CS, "PLM")
   call set_interp_extrap(interp_CS, .true.)
@@ -379,10 +420,73 @@ subroutine test_rho_linear(error)
   call end_coord_rho(CS)
 end subroutine test_rho_linear
 
+!> The densities of the source column are found at the reference pressure.  With a linear equation of state whose
+!! density increases with pressure, targets that are raised by dRho_dp times the reference pressure give the
+!! interfaces of the incompressible column in test_rho_linear, while without the reference pressure they do not.
+subroutine test_rho_ref_pressure(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(rho_CS), pointer :: CS => null() ! The rho coordinate control structure
+  type(EOS_type) :: EOS ! Linear equation of state
+  type(interp_CS_type) :: interp_CS ! Interpolation controls
+  real :: T(4), S(4) ! The source column properties [degC], [ppt]
+  real :: h(4)       ! Source layer thicknesses [m]
+  real :: zi(5)      ! Interface positions [m]
+  real :: dRho_dp    ! The partial derivative of density with pressure [s2 m-2]
+  real :: p_ref      ! The reference pressure [Pa]
+  real :: rho_shift  ! The increase in density at the reference pressure [kg m-3]
+
+  dRho_dp = 4.e-7 ; p_ref = 2.e7
+  rho_shift = dRho_dp * p_ref  ! This is 8 kg m-3.
+  call linear_column(EOS, interp_CS, T, S, dRho_dp=dRho_dp)
+  h(:) = 10.
+  call init_coord_rho(CS, 4, p_ref, [995. + rho_shift, 996.1 + rho_shift, 996.4 + rho_shift, &
+                                     996.7 + rho_shift, 997. + rho_shift], interp_CS)
+  call set_rho_params(CS, min_thickness=1.e-3)
+  call build_rho_column(CS, 4, 40., h, T, S, EOS, zi, h_neglect=1.e-30)
+  ! With gfortran the interfaces are found exactly (the measured error is 0), as for test_rho_linear.  The tolerance
+  ! allows for a few hundred roundoff errors on values of order 40 m with other compilers.
+  call check_real_array(error, zi, [0., -5., -20., -35., -40.], more="interfaces at the shifted target densities", &
+                        thr=1.e-12)
+  ! At zero pressure every density in the column is about 8 kg m-3 lighter than the targets, so the layers above
+  ! the deepest target collapse at the bottom (the second interface is measured at -39.997 m, 35 m below -5 m).
+  call set_rho_params(CS, ref_pressure=0.)
+  call build_rho_column(CS, 4, 40., h, T, S, EOS, zi, h_neglect=1.e-30)
+  call check(error, abs(zi(2) + 5.) > 1., .true., more="the interfaces depend on the reference pressure")
+  call end_coord_rho(CS)
+end subroutine test_rho_ref_pressure
+
+!> build_rho_column accepts the height of a rigid top and the original height of the top of the column, which
+!! build_rho_grid passes under an ice shelf, but does not use them, so the interfaces are the same as without
+!! them.  This test documents that behavior; it is not a statement that a rigid top should be ignored.
+subroutine test_rho_rigid_top(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(rho_CS), pointer :: CS => null() ! The rho coordinate control structure
+  type(EOS_type) :: EOS ! Linear equation of state
+  type(interp_CS_type) :: interp_CS ! Interpolation controls
+  real :: T(4), S(4) ! The source column properties [degC], [ppt]
+  real :: h(4)       ! Source layer thicknesses [m]
+  real :: zi(5)      ! Interface positions with a rigid top [m]
+  real :: zd(5)      ! Interface positions without a rigid top [m]
+
+  call linear_column(EOS, interp_CS, T, S)
+  h(:) = 10.
+  call init_coord_rho(CS, 4, 0., [995., 996.1, 996.4, 996.7, 997.], interp_CS)
+  call set_rho_params(CS, min_thickness=1.e-3)
+  ! The 40 m column sits on a sea floor at -50 m, so its top is at -10 m, under a rigid top at -10 m.
+  call build_rho_column(CS, 4, 50., h, T, S, EOS, zd, h_neglect=1.e-30)
+  call build_rho_column(CS, 4, 50., h, T, S, EOS, zi, z_rigid_top=-10., eta_orig=-10., h_neglect=1.e-30)
+  call check_real_array(error, zi, zd, more="a rigid top at the top of the column is ignored", thr=0.)
+  ! A rigid top at -20 m, below the top of the column, is also ignored.
+  call build_rho_column(CS, 4, 50., h, T, S, EOS, zi, z_rigid_top=-20., eta_orig=-10., h_neglect=1.e-30)
+  call check_real_array(error, zi, zd, more="a rigid top below the top of the column is ignored", thr=0.)
+  call check_real_array(error, zd, [-10., -15., -30., -45., -50.], more="column without a rigid top", thr=1.e-8)
+  call end_coord_rho(CS)
+end subroutine test_rho_rigid_top
+
 !> The iterative builder of the rho grid, which production code does not call, finds the same grid as the
 !! direct builder for a linear stratification (the interfaces at the target densities), measures the heights
-!! upward from the bottom or downward from the surface, copies a column with one massive layer, and, for a column
-!! with a tolerance on the deviation that is large enough to stop at once.
+!! upward from the bottom or downward from the surface, copies a column with one massive layer, and accepts the
+!! optional tolerance on the deviation of the grid.
 subroutine test_rho_iterative(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(rho_CS), pointer :: CS => null() ! The rho coordinate control structure
@@ -417,7 +521,9 @@ subroutine test_rho_iterative(error)
   call check_real_array(error, zi, [0., -40., -40., -40., -40.], more="iterative builder, one massive layer", thr=0.)
   call end_coord_rho(CS)
 
-  ! With a tolerance on the deviation, a grid that is already at the target is the same after the iteration.
+  ! This case only checks that the optional tolerance on the deviation is accepted.  The number of iterations is
+  ! fixed at 1 in build_rho_column_iteratively, and leaving the loop early after the only pass gives the same
+  ! grid as finishing it, so the result cannot depend on the tolerance.  The grid is also already at the target.
   h(:) = 10.
   call init_coord_rho(CS, 4, 0., [995., 996.2, 996.4, 996.6, 997.], interp_CS)
   call set_rho_params(CS, min_thickness=1.e-3)
@@ -426,13 +532,6 @@ subroutine test_rho_iterative(error)
                         thr=1.e-8)
   call end_coord_rho(CS)
   call end_remapping(remapCS)
-
-  ! If the column has fewer layers than the target grid and only one is massive, the other layers are empty.
-  call init_coord_rho(CS, 4, 0., [995., 996.1, 996.4, 996.7, 997.], interp_CS)
-  call set_rho_params(CS, min_thickness=1.e-3)
-  call build_rho_column(CS, 3, 30., [30., 0., 0.], T(1:3), S(1:3), EOS, zi(1:4), h_neglect=1.e-30)
-  call check_real_array(error, zi(1:4), [0., -30., -30., -30.], more="one massive layer of a shorter column", thr=0.)
-  call end_coord_rho(CS)
 end subroutine test_rho_iterative
 
 !> When integrating downward the interface positions start from zero at the top.
@@ -477,7 +576,9 @@ subroutine test_rho_out_of_range(error)
   call end_coord_rho(CS)
 end subroutine test_rho_out_of_range
 
-!> If only one layer of the source column is massive, the layer thicknesses are copied.
+!> If only one layer of the source column is massive, the layer thicknesses are copied.  If the source column
+!! has fewer layers than the target grid and its first layer is the only massive one, that layer is copied and
+!! the other layers are empty.
 subroutine test_rho_single_layer(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(rho_CS), pointer :: CS => null() ! The rho coordinate control structure
@@ -493,8 +594,49 @@ subroutine test_rho_single_layer(error)
   call set_rho_params(CS, min_thickness=1.e-3)
   call build_rho_column(CS, 4, 40., h, T, S, EOS, zi, h_neglect=1.e-30)
   call check_real_array(error, zi, [0., -40., -40., -40., -40.], more="one massive layer", thr=0.)
+  ! The interfaces of all 4 target layers are returned for a source column of 3 layers.
+  call build_rho_column(CS, 3, 30., [30., 0., 0.], T(1:3), S(1:3), EOS, zi, h_neglect=1.e-30)
+  call check_real_array(error, zi, [0., -30., -30., -30., -30.], more="one massive layer of a shorter column", thr=0.)
   call end_coord_rho(CS)
 end subroutine test_rho_single_layer
+
+!> A source column with fewer layers than the target grid and at most one layer thicker than the minimum
+!! thickness should keep its total thickness, so that the top interface stays at the top of the column.
+!!
+!! Known bug #165: in this case build_rho_column copies only the first source layer into the first new layer
+!! and drops the thicknesses of the others, so the checks below fail until the bug is fixed.  This path can be
+!! reached from diag_remap_update, where the source column has GV%ke layers and the diagnostic grid has its own
+!! number of layers, although there the minimum thickness is 0, so only if no more than one layer has a nonzero
+!! thickness.  The checks are on the total thickness only, so they do not depend on how a fix distributes it.
+subroutine test_rho_short_column(error)
+  type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  type(rho_CS), pointer :: CS => null() ! The rho coordinate control structure
+  type(EOS_type) :: EOS ! Linear equation of state
+  type(interp_CS_type) :: interp_CS ! Interpolation controls
+  real :: T(4), S(4) ! The source column properties [degC], [ppt]
+  real :: h(3)       ! Source layer thicknesses [m]
+  real :: h_tot      ! The total thickness of the source column [m]
+  real :: zi(5)      ! Interface positions [m]
+
+  call linear_column(EOS, interp_CS, T, S)
+  call init_coord_rho(CS, 4, 0., [995., 996.1, 996.4, 996.7, 997.], interp_CS)
+  call set_rho_params(CS, min_thickness=1.e-3)
+  ! The only massive layer is the second, so the new layers should add up to 30 m, with the bottom at -30 m and
+  ! the top at 0.  Without the fix all interfaces are at -30 m.
+  call build_rho_column(CS, 3, 30., [0., 30., 0.], T(1:3), S(1:3), EOS, zi, h_neglect=1.e-30)
+  call check_real(error, zi(5), -30., more="the bottom of a shorter column is at -depth", thr=0.)
+  call check_real(error, zi(1) - zi(5), 30., thr=0., &
+                  more="a shorter column whose second layer is massive keeps its thickness (bug #165)")
+  ! All three 0.5 mm layers are thinner than the minimum thickness of 1 mm, so this 1.5 mm column is also copied,
+  ! and its new layers should add up to 1.5 mm.  Without the fix only the first 0.5 mm layer is kept.  The tolerance
+  ! allows for the roundoff in the sum of the thicknesses.
+  h(:) = 0.5e-3
+  h_tot = (h(1) + h(2)) + h(3)
+  call build_rho_column(CS, 3, h_tot, h, T(1:3), S(1:3), EOS, zi, h_neglect=1.e-30)
+  call check_real(error, zi(1) - zi(5), h_tot, thr=1.e-15, &
+                  more="a shorter column of vanished layers keeps its thickness (bug #165)")
+  call end_coord_rho(CS)
+end subroutine test_rho_short_column
 
 !> Vanished layers are removed from a column and their thickness is added to the thickest layer.
 subroutine test_copy_finite_thicknesses(error)

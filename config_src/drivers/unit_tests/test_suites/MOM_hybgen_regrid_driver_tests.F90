@@ -102,19 +102,25 @@ subroutine set_state(fx, h, EOS, tv, at_targets)
 end subroutine set_state
 
 !> Fill the layer thicknesses.  In a column at rest each layer is a fifth of the depth, and otherwise the
-!! thicknesses are fractions of a column that has a different thickness from place to place.
-subroutine set_layers(fx, h, at_rest)
+!! thicknesses are fractions of a column that has a different thickness from place to place.  The column at
+!! the first computational point is col_m thick, or as deep as the sea floor of the shared grid by default, and
+!! elsewhere the thickness varies by 3% and 2% of this per point in the two directions.
+subroutine set_layers(fx, h, at_rest, col_m)
   type(test_fixture_type), intent(in)  :: fx !< The test fixture
   real, allocatable,       intent(out) :: h(:,:,:) !< Layer thicknesses [H ~> m or kg m-2]
   logical,                 intent(in)  :: at_rest !< If true, every column has the depth of the sea floor
+  real,          optional, intent(in)  :: col_m !< The thickness of the column at the first computational
+                                                !! point [m], by default the depth of the shared grid
   real, parameter :: frac(5) = [0.1, 0.3, 0.2, 0.25, 0.15] ! The fractions of the column [nondim]
   real :: tot ! The column thickness [m]
+  real :: col ! The thickness of the column at the first computational point [m]
   integer :: i, j, k ! Grid indices
 
+  col = depth_m ; if (present(col_m)) col = col_m
   allocate(h(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, fx%GV%ke))
   do j = fx%G%jsd, fx%G%jed ; do i = fx%G%isd, fx%G%ied
-    tot = depth_m
-    if (.not.at_rest) tot = depth_m + 30.0*real(i - fx%G%isc) - 20.0*real(j - fx%G%jsc)
+    tot = col
+    if (.not.at_rest) tot = col + (col / depth_m) * (30.0*real(i - fx%G%isc) - 20.0*real(j - fx%G%jsc))
     do k = 1, fx%GV%ke
       if (at_rest) then
         h(i,j,k) = 0.2 * tot * fx%GV%m_to_H
@@ -144,7 +150,7 @@ subroutine test_params(error)
   real :: dp0k(5), ds0k(5), target_density(5) ! Parameters that are profiles
   integer :: nk, nsigma ! Parameters that are integers
 
-  call test_fixture_init(fx, "hybgen_params", [character(len=60) :: base_params, match_line])
+  call test_fixture_init(fx, "hybgen_params", ([character(len=60) :: base_params, match_line]))
   call save_shared_grid(fx, gcopy)
   call set_Rlay(fx)
   call init_hybgen_regrid(CS, fx%GV, fx%US, fx%PF)
@@ -227,8 +233,8 @@ subroutine test_equilibrium(error)
   type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
   integer :: i, j ! Grid indices
 
-  call test_fixture_init(fx, "hybgen_equilibrium", [character(len=60) :: 'EQN_OF_STATE = "LINEAR"', &
-                         'HYBGEN_DEEP_DZ_PR0FILE = 200., 10., 10., 10., 10.', match_line])
+  call test_fixture_init(fx, "hybgen_equilibrium", ([character(len=60) :: 'EQN_OF_STATE = "LINEAR"', &
+                         'HYBGEN_DEEP_DZ_PR0FILE = 200., 10., 10., 10., 10.', match_line]))
   call save_shared_grid(fx, gcopy)
   call set_Rlay(fx)
   call init_hybgen_regrid(CS, fx%GV, fx%US, fx%PF)
@@ -291,9 +297,12 @@ subroutine expected_motion(CS, GV_ke, EOS, h, T, S, nom_depth, dz, PCM)
 end subroutine expected_motion
 
 !> The 3-d driver gives, column by column, the interface motion of the single-column routines, and conserves
-!! the thickness of every column
+!! the thickness of every column.  The cases cover terrain following (sigma) layers in a shallow column, the
+!! dilation of the target grid by its minimum and maximum, and remapping with and without a density tolerance
+!! for PCM.
 subroutine test_driver_vs_column(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
+  integer, parameter :: ncase = 8 ! The number of cases
   type(test_fixture_type) :: fx ! The test fixture
   type(hybgen_regrid_CS), pointer :: CS => NULL() ! The Hybgen control structure
   type(thermo_var_ptrs) :: tv ! The thermodynamic state
@@ -303,23 +312,39 @@ subroutine test_driver_vs_column(error)
   type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
   real :: dz_ref(6) ! The interface motion from the column routines [H ~> m or kg m-2]
   real :: h_new(5) ! The new thicknesses of a column [m]
+  real :: dz_sigma(6) ! The interface motion at the first computational point in the shallow case with
+                      ! terrain following layers [m]
   logical :: PCM_ref(5) ! True where the column routines would use PCM remapping
   integer :: i, j, k, n ! Grid indices and a case index
-  character(len=60) :: sigma_line(5), match(5) ! Parameter lines that distinguish the cases
-  real :: nomd(5) ! The nominal depths of the cases [m]
+  character(len=60) :: sigma_line(ncase), match(ncase) ! Parameter lines that distinguish the cases
+  real :: nomd(ncase) ! The nominal depths of the cases [m]
+  real :: col(ncase)  ! The thickness of the column at the first computational point in each case [m]
+  real :: top(ncase)  ! The expected new thickness of the top layer at the first computational point, which is
+                      ! a fixed layer, or a negative number where it is not checked [m]
 
   sigma_line = [character(len=60) :: 'HYBGEN_N_SIGMA = 0', 'HYBGEN_N_SIGMA = 2', 'HYBGEN_N_SIGMA = 0', &
-                'HYBGEN_N_SIGMA = 0', 'HYBGEN_N_SIGMA = 0']
-  match = [character(len=60) :: match_line, match_line, 'HYBGEN_REMAP_DENSITY_MATCH = 2.', match_line, match_line]
-  ! In cases 4 and 5 the nominal depth is so large or small that the target grid is dilated by the minimum or maximum
-  nomd = [depth_m, depth_m, depth_m, 4.0*depth_m, 0.3*depth_m]
-  do n = 1, 5
-    call test_fixture_init(fx, "hybgen_driver"//to_string(n), [character(len=60) :: base_params, sigma_line(n), &
-                           match(n)])
+                'HYBGEN_N_SIGMA = 0', 'HYBGEN_N_SIGMA = 0', 'HYBGEN_N_SIGMA = 2', 'HYBGEN_N_SIGMA = 0', &
+                'HYBGEN_N_SIGMA = 0']
+  ! In case 8 HYBGEN_REMAP_DENSITY_MATCH is not set, so it takes its default of 0 and no layer uses PCM.
+  match = [character(len=60) :: match_line, match_line, 'HYBGEN_REMAP_DENSITY_MATCH = 2.', match_line, &
+           match_line, match_line, match_line, '']
+  ! In cases 4 and 5 the nominal depth is so large or small that the target grid is dilated by the minimum or
+  ! maximum.  Cases 6 and 7 are a shallow column of about 150 m, in which the target grid is not dilated.
+  nomd = [depth_m, depth_m, depth_m, 4.0*depth_m, 0.3*depth_m, 150.0, 150.0, depth_m]
+  col = [depth_m, depth_m, depth_m, depth_m, depth_m, 150.0, 150.0, depth_m]
+  ! The top layer is always fixed, at the first deep minimum thickness of 100 m times the dilation, which is 1 in
+  ! case 1, 0.5 in case 4 and 2 in case 5.  In case 6 two sigma layers make terrain following span depths from
+  ! dsns = 10 + 20 = 30 m to dpns = 100 + 150 = 250 m, so the 150 m column is a fraction
+  ! qdep = (150 - 30) / (250 - 30) = 6/11 of the way from the shallow to the deep minimum thicknesses, and the
+  ! top layer is qdep*100 + (1 - qdep)*10 = 650/11 m thick.  In case 7, without sigma layers, it is 100 m.
+  top = [100.0, -1.0, -1.0, 50.0, 200.0, 650.0/11.0, 100.0, -1.0]
+  do n = 1, ncase
+    call test_fixture_init(fx, "hybgen_driver"//to_string(n), ([character(len=60) :: base_params, sigma_line(n), &
+                           match(n)]))
     call save_shared_grid(fx, gcopy)
-  call set_Rlay(fx)
+    call set_Rlay(fx)
     call init_hybgen_regrid(CS, fx%GV, fx%US, fx%PF)
-    call set_layers(fx, h, at_rest=.false.)
+    call set_layers(fx, h, at_rest=.false., col_m=col(n))
     call set_state(fx, h, EOS, tv, at_targets=.false.)
     allocate(nom_depth(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed), source=nomd(n)*fx%GV%m_to_H)
     allocate(dzI(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 6), source=0.0)
@@ -334,14 +359,30 @@ subroutine test_driver_vs_column(error)
                  more="driver PCM flags equal the column routines, case "//to_string(n))
       call check_real(error, dzI(i,j,1)*fx%GV%H_to_m, 0.0, more="surface does not move", thr=1.0e-9)
       call check_real(error, dzI(i,j,6)*fx%GV%H_to_m, 0.0, more="sea floor does not move", thr=1.0e-9)
-      do k = 1, 5 ; h_new(k) = (h(i,j,k) + dzI(i,j,k) - dzI(i,j,k+1)) * fx%GV%H_to_m ; enddo
-      call check(error, minval(h_new) >= 0.0, .true., more="new thicknesses are not negative")
+      do k = 1, 5 ; h_new(k) = (h(i,j,k) + (dzI(i,j,k) - dzI(i,j,k+1))) * fx%GV%H_to_m ; enddo
+      ! A layer that is emptied can come out at -1e-14 m from the difference of the interface motions.
+      call check(error, minval(h_new) >= -1.0e-12*sum(h_new), .true., &
+                 more="new thicknesses are not negative beyond round-off, case "//to_string(n))
       call check_real(error, sum(h_new), sum(h(i,j,:))*fx%GV%H_to_m, more="column thickness is conserved", &
                       thr=1.0e-12, rel=.true.)
+      ! The PCM flags were all set to true before the call, so this shows that the driver sets them.
+      if (n == 8) call check(error, any(PCM_cell(i,j,:)), .false., &
+                             more="no layer uses PCM with the default density tolerance of 0, case 8")
     endif ; enddo ; enddo
     ! The grid does move in a column whose layers are not at their target densities
     call check(error, maxval(abs(dzI(fx%G%isc:fx%G%iec,fx%G%jsc:fx%G%jec,:)))*fx%GV%H_to_m > 1.0, .true., &
                more="a column away from its targets moves, case "//to_string(n))
+    ! The new thickness of the top layer shows the dilation and the terrain following minimum thicknesses
+    ! independently of the column routines.
+    i = fx%G%isc ; j = fx%G%jsc
+    if (top(n) > 0.0) &
+      call check_real(error, (h(i,j,1) + (dzI(i,j,1) - dzI(i,j,2))) * fx%GV%H_to_m, top(n), &
+                      more="new thickness of the fixed top layer [m], case "//to_string(n), thr=1.0e-9)
+    ! The terrain following layers of case 6 differ from the z-layers of the same column in case 7.
+    if (n == 6) dz_sigma(:) = dzI(i,j,:) * fx%GV%H_to_m
+    if (n == 7) &
+      call check(error, maxval(abs(dzI(i,j,:)*fx%GV%H_to_m - dz_sigma(:))) > 1.0, .true., &
+                 more="terrain following layers move the interfaces differently from z-layers, cases 6 and 7")
     deallocate(h, dzI, nom_depth, PCM_cell)
     call end_state(tv)
     call end_hybgen_regrid(CS)
@@ -351,14 +392,16 @@ subroutine test_driver_vs_column(error)
 end subroutine test_driver_vs_column
 
 !> Regrid a uniform column with the Hybgen driver, for a source grid that has nk layers, which need not be the
-!! number of layers that the control structure was set up for, and return the motion of the interfaces.
-subroutine regrid_uniform(fx, CS, EOS, h_m, S_ppt, dz_m)
+!! number of layers that the control structure was set up for, and return the motion of the interfaces and,
+!! optionally, the PCM flags of the source layers.
+subroutine regrid_uniform(fx, CS, EOS, h_m, S_ppt, dz_m, PCM)
   type(test_fixture_type),     intent(inout) :: fx !< The test fixture
   type(hybgen_regrid_CS),      intent(in)    :: CS !< The Hybgen control structure
   type(EOS_type), target,      intent(inout) :: EOS !< The equation of state
   real,                        intent(in)    :: h_m(:) !< The layer thicknesses [m]
   real,                        intent(in)    :: S_ppt(:) !< The layer salinities [ppt]
   real,                        intent(out)   :: dz_m(:) !< The motion of the interfaces of the target grid [m]
+  logical,           optional, intent(out)   :: PCM(:) !< True for the source layers that use PCM remapping
   ! Local variables
   type(thermo_var_ptrs) :: tv ! The thermodynamic state
   real, allocatable :: h(:,:,:), dzI(:,:,:), nom_depth(:,:) ! Thicknesses, interface motion and depth [H ~> m or kg m-2]
@@ -382,6 +425,7 @@ subroutine regrid_uniform(fx, CS, EOS, h_m, S_ppt, dz_m)
   allocate(PCM_cell(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, nk), source=.true.)
   call hybgen_regrid(fx%G, fx%GV, fx%US, h, nom_depth, tv, CS, dzI, PCM_cell)
   dz_m(:) = dzI(fx%G%isc, fx%G%jsc, :) * fx%GV%H_to_m
+  if (present(PCM)) PCM(:) = PCM_cell(fx%G%isc, fx%G%jsc, :)
   call end_state(tv)
   fx%GV%ke = nk_save
 end subroutine regrid_uniform
@@ -399,10 +443,11 @@ subroutine test_layer_counts(error)
   real :: dz_ref(6), dz(6) ! The motion of the interfaces of the column with five layers, and of the other [m]
   real :: h5(5), S5(5) ! The thicknesses [m] and salinities [ppt] of the column with five layers
   real :: h10(10), S10(10) ! The thicknesses [m] and salinities [ppt] of a column with ten layers
+  logical :: PCM7(7), PCM10(10) ! The PCM flags of the source layers of the columns with seven and ten layers
   integer :: k
 
-  call test_fixture_init(fx, "hybgen_counts", [character(len=60) :: base_params, match_line, &
-                         'HYBGEN_N_SIGMA = 0'])
+  call test_fixture_init(fx, "hybgen_counts", ([character(len=60) :: base_params, match_line, &
+                         'HYBGEN_N_SIGMA = 0']))
   call save_shared_grid(fx, gcopy)
   call set_Rlay(fx)
   call init_hybgen_regrid(CS, fx%GV, fx%US, fx%PF)
@@ -418,8 +463,14 @@ subroutine test_layer_counts(error)
 
   ! Seven layers with massless layers at the bottom are the same as the column with five layers
   call regrid_uniform(fx, CS, EOS, h5, S5, dz_ref)
-  call regrid_uniform(fx, CS, EOS, [h5, 0., 0.], [S5, 28., 30.], dz)
+  call regrid_uniform(fx, CS, EOS, [h5, 0., 0.], [S5, 28., 30.], dz, PCM7)
   call check_real_array(error, dz, dz_ref, more="massless layers at the bottom are dropped", thr=1.0e-9)
+  ! This check fails, and shows a bug: when GV%ke > CS%nk, hybgen_regrid sets the PCM flags of all GV%ke source
+  ! layers (src/ALE/MOM_hybgen_regrid.F90:529-532) from Rcv(k) and Rcv_tgt(k), which are declared with CS%nk
+  ! elements (L426-427), so the flags of source layers 6 and 7 come from reads past the ends of these arrays.
+  ! The source layers that are not in the target grid should not use PCM.
+  call check(error, any(PCM7(6:7)), .false., &
+             more="source layers beyond the target grid do not use PCM (fails: reads past Rcv and Rcv_tgt)")
 
   ! Ten layers that are combined in pairs into the five layers, with the thickness-weighted salinity (and so the
   ! thickness-weighted density, with the linear equation of state).
@@ -430,8 +481,12 @@ subroutine test_layer_counts(error)
     S5(k) = (h10(2*k-1)*S10(2*k-1) + h10(2*k)*S10(2*k)) / h5(k)
   enddo
   call regrid_uniform(fx, CS, EOS, h5, S5, dz_ref)
-  call regrid_uniform(fx, CS, EOS, h10, S10, dz)
+  call regrid_uniform(fx, CS, EOS, h10, S10, dz, PCM10)
   call check_real_array(error, dz, dz_ref, more="a column with more layers is combined in pairs", thr=1.0e-9)
+  ! This check fails for the same reason as the one for seven layers: the flags of source layers 6 to 10 are set
+  ! from reads past the ends of Rcv(CS%nk) and Rcv_tgt(CS%nk) (src/ALE/MOM_hybgen_regrid.F90:426-427, 529-532).
+  call check(error, any(PCM10(6:10)), .false., &
+             more="source layers beyond the target grid do not use PCM (fails: reads past Rcv and Rcv_tgt)")
   call check(error, maxval(abs(dz)) > 1.0, .true., more="the combined column moves")
 
   call end_hybgen_regrid(CS)
@@ -451,7 +506,7 @@ subroutine test_land(error)
   type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
   integer :: il, jl ! The indices of the land point
 
-  call test_fixture_init(fx, "hybgen_land", [character(len=60) :: base_params, match_line])
+  call test_fixture_init(fx, "hybgen_land", ([character(len=60) :: base_params, match_line]))
   call save_shared_grid(fx, gcopy)
   call set_Rlay(fx)
   call init_hybgen_regrid(CS, fx%GV, fx%US, fx%PF)
@@ -492,8 +547,8 @@ subroutine test_regridding_main(error)
   integer :: nk_shared ! The number of layers of the shared control structure
   integer :: i, j, k ! Grid indices
 
-  call test_fixture_init(fx, "hybgen_main", [character(len=60) :: base_params, match_line, &
-                         'USE_HYBGEN_UNMIX = True'])
+  call test_fixture_init(fx, "hybgen_main", ([character(len=60) :: base_params, match_line, &
+                         'USE_HYBGEN_UNMIX = True']))
   call save_shared_grid(fx, gcopy)
   call set_Rlay(fx)
   call initialize_regridding(CS, fx%G, fx%GV, fx%US, fx%G%max_depth, fx%PF, mdl, "HYBGEN", "", "")
@@ -522,12 +577,14 @@ subroutine test_regridding_main(error)
   allocate(dzD(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 6), source=0.0)
   allocate(PCM_direct(fx%G%isd:fx%G%ied, fx%G%jsd:fx%G%jed, 5), source=.false.)
   call hybgen_regrid(fx%G, fx%GV, fx%US, h, nom_depth, tv, HCS, dzD, PCM_direct)
-  do j = fx%G%jsc, fx%G%jec ; do i = fx%G%isc, fx%G%iec
+  ! Both hybgen_regrid and the thicknesses that regridding_main finds from its interface motion cover the
+  ! computational domain and the first row of halo points around it, which are ocean in the reentrant x-direction.
+  do j = fx%G%jsc-1, fx%G%jec+1 ; do i = fx%G%isc-1, fx%G%iec+1
     call check_real_array(error, dzI(i,j,:)*fx%GV%H_to_m, dzD(i,j,:)*fx%GV%H_to_m, &
                           more="regridding_main interface motion is that of the Hybgen driver", thr=1.0e-9)
     call check(error, all(PCM_cell(i,j,:) .eqv. PCM_direct(i,j,:)), .true., more="PCM flags of regridding_main")
     do k = 1, 5
-      call check_real(error, h_new(i,j,k)*fx%GV%H_to_m, (h(i,j,k) + dzD(i,j,k) - dzD(i,j,k+1))*fx%GV%H_to_m, &
+      call check_real(error, h_new(i,j,k)*fx%GV%H_to_m, (h(i,j,k) + (dzD(i,j,k) - dzD(i,j,k+1)))*fx%GV%H_to_m, &
                       more="regridding_main thicknesses follow the interface motion", thr=1.0e-9)
     enddo
   enddo ; enddo
@@ -562,31 +619,55 @@ subroutine write_coord_file(fx, filename, dp0, ds0, rho)
 end subroutine write_coord_file
 
 !> The profiles of a coordinate file are used in place of those in the parameter file and of the target densities
-!! of the vertical grid
+!! of the vertical grid, unless no variable is given for the target densities, when those of the vertical grid
+!! are kept.
 subroutine test_coord_file(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
   type(test_fixture_type) :: fx ! The test fixture
   type(hybgen_regrid_CS), pointer :: CS => NULL() ! The Hybgen control structure
   type(shared_grid_copy) :: gcopy ! The copy of the shared grids that is restored at the end
-  real :: dp0k(5), ds0k(5), tgt(5) ! Profiles from the control structure
+  real :: dp0k(5), ds0k(5) ! Minimum thickness profiles from the control structure [H ~> m or kg m-2]
+  real :: tgt(5) ! Target densities from the control structure [R ~> kg m-3]
+  !> The target densities in the file, which differ from those of the vertical grid [kg m-3]
+  real, parameter :: rho_file(5) = [1013., 1017.5, 1021., 1025.5, 1029.]
+  !> Parameter lines with profiles of minimum thicknesses that differ from those in the file
+  character(len=*), parameter :: profile_lines(2) = [character(len=60) :: &
+      'HYBGEN_DEEP_DZ_PR0FILE = 1., 2., 3., 4., 5.', 'HYBGEN_SHALLOW_DZ_PR0FILE = 6., 7., 8., 9., 11.']
 
   call remove_file(coord_file)
   call test_fixture_init(fx, "hybgen_file_write")
-  call write_coord_file(fx, coord_file, [100., 150., 200., 250., 300.], [10., 20., 30., 40., 50.], rho_tgt)
+  call write_coord_file(fx, coord_file, [100., 150., 200., 250., 300.], [10., 20., 30., 40., 50.], rho_file)
   call test_fixture_end(fx)
 
-  call test_fixture_init(fx, "hybgen_file_read", [character(len=60) :: 'HYBGEN_COORD_FILE = "'//coord_file//'"', &
-                         'HYBGEN_TGT_DENSITY_VAR = "Rho_tgt"', 'HYBGEN_MIN_THICKNESS = 120.'])
+  call test_fixture_init(fx, "hybgen_file_read", ([character(len=60) :: 'HYBGEN_COORD_FILE = "'//coord_file//'"', &
+                         'HYBGEN_TGT_DENSITY_VAR = "Rho_tgt"', 'HYBGEN_MIN_THICKNESS = 120.', profile_lines]))
   call save_shared_grid(fx, gcopy)
-  fx%GV%Rlay(:) = 0.0 ! The vertical grid has no information on the target densities
+  call set_Rlay(fx)
   call init_hybgen_regrid(CS, fx%GV, fx%US, fx%PF)
   call get_hybgen_regrid_params(CS, dp0k=dp0k, ds0k=ds0k, target_density=tgt)
-  ! The first deep thickness is raised to the minimum thickness of 120 m.
+  ! The first deep thickness is raised to the minimum thickness of 120 m.  With the profiles of the parameter
+  ! file all of the deep thicknesses would be 120 m and the shallow ones would be 6 to 11 m.
   call check_real_array(error, dp0k*fx%GV%H_to_m, [120., 150., 200., 250., 300.], &
-                        more="deep thicknesses read from the file [m]", thr=1.0e-9)
+                        more="deep thicknesses are read from the file, not the parameter file [m]", thr=1.0e-9)
   call check_real_array(error, ds0k*fx%GV%H_to_m, [10., 20., 30., 40., 50.], &
-                        more="shallow thicknesses read from the file [m]", thr=1.0e-9)
-  call check_real_array(error, tgt*fx%US%R_to_kg_m3, rho_tgt, more="target densities read from the file [kg m-3]", &
+                        more="shallow thicknesses are read from the file, not the parameter file [m]", thr=1.0e-9)
+  call check_real_array(error, tgt*fx%US%R_to_kg_m3, rho_file, &
+                        more="target densities are read from the file, not the vertical grid [kg m-3]", thr=1.0e-9)
+  call end_hybgen_regrid(CS)
+  call restore_shared_grid(fx, gcopy)
+  call test_fixture_end(fx)
+
+  ! With a blank name for the target density variable, the target densities are those of the vertical grid
+  call test_fixture_init(fx, "hybgen_file_rlay", ([character(len=60) :: 'HYBGEN_COORD_FILE = "'//coord_file//'"', &
+                         'HYBGEN_TGT_DENSITY_VAR = ""']))
+  call save_shared_grid(fx, gcopy)
+  call set_Rlay(fx)
+  call init_hybgen_regrid(CS, fx%GV, fx%US, fx%PF)
+  call get_hybgen_regrid_params(CS, dp0k=dp0k, target_density=tgt)
+  call check_real_array(error, dp0k*fx%GV%H_to_m, [100., 150., 200., 250., 300.], &
+                        more="deep thicknesses are read from the file without a density variable [m]", thr=1.0e-9)
+  call check_real_array(error, tgt*fx%US%R_to_kg_m3, rho_tgt, &
+                        more="target densities are those of the vertical grid without a density variable [kg m-3]", &
                         thr=1.0e-9)
   call end_hybgen_regrid(CS)
   call restore_shared_grid(fx, gcopy)
