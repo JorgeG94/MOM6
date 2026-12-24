@@ -1259,20 +1259,22 @@ end subroutine test_trim_for_ice
 !! displacement, which uses the density of the top layer alone, is 4 kg m-2 off, and the iteration that moves the
 !! top of the water by the residual finds the base of the shelf within the tolerance of 1 mm of the mass.  The top
 !! layer then vanishes and the second layer is 150 m thick, to within the iterative error, which is less than
-!! 1e-7 of its thickness, while the first guess is about 4 mm off.  With the standard rescaling of the rescaled
+!! 1e-7 of its thickness, while the first guess is about 4 mm off.  When the density is rescaled, as in the rescaled
 !! driver, the error of the iteration depends on the density scaling (#317) and is 8e-7 of the thickness, so the
-!! tolerance is 2e-6 when the density is rescaled, which still tells the iteration from the first guess (3e-5 off).
+!! thickness of the second layer is not checked here; test_shelf_iterate_rescaled checks it, and fails on purpose,
+!! in the drivers test_MOM_state_init_shelf_rescaled and test_MOM_state_init_shelf_rscale.
 subroutine test_shelf_iterate(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
-  call check_shelf_iterate(error, "")
+  call check_shelf_iterate(error, "", skip_rescaled=.true.)
 end subroutine test_shelf_iterate
 
-!> The test of test_shelf_iterate, in a program where only the density is rescaled, by R_RESCALE_POWER = 11, as in
-!! test.dim.r.  calc_sfc_displacement adds the residual of the mass, in [R Z], times a bare specific volume of
-!! 0.5e-3 m3 kg-1 to a height in [Z], and compares the residual with a tolerance in [Z], so the iteration does not
-!! converge in 1000 steps and the second layer is 149.997 m thick (#317).  This test fails until
-!! that is fixed.
+!> The test of test_shelf_iterate, including the thickness of the second layer, in a program where the density is
+!! rescaled.  calc_sfc_displacement adds the residual of the mass, in [R Z], times a bare specific volume of
+!! 0.5e-3 m3 kg-1 to a height in [Z], and compares the residual with a tolerance in [Z] (#317).  With only the density
+!! rescaled, by R_RESCALE_POWER = 11 as in test.dim.r (test_MOM_state_init_shelf_rscale), the iteration does not
+!! converge in 1000 steps and the second layer is 149.997 m thick.  With the standard rescaling of every dimension
+!! (test_MOM_state_init_shelf_rescaled), it is 8e-7 of its thickness off.  This test fails until #317 is fixed.
 subroutine test_shelf_iterate_rescaled(error)
   type(error_type), allocatable, intent(out) :: error !< All failures, if any
 
@@ -1280,15 +1282,19 @@ subroutine test_shelf_iterate_rescaled(error)
 end subroutine test_shelf_iterate_rescaled
 
 !> Initialize a state with the ice shelf of test_shelf_iterate and check its thicknesses
-subroutine check_shelf_iterate(error, label)
+subroutine check_shelf_iterate(error, label, skip_rescaled)
   type(error_type), allocatable, intent(inout) :: error !< All failures, if any
   character(len=*),              intent(in)    :: label !< A label to add to the messages of the checks
+  logical,             optional, intent(in)    :: skip_rescaled !< If present and true, the thickness of the
+                                                        !! displaced second layer is not checked when the density
+                                                        !! is rescaled, because of #317
   ! Local variables
   type(test_fixture_type) :: fx ! The test fixture
   type(init_state) :: st ! The state
   type(ALE_CS), pointer :: ALE_CSp => NULL() ! No ALE
   real, allocatable :: frac(:,:), mass(:,:) ! The shelf fraction [nondim] and mass [R Z ~> kg m-2]
   real :: rho1, rho2 ! The densities of the top two layers [kg m-3]
+  logical :: check_h2 ! True if the thickness of the displaced second layer is checked
   integer :: i, j, k
 
   call start_test(fx, "state_shelf_iter", [character(len=100) :: 'THICKNESS_CONFIG = "uniform"', &
@@ -1305,15 +1311,20 @@ subroutine check_shelf_iterate(error, label)
     endif
   enddo ; enddo
   call run_init(fx, st, ALE_CSp, frac_shelf_h=frac, mass_shelf=mass)
+  check_h2 = .true.
+  if (present(skip_rescaled)) then ; if (skip_rescaled) check_h2 = (fx%US%R_to_kg_m3 == 1.0) ; endif
   do k=1,fx%GV%ke ; do j=fx%G%jsc,fx%G%jec ; do i=fx%G%isc,fx%G%iec
     if (i == fx%G%isc) then
       if (k == 1) then
         call check_real(error, st%h(i,j,k) * fx%GV%H_to_m, 0.0, thr=1.0e-6, &
                         more="the top layer below a thick ice shelf vanishes"//label)
+      elseif (k == 2) then
+        if (check_h2) &
+          call check_real(error, st%h(i,j,k) * fx%GV%H_to_m, 150.0, rel=.true., thr=1.0e-7, &
+                          more="the second layer below an ice shelf is displaced to match its mass"//label)
       else
-        call check_real(error, st%h(i,j,k) * fx%GV%H_to_m, merge(150.0, 200.0, k == 2), rel=.true., &
-                        thr=merge(1.0e-7, 2.0e-6, fx%US%R_to_kg_m3 == 1.0), &
-                        more="the second layer below an ice shelf is displaced to match its mass"//label)
+        call check_real(error, st%h(i,j,k) * fx%GV%H_to_m, 200.0, rel=.true., thr=1.0e-7, &
+                        more="the layers below the second one are unchanged below an ice shelf"//label)
       endif
     else
       call check_real(error, st%h(i,j,k) * fx%GV%H_to_m, 200.0, thr=1.0e-9, rel=.true., &
