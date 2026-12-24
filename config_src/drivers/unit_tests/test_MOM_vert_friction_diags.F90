@@ -2,7 +2,8 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
-!> Driver for the unit test of the diagnostics of the vertical viscosity, which requests them.
+!> Driver for the unit test of the diagnostics of the vertical viscosity, which requests all of them and reads them
+!! back.
 program test_MOM_vert_friction_diags
 
 use MOM_vert_friction_diags_tests, only : collect_tests
