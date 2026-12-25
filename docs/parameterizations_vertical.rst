@@ -27,6 +27,9 @@ Interior and bottom-driven mixing
 Kappa-shear
   MOM_kappa_shear implements the shear-driven mixing of :cite:`jackson2008`.
 
+Cascade shear adjustment
+  MOM_shear_adjust is an alternative to the iterative column solver in MOM_kappa_shear. It finds the diffusivity that restores a marginal Richardson number at the end of a timestep, with a fixed amount of work per column. It is enabled by setting both USE_JACKSON_PARAM and USE_SHEAR_ADJUST to true.
+
 Internal-tide driven mixing
 
   The schemes of :cite:`st_laurent2002`, :cite:`polzin2009`, and :cite:`melet2012`, are all implemented through MOM_set_diffusivity and MOM_diabatic_driver.

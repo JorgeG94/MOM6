@@ -14,6 +14,7 @@ use MOM_error_handler,     only : MOM_error, is_root_pe, FATAL, WARNING, NOTE
 use MOM_file_parser,       only : get_param, log_version, param_file_type
 use MOM_grid,              only : ocean_grid_type
 use MOM_interface_heights, only : thickness_to_dz
+use MOM_shear_adjust,      only : shear_adjust_column, shear_adjust_init, shear_adjust_CS
 use MOM_unit_scaling,      only : unit_scale_type
 use MOM_variables,         only : thermo_var_ptrs
 use MOM_verticalGrid,      only : verticalGrid_type
@@ -118,6 +119,9 @@ type, public :: Kappa_shear_CS ; private
                              !! restrictive check.
 !  logical :: layer_stagger = .false. ! If true, do the calculations centered at
                              !  layers, rather than the interfaces.
+  logical :: use_shear_adjust !< If true, find the diffusivity in each column with the fixed-cost
+                             !! cascade shear adjustment instead of the iterative solver.
+  type(shear_adjust_CS) :: shear_adjust !< The control structure for the cascade shear adjustment
   logical :: debug = .false. !< If true, write verbose debugging messages.
   type(diag_ctrl), pointer :: diag => NULL() !< A structure that is used to
                              !! regulate the timing of diagnostic output.
@@ -322,12 +326,19 @@ subroutine Calculate_kappa_shear(u_in, v_in, h, tv, p_surf, kappa_io, tke_io, &
 
     ! Set the initial guess for kappa, here defined at interfaces.
     ! ----------------------------------------------------
-      do K=1,nzc+1 ; kappa(K) = CS%kappa_seed ; enddo
+      if (CS%use_shear_adjust) then
+        call shear_adjust_column(kappa_avg, dt, nzc, surface_pres, h_lay, dz_lay, u0xdz, v0xdz, &
+                                 T0xdz, S0xdz, N2_init, S2_init, tv, CS%shear_adjust, GV, US)
+        ! Neither TKE nor the time-averaged state are calculated in this case.
+        do K=1,nzc+1 ; tke(K) = 0.0 ; tke_avg(K) = 0.0 ; N2_mean(K) = 0.0 ; S2_mean(K) = 0.0 ; enddo
+      else
+        do K=1,nzc+1 ; kappa(K) = CS%kappa_seed ; enddo
 
-      call kappa_shear_column(kappa, tke, dt, nzc, f2, surface_pres, &
-                              h_lay, dz_lay, u0xdz, v0xdz, T0xdz, S0xdz, kappa_avg, &
-                              tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
-                              tv, CS, GV, US)
+        call kappa_shear_column(kappa, tke, dt, nzc, f2, surface_pres, &
+                                h_lay, dz_lay, u0xdz, v0xdz, T0xdz, S0xdz, kappa_avg, &
+                                tke_avg, N2_init, S2_init, N2_mean, S2_mean, &
+                                tv, CS, GV, US)
+      endif
 
     ! call cpu_clock_begin(id_clock_setup)
     ! Extrapolate from the vertically reduced grid back to the original layers.
@@ -698,11 +709,18 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
     ! ----------------------------------------------------
     ! Set the initial guess for kappa, here defined at interfaces.
     ! ----------------------------------------------------
-      do K=1,nzc+1 ; kappa(K) = CS%kappa_seed ; enddo
+      if (CS%use_shear_adjust) then
+        call shear_adjust_column(kappa_avg, dt, nzc, surface_pres, h_lay, dz_lay, u0xdz, v0xdz, &
+                                 T0xdz, S0xdz, N2_init, S2_init, tv, CS%shear_adjust, GV, US)
+        ! Neither TKE nor the time-averaged state are calculated in this case.
+        do K=1,nzc+1 ; tke(K) = 0.0 ; tke_avg(K) = 0.0 ; N2_mean(K) = 0.0 ; S2_mean(K) = 0.0 ; enddo
+      else
+        do K=1,nzc+1 ; kappa(K) = CS%kappa_seed ; enddo
 
-      call kappa_shear_column(kappa, tke, dt, nzc, f2, surface_pres, &
-                              h_lay, dz_lay, u0xdz, v0xdz, T0xdz, S0xdz, kappa_avg, &
-                              tke_avg, N2_init, S2_init, N2_mean, S2_mean, tv, CS, GV, US)
+        call kappa_shear_column(kappa, tke, dt, nzc, f2, surface_pres, &
+                                h_lay, dz_lay, u0xdz, v0xdz, T0xdz, S0xdz, kappa_avg, &
+                                tke_avg, N2_init, S2_init, N2_mean, S2_mean, tv, CS, GV, US)
+      endif
     ! call cpu_clock_begin(Id_clock_setup)
     ! Extrapolate from the vertically reduced grid back to the original layers.
       if (nz == nzc) then
@@ -2273,6 +2291,8 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
                  "If true, uses the more restrictive tolerance check to determine if a timestep "//&
                  "is acceptable for the KS_it outer iteration loop.  False uses the original less "//&
                  "restrictive check.", default=.false., do_not_log=just_read)
+  CS%use_shear_adjust = shear_adjust_init(param_file, CS%shear_adjust, use_shear_mixing=kappa_shear_init)
+
 !    id_clock_KQ = cpu_clock_id('Ocean KS kappa_shear', grain=CLOCK_ROUTINE)
 !    id_clock_avg = cpu_clock_id('Ocean KS avg', grain=CLOCK_ROUTINE)
 !    id_clock_project = cpu_clock_id('Ocean KS project', grain=CLOCK_ROUTINE)
@@ -2293,8 +2313,9 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
 
   CS%id_Kd_shear = register_diag_field('ocean_model','Kd_shear', diag%axesTi, Time, &
       'Shear-driven Diapycnal Diffusivity at horizontal tracer points', 'm2 s-1', conversion=GV%HZ_T_to_m2_s)
+  ! TKE and the time-averaged state are not calculated by the cascade shear adjustment.
   if (CS%KS_at_vertex) then
-    CS%id_TKE = register_diag_field('ocean_model','TKE_shear', diag%axesBi, Time, &
+    if (.not.CS%use_shear_adjust) CS%id_TKE = register_diag_field('ocean_model','TKE_shear', diag%axesBi, Time, &
        'Shear-driven Turbulent Kinetic Energy at horizontal vertices', 'm2 s-2', conversion=US%Z_to_m**2*US%s_to_T**2)
     CS%id_Kd_vertex = register_diag_field('ocean_model','Kd_shear_vertex', diag%axesBi, Time, &
          'Shear-driven Diapycnal Diffusivity at horizontal vertices', 'm2 s-1', conversion=GV%HZ_T_to_m2_s)
@@ -2302,14 +2323,16 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
          'Interface shear squared at horizontal vertices, as input to kappa-shear', 's-2', conversion=US%s_to_T**2)
     CS%id_N2_init = register_diag_field('ocean_model','N2_shear_in', diag%axesBi, Time, &
          'Interface stratification at horizontal vertices, as input to kappa-shear', 's-2', conversion=US%s_to_T**2)
-    CS%id_S2_mean = register_diag_field('ocean_model','S2_shear_mean', diag%axesBi, Time, &
+    if (.not.CS%use_shear_adjust) &
+      CS%id_S2_mean = register_diag_field('ocean_model','S2_shear_mean', diag%axesBi, Time, &
          'Interface shear squared at horizontal vertices, averaged over timestep in kappa-shear', &
          's-2', conversion=US%s_to_T**2)
-    CS%id_N2_mean = register_diag_field('ocean_model','N2_shear_mean', diag%axesBi, Time, &
+    if (.not.CS%use_shear_adjust) &
+      CS%id_N2_mean = register_diag_field('ocean_model','N2_shear_mean', diag%axesBi, Time, &
          'Interface stratification at horizontal vertices, averaged over timestep in kappa-shear', &
          's-2', conversion=US%s_to_T**2)
   else
-    CS%id_TKE = register_diag_field('ocean_model','TKE_shear', diag%axesTi, Time, &
+    if (.not.CS%use_shear_adjust) CS%id_TKE = register_diag_field('ocean_model','TKE_shear', diag%axesTi, Time, &
          'Shear-driven Turbulent Kinetic Energy at horizontal tracer points', &
          'm2 s-2', conversion=US%Z_to_m**2*US%s_to_T**2)
     CS%id_S2_init = register_diag_field('ocean_model','S2_shear_in', diag%axesTi, Time, &
@@ -2317,10 +2340,12 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
     CS%id_N2_init = register_diag_field('ocean_model','N2_shear_in', diag%axesTi, Time, &
          'Interface stratification at horizontal tracer points, as input to kappa-shear', &
          's-2', conversion=US%s_to_T**2)
-    CS%id_S2_mean = register_diag_field('ocean_model','S2_shear_mean', diag%axesTi, Time, &
+    if (.not.CS%use_shear_adjust) &
+      CS%id_S2_mean = register_diag_field('ocean_model','S2_shear_mean', diag%axesTi, Time, &
          'Interface shear squared at horizontal tracer points, averaged over timestep in kappa-shear', &
          's-2', conversion=US%s_to_T**2)
-    CS%id_N2_mean = register_diag_field('ocean_model','N2_shear_mean', diag%axesTi, Time, &
+    if (.not.CS%use_shear_adjust) &
+      CS%id_N2_mean = register_diag_field('ocean_model','N2_shear_mean', diag%axesTi, Time, &
          'Interface stratification at horizontal tracer points, averaged ove timestep in kappa-shear', &
          's-2', conversion=US%s_to_T**2)
   endif
